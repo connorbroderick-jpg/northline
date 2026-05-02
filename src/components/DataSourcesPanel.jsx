@@ -1,0 +1,732 @@
+import { createElement, useEffect, useState } from 'react'
+import {
+  commonIconMap,
+  getDataSourceIcon,
+  getSourceStatusIcon,
+} from '../utils/iconMap.js'
+import { AI_PREFERENCE_CONTROLS } from '../utils/aiPreferences.js'
+import { BACKGROUND_MODE_OPTIONS } from '../utils/backgroundPreferences.js'
+
+const SOURCE_ORDER = [
+  'Local backend',
+  'OpenAI',
+  'Todoist',
+  'Google Sheets',
+  'Google Calendar',
+  'Brown Events',
+  'Dining Menus',
+  'Weather',
+  'Focus',
+  'WHOOP',
+]
+
+function getStatusClasses(status) {
+  if (status === 'error') {
+    return 'border-rose-300/25 bg-rose-300/10 text-[color:var(--text-primary)]'
+  }
+
+  if (status === 'backend_ready') {
+    return 'border-sky-300/20 bg-sky-300/10 text-[color:var(--text-primary)]'
+  }
+
+  if (status === 'unavailable') {
+    return 'border-amber-300/25 bg-amber-300/10 text-[color:var(--text-primary)]'
+  }
+
+  if (status === 'live') {
+    return 'border-emerald-300/25 bg-emerald-300/10 text-[color:var(--text-primary)]'
+  }
+
+  if (status === 'loading') {
+    return 'border-sky-300/25 bg-sky-300/10 text-[color:var(--text-primary)]'
+  }
+
+  if (status === 'mock') {
+    return 'border-sky-300/25 bg-sky-300/12 text-[color:var(--text-primary)]'
+  }
+
+  if (status === 'future') {
+    return 'border-amber-300/25 bg-amber-300/10 text-[color:var(--text-primary)]'
+  }
+
+  return 'border-white/10 bg-white/6 text-[color:var(--text-muted)]'
+}
+
+function getPanelStatusLabel(status) {
+  if (status === 'live') {
+    return 'Live'
+  }
+
+  if (status === 'error') {
+    return 'Error'
+  }
+
+  if (status === 'unavailable') {
+    return 'Unavailable'
+  }
+
+  if (status === 'backend_ready') {
+    return 'Backend ready'
+  }
+
+  if (status === 'loading') {
+    return 'Loading'
+  }
+
+  if (status === 'mock') {
+    return 'AI fallback'
+  }
+
+  return 'Not connected'
+}
+
+function formatSyncLabel(lastSynced) {
+  if (!lastSynced) {
+    return 'Not connected'
+  }
+
+  const date = new Date(lastSynced)
+
+  if (Number.isNaN(date.getTime())) {
+    return String(lastSynced)
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date)
+}
+
+function formatMetricValue(value) {
+  if (value === null || value === undefined || value === '') {
+    return 'None'
+  }
+
+  if (typeof value === 'boolean') {
+    return value ? 'Yes' : 'No'
+  }
+
+  return String(value)
+}
+
+function sortSources(sources) {
+  return [...sources].sort((left, right) => {
+    const leftIndex = SOURCE_ORDER.indexOf(left.name)
+    const rightIndex = SOURCE_ORDER.indexOf(right.name)
+    const safeLeftIndex = leftIndex === -1 ? SOURCE_ORDER.length : leftIndex
+    const safeRightIndex = rightIndex === -1 ? SOURCE_ORDER.length : rightIndex
+
+    if (safeLeftIndex !== safeRightIndex) {
+      return safeLeftIndex - safeRightIndex
+    }
+
+    return left.name.localeCompare(right.name)
+  })
+}
+
+function buildBackendSource(backendStatus) {
+  const status =
+    backendStatus.status === 'connected'
+      ? 'live'
+      : backendStatus.status === 'checking'
+        ? 'loading'
+        : 'error'
+
+  return {
+    name: 'Local backend',
+    status,
+    statusLabel: backendStatus.label || getPanelStatusLabel(status),
+    lastSynced: backendStatus.health?.checkedAt ?? backendStatus.health?.timestamp ?? null,
+    lastSyncedLabel: backendStatus.status === 'connected' ? 'Connected now' : null,
+    usedForSuggestions: backendStatus.status === 'connected',
+    role: 'API bridge',
+    description:
+      backendStatus.status === 'connected'
+        ? 'Local source snapshot routes and backend-only AI calls are reachable.'
+        : backendStatus.error || 'The local backend is not reachable.',
+    metrics: [
+      { label: 'Health check', value: backendStatus.label || getPanelStatusLabel(status) },
+      { label: 'Source snapshots', value: backendStatus.status === 'connected' },
+      { label: 'AI proxy', value: backendStatus.status === 'connected' },
+    ],
+  }
+}
+
+function SourceMetric({ label, value }) {
+  return (
+    <div className="rounded-2xl border border-white/10 bg-white/6 px-3 py-2">
+      <p className="text-[11px] uppercase tracking-[0.18em]">{label}</p>
+      <p className="mt-1 break-words text-[color:var(--text-primary)]">
+        {formatMetricValue(value)}
+      </p>
+    </div>
+  )
+}
+
+function SourceRow({ onConnectWhoop, onDisconnectWhoop, onResetAiUsage, source }) {
+  const SourceIcon = getDataSourceIcon(source.name)
+  const StatusIcon = getSourceStatusIcon(source.status)
+  const displayName = source.displayName ?? source.name
+  const statusLabel = source.statusLabel ?? getPanelStatusLabel(source.status)
+  const metrics = [
+    {
+      label: 'Last synced',
+      value: source.lastSyncedLabel ?? formatSyncLabel(source.lastSynced),
+    },
+    {
+      label: 'Used for suggestions',
+      value: source.usedForSuggestions,
+    },
+    {
+      label: 'Source role',
+      value: source.role,
+    },
+    ...(source.metrics ?? []),
+  ]
+  const showResetAiUsage = source.name === 'OpenAI' && typeof onResetAiUsage === 'function'
+  const showWhoopConnect =
+    source.name === 'WHOOP' &&
+    source.whoopConfigured &&
+    source.status !== 'live' &&
+    !source.whoopConnected &&
+    typeof onConnectWhoop === 'function'
+  const showWhoopDisconnect =
+    source.name === 'WHOOP' &&
+    source.whoopConfigured &&
+    source.whoopConnected &&
+    typeof onDisconnectWhoop === 'function'
+
+  return (
+    <article className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            {createElement(SourceIcon, {
+              className: 'h-[18px] w-[18px] shrink-0 text-[color:var(--icon-primary)]',
+              strokeWidth: 1.8,
+            })}
+            <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+              {displayName}
+            </h3>
+          </div>
+          <p className="mt-2 max-w-md text-sm leading-6 text-[color:var(--text-muted)]">
+            {source.description}
+          </p>
+        </div>
+
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs uppercase tracking-[0.18em] ${getStatusClasses(source.status)}`}
+        >
+          {createElement(StatusIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
+          {statusLabel}
+        </span>
+      </div>
+
+      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)] sm:grid-cols-2">
+        {metrics.map((metric) => (
+          <SourceMetric
+            key={`${source.name}-${metric.label}`}
+            label={metric.label}
+            value={metric.value}
+          />
+        ))}
+      </div>
+
+      {showResetAiUsage || showWhoopConnect || showWhoopDisconnect ? (
+        <div className="mt-4 flex flex-wrap justify-end gap-2">
+          {showWhoopConnect ? (
+            <button
+              type="button"
+              className="rounded-full border border-white/10 px-3 py-2 text-xs uppercase tracking-[0.18em] text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+              onClick={onConnectWhoop}
+            >
+              Connect WHOOP
+            </button>
+          ) : null}
+
+          {showWhoopDisconnect ? (
+            <button
+              type="button"
+              className="rounded-full border border-white/10 px-3 py-2 text-xs uppercase tracking-[0.18em] text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+              onClick={onDisconnectWhoop}
+            >
+              Disconnect WHOOP
+            </button>
+          ) : null}
+
+          {showResetAiUsage ? (
+            <button
+              type="button"
+              className="rounded-full border border-white/10 px-3 py-2 text-xs uppercase tracking-[0.18em] text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+              onClick={onResetAiUsage}
+            >
+              Reset today&apos;s counters
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </article>
+  )
+}
+
+function AiPreferencesSection({ profile, onPreferenceChange }) {
+  if (!profile || typeof onPreferenceChange !== 'function') {
+    return null
+  }
+
+  return (
+    <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+            AI Preferences
+          </h3>
+          <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
+            Tunes future AI responses. No AI call starts from this panel.
+          </p>
+        </div>
+      </div>
+
+      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)] sm:grid-cols-2">
+        {AI_PREFERENCE_CONTROLS.map((control) => (
+          <label
+            key={control.key}
+            className="flex min-h-11 items-center gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+          >
+            <input
+              type="checkbox"
+              className="h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
+              checked={Boolean(profile.explicit?.[control.key])}
+              onChange={(event) => onPreferenceChange(control.key, event.target.checked)}
+            />
+            <span>{control.label}</span>
+          </label>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+function AutomationSettingsSection({
+  autoDailyBriefingState,
+  onAutoDailyBriefingChange,
+  onSourceAutoRefreshChange,
+  sourceAutoRefreshState,
+}) {
+  const sourceLastCompleted = sourceAutoRefreshState?.lastSourceRefreshCompletedAt
+  const sourceStatus = sourceAutoRefreshState?.lastSourceRefreshStatus
+  const autoDailyStatus = autoDailyBriefingState?.lastAutoDailyBriefingStatus
+  const autoDailyDate = autoDailyBriefingState?.lastAutoDailyBriefingDate
+
+  return (
+    <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <div>
+        <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+          Automation
+        </h3>
+        <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
+          Local refresh preferences.
+        </p>
+      </div>
+
+      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)]">
+        <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]">
+          <input
+            type="checkbox"
+            className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
+            checked={sourceAutoRefreshState?.autoRefreshEnabled !== false}
+            onChange={(event) => onSourceAutoRefreshChange?.(event.target.checked)}
+          />
+          <span>
+            <span className="block text-[color:var(--text-primary)]">
+              Auto-refresh sources hourly
+            </span>
+            {sourceLastCompleted || sourceStatus ? (
+              <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
+                {sourceLastCompleted ? `Last refreshed ${formatSyncLabel(sourceLastCompleted)}` : 'Not refreshed yet'}
+                {sourceStatus && sourceStatus !== 'idle' ? ` / ${sourceStatus}` : ''}
+              </span>
+            ) : null}
+          </span>
+        </label>
+
+        <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]">
+          <input
+            type="checkbox"
+            className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
+            checked={Boolean(autoDailyBriefingState?.autoDailyBriefingEnabled)}
+            onChange={(event) => onAutoDailyBriefingChange?.(event.target.checked)}
+          />
+          <span>
+            <span className="block text-[color:var(--text-primary)]">
+              Auto-generate Daily Briefing once per day
+            </span>
+            <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
+              Runs once on first open each day after sources refresh. Uses OpenAI.
+            </span>
+            {autoDailyDate && autoDailyStatus && autoDailyStatus !== 'idle' ? (
+              <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
+                Last auto check {autoDailyDate} / {autoDailyStatus}
+              </span>
+            ) : null}
+          </span>
+        </label>
+      </div>
+    </section>
+  )
+}
+
+function DesktopSettingsSection() {
+  const getDesktopApi = () =>
+    typeof window === 'undefined' ? null : window.northlineDesktop
+  const [isDesktop] = useState(() => Boolean(getDesktopApi()?.isDesktop))
+  const [startupEnabled, setStartupEnabled] = useState(false)
+  const [isLoading, setIsLoading] = useState(isDesktop)
+  const [statusMessage, setStatusMessage] = useState('')
+
+  useEffect(() => {
+    if (!isDesktop) {
+      return
+    }
+
+    const desktopApi = getDesktopApi()
+
+    let isMounted = true
+
+    desktopApi
+      .getStartupEnabled()
+      .then((enabled) => {
+        if (isMounted) {
+          setStartupEnabled(Boolean(enabled))
+        }
+      })
+      .catch(() => {
+        if (isMounted) {
+          setStatusMessage('Startup setting is unavailable.')
+        }
+      })
+      .finally(() => {
+        if (isMounted) {
+          setIsLoading(false)
+        }
+      })
+
+    return () => {
+      isMounted = false
+    }
+  }, [isDesktop])
+
+  if (!isDesktop) {
+    return null
+  }
+
+  const handleStartupChange = async (event) => {
+    const nextEnabled = event.target.checked
+
+    setStartupEnabled(nextEnabled)
+    setIsLoading(true)
+    setStatusMessage('')
+
+    try {
+      const persistedValue = await getDesktopApi().setStartupEnabled(nextEnabled)
+      const persistedEnabled = Boolean(persistedValue)
+
+      setStartupEnabled(persistedEnabled)
+      setStatusMessage(persistedEnabled ? 'Northline opens at login.' : 'Startup at login is off.')
+    } catch {
+      setStartupEnabled(!nextEnabled)
+      setStatusMessage('Startup setting could not be updated.')
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  return (
+    <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <div>
+        <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+          Desktop
+        </h3>
+        <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
+          Native app preferences.
+        </p>
+      </div>
+
+      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)]">
+        <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]">
+          <input
+            type="checkbox"
+            className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
+            checked={startupEnabled}
+            disabled={isLoading}
+            onChange={handleStartupChange}
+          />
+          <span>
+            <span className="block text-[color:var(--text-primary)]">
+              Open Northline at login
+            </span>
+            <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
+              Starts the desktop app when Windows starts.
+            </span>
+            {statusMessage ? (
+              <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
+                {statusMessage}
+              </span>
+            ) : null}
+          </span>
+        </label>
+      </div>
+    </section>
+  )
+}
+
+function getBackgroundStatusLabel(background) {
+  if (!background) {
+    return 'Loading'
+  }
+
+  if (background.provider === 'pexels' && background.status === 'live') {
+    return 'Pexels live'
+  }
+
+  if (background.provider === 'pexels' && background.status === 'cached') {
+    return 'Pexels cached'
+  }
+
+  return 'Fallback'
+}
+
+function BackgroundSettingsSection({
+  background,
+  onPreferenceChange,
+  onRefresh,
+  preferences,
+  refreshState,
+}) {
+  if (!preferences || typeof onPreferenceChange !== 'function') {
+    return null
+  }
+
+  const statusLabel = getBackgroundStatusLabel(background)
+  const RefreshIcon = commonIconMap.refresh
+  const refreshCooldownSeconds = refreshState?.cooldownSeconds ?? 0
+  const isRefreshDisabled = Boolean(refreshState?.isRefreshing || refreshCooldownSeconds > 0)
+  const refreshStatus = refreshState?.isRefreshing
+    ? 'Refreshing background...'
+    : refreshCooldownSeconds > 0
+      ? `Refresh available in ${refreshCooldownSeconds}s.`
+      : refreshState?.error || refreshState?.message || ''
+
+  return (
+    <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+            Background
+          </h3>
+          <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
+            {statusLabel}
+          </p>
+        </div>
+        <button
+          type="button"
+          className="inline-flex min-h-9 items-center gap-2 rounded-full border border-white/10 bg-white/6 px-3 py-2 text-xs font-medium text-[color:var(--text-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-55"
+          onClick={onRefresh}
+          disabled={isRefreshDisabled || typeof onRefresh !== 'function'}
+          aria-label="Refresh background"
+          title={
+            refreshCooldownSeconds > 0
+              ? `Refresh available in ${refreshCooldownSeconds}s`
+              : 'Refresh background'
+          }
+        >
+          {createElement(RefreshIcon, {
+            className: `h-3.5 w-3.5 shrink-0 ${refreshState?.isRefreshing ? 'animate-spin' : ''}`,
+            strokeWidth: 1.8,
+          })}
+          <span>Refresh background</span>
+        </button>
+      </div>
+
+      {refreshStatus ? (
+        <p
+          className={`mt-3 rounded-2xl border border-white/8 bg-white/5 px-3 py-2 text-xs leading-5 ${
+            refreshState?.error
+              ? 'text-amber-100/82'
+              : 'text-[color:var(--text-soft)]'
+          }`}
+        >
+          {refreshStatus}
+        </p>
+      ) : null}
+
+      <div className="mt-4 grid gap-2 sm:grid-cols-3">
+        {BACKGROUND_MODE_OPTIONS.map((option) => {
+          const isActive = preferences.mode === option.id
+          const ModeIcon = commonIconMap[option.icon] ?? commonIconMap.backgroundDaily
+
+          return (
+            <button
+              key={option.id}
+              type="button"
+              className={`inline-flex min-h-10 items-center justify-center gap-2 rounded-2xl border px-2.5 py-2 text-xs font-medium transition duration-200 ${
+                isActive
+                  ? 'border-white/16 bg-white/12 text-[color:var(--text-primary)]'
+                  : 'border-white/8 bg-white/5 text-[color:var(--text-muted)] hover:border-white/16 hover:text-[color:var(--text-primary)]'
+              }`}
+              onClick={() => onPreferenceChange({ mode: option.id })}
+            >
+              {createElement(ModeIcon, { className: 'h-3.5 w-3.5 shrink-0', strokeWidth: 1.8 })}
+              <span className="truncate">{option.label}</span>
+            </button>
+          )
+        })}
+      </div>
+
+      <div className="mt-4 grid gap-3 text-sm text-[color:var(--text-muted)]">
+        <label className="block rounded-2xl border border-white/10 bg-white/6 px-3 py-2">
+          <span className="flex items-center justify-between gap-3">
+            <span>Overlay strength</span>
+            <span className="text-[color:var(--text-soft)]">{preferences.overlayStrength}%</span>
+          </span>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={preferences.overlayStrength}
+            onChange={(event) =>
+              onPreferenceChange({ overlayStrength: Number(event.target.value) })
+            }
+            className="mt-2 h-2 w-full accent-[color:var(--icon-primary)]"
+          />
+        </label>
+
+        <label className="block rounded-2xl border border-white/10 bg-white/6 px-3 py-2">
+          <span className="flex items-center justify-between gap-3">
+            <span>Blur strength</span>
+            <span className="text-[color:var(--text-soft)]">{preferences.blurStrength}px</span>
+          </span>
+          <input
+            type="range"
+            min="0"
+            max="12"
+            value={preferences.blurStrength}
+            onChange={(event) =>
+              onPreferenceChange({ blurStrength: Number(event.target.value) })
+            }
+            className="mt-2 h-2 w-full accent-[color:var(--icon-primary)]"
+          />
+        </label>
+      </div>
+
+    </section>
+  )
+}
+
+export default function DataSourcesPanel({
+  aiPreferenceProfile,
+  autoDailyBriefingState,
+  background,
+  backgroundPreferences,
+  backendStatus,
+  isOpen,
+  onClose,
+  onAiPreferenceChange,
+  onAutoDailyBriefingChange,
+  onBackgroundRefresh,
+  onBackgroundPreferenceChange,
+  onConnectWhoop,
+  onDisconnectWhoop,
+  onResetAiUsage,
+  onSourceAutoRefreshChange,
+  backgroundRefreshState,
+  sources,
+  sourceAutoRefreshState,
+}) {
+  if (!isOpen) {
+    return null
+  }
+
+  const CloseIcon = commonIconMap.close
+  const PanelIcon = commonIconMap.sourcePanelTitle
+  const panelSources = sortSources([buildBackendSource(backendStatus), ...(sources ?? [])])
+
+  return (
+    <div className="fixed inset-0 z-40">
+      <button
+        type="button"
+        aria-label="Close data sources panel"
+        className="absolute inset-0 bg-slate-950/50 backdrop-blur-[2px]"
+        onClick={onClose}
+      />
+
+      <div className="absolute inset-y-0 right-0 w-full max-w-[34rem] p-4 sm:p-6">
+        <section className="glass-panel flex h-full flex-col overflow-hidden rounded-[32px] border border-[color:var(--panel-border)] bg-[color:var(--panel-bg)] shadow-[var(--panel-shadow)] backdrop-blur-2xl">
+          <div className="flex items-start justify-between gap-4 border-b border-white/10 px-5 py-5 sm:px-6">
+            <div>
+              <div className="flex items-center gap-2 text-[color:var(--icon-primary)]">
+                {createElement(PanelIcon, { className: 'h-[18px] w-[18px]', strokeWidth: 1.8 })}
+                <p className="text-xs uppercase tracking-[0.24em] text-[color:var(--text-soft)]">
+                  Data sources
+                </p>
+              </div>
+              <h2 className="mt-3 font-[var(--font-display)] text-3xl font-semibold tracking-[-0.03em] text-[color:var(--text-primary)]">
+                Source status.
+              </h2>
+              <p className="mt-2 max-w-lg text-sm leading-6 text-[color:var(--text-muted)]">
+                Live integrations, local settings, and source health in one place. Missing
+                sources stay clearly marked instead of creating fake evidence.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/10 text-[color:var(--icon-primary)] transition duration-200 hover:border-white/20"
+              onClick={onClose}
+              aria-label="Close"
+              title="Close"
+            >
+              {createElement(CloseIcon, { className: 'h-4 w-4', strokeWidth: 1.8 })}
+            </button>
+          </div>
+
+          <div className="signal-scrollbar flex-1 space-y-3 overflow-y-auto px-5 py-5 sm:px-6">
+            <BackgroundSettingsSection
+              background={background}
+              onPreferenceChange={onBackgroundPreferenceChange}
+              onRefresh={onBackgroundRefresh}
+              preferences={backgroundPreferences}
+              refreshState={backgroundRefreshState}
+            />
+
+            <AutomationSettingsSection
+              autoDailyBriefingState={autoDailyBriefingState}
+              onAutoDailyBriefingChange={onAutoDailyBriefingChange}
+              onSourceAutoRefreshChange={onSourceAutoRefreshChange}
+              sourceAutoRefreshState={sourceAutoRefreshState}
+            />
+
+            <DesktopSettingsSection />
+
+            <AiPreferencesSection
+              onPreferenceChange={onAiPreferenceChange}
+              profile={aiPreferenceProfile}
+            />
+
+            {panelSources.map((source) => (
+              <SourceRow
+                key={source.name}
+                onConnectWhoop={onConnectWhoop}
+                onDisconnectWhoop={onDisconnectWhoop}
+                onResetAiUsage={onResetAiUsage}
+                source={source}
+              />
+            ))}
+          </div>
+        </section>
+      </div>
+    </div>
+  )
+}

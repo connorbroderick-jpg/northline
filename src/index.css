@@ -1,0 +1,191 @@
+@import "tailwindcss";
+
+:root {
+  --font-body: "Aptos", "Segoe UI", sans-serif;
+  --font-display: "Aptos Display", "Trebuchet MS", "Aptos", sans-serif;
+  --accent: #8de3ff;
+  --accent-strong: #b8c8ff;
+}
+
+:root,
+:root[data-theme='dark'] {
+  --bg-base: #05101d;
+  --bg-secondary: #12243e;
+  --bg-tertiary: #4d3857;
+  --text-primary: #f6fbff;
+  --text-muted: rgba(228, 240, 255, 0.74);
+  --text-soft: rgba(214, 228, 246, 0.5);
+  --icon-primary: #eef6ff;
+  --icon-muted: rgba(225, 237, 252, 0.72);
+  --icon-soft: rgba(214, 228, 246, 0.52);
+  --panel-bg: rgba(12, 18, 32, 0.24);
+  --panel-bg-strong: rgba(8, 14, 28, 0.42);
+  --panel-bg-hover: rgba(22, 32, 54, 0.48);
+  --panel-border: rgba(198, 219, 255, 0.12);
+  --panel-shadow: 0 24px 84px rgba(1, 6, 18, 0.22);
+  --surface-soft: rgba(255, 255, 255, 0.035);
+  --surface-strong: rgba(255, 255, 255, 0.065);
+}
+
+:root[data-theme='light'] {
+  --bg-base: #edf2fb;
+  --bg-secondary: #d9e5f6;
+  --bg-tertiary: #f8dddf;
+  --text-primary: #10223c;
+  --text-muted: rgba(16, 34, 60, 0.82);
+  --text-soft: rgba(16, 34, 60, 0.58);
+  --icon-primary: #143256;
+  --icon-muted: rgba(20, 50, 86, 0.74);
+  --icon-soft: rgba(20, 50, 86, 0.5);
+  --panel-bg: rgba(244, 248, 254, 0.24);
+  --panel-bg-strong: rgba(246, 250, 255, 0.46);
+  --panel-bg-hover: rgba(248, 251, 255, 0.62);
+  --panel-border: rgba(88, 110, 146, 0.2);
+  --panel-shadow: 0 18px 46px rgba(92, 116, 160, 0.12);
+  --surface-soft: rgba(246, 250, 255, 0.26);
+  --surface-strong: rgba(248, 251, 255, 0.46);
+}
+
+:root[data-theme='light'] .readiness-option {
+  color: var(--icon-primary) !important;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  height: 100%;
+  overflow: hidden;
+  background: #101826;
+}
+
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-body);
+  color: var(--text-primary);
+  background: transparent;
+}
+
+button,
+textarea,
+input {
+  font: inherit;
+}
+
+::selection {
+  background: rgba(141, 227, 255, 0.28);
+}
+
+#root {
+  height: 100%;
+  overflow: hidden;
+}
+
+.signal-shell {
+  position: relative;
+  isolation: isolate;
+  background: var(--signal-background-gradient, #05101d);
+}
+
+.signal-background-base,
+.signal-background-image-layer,
+.signal-background-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.signal-background-base {
+  z-index: 0;
+  background-color: var(--bg-base);
+  background-image: var(--signal-background-image), var(--signal-background-gradient);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+.signal-background-mode-gradient .signal-background-base {
+  background-image: var(--signal-background-gradient);
+}
+
+.signal-background-image-layer {
+  z-index: 1;
+  background-image: var(--signal-daily-background-image);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  filter: blur(var(--signal-background-blur, 0px)) saturate(1.04) contrast(0.96);
+  opacity: var(--signal-daily-background-opacity, 0);
+  transform: scale(var(--signal-background-blur-scale, 1));
+  transition: opacity 520ms ease, filter 220ms ease, transform 220ms ease;
+  will-change: opacity, filter, transform;
+}
+
+.signal-background-overlay {
+  z-index: 2;
+  background: var(--signal-background-overlay);
+}
+
+.glass-panel {
+  position: relative;
+  overflow: hidden;
+}
+
+.glass-panel::before {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  border-radius: inherit;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.015));
+  opacity: 0.34;
+  pointer-events: none;
+}
+
+.glass-panel::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(140deg, rgba(255, 255, 255, 0.045), transparent 24%, rgba(255, 255, 255, 0.02) 70%, transparent);
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.signal-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(141, 227, 255, 0.26) transparent;
+}
+
+.signal-scrollbar::-webkit-scrollbar {
+  width: 10px;
+}
+
+.signal-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.signal-scrollbar::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(141, 227, 255, 0.24);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.signal-fade-up {
+  animation: signal-fade-up 420ms ease-out;
+}
+
+@keyframes signal-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

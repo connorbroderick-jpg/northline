@@ -1,0 +1,2726 @@
+const DAY_IN_MS = 24 * 60 * 60 * 1000
+const SOON_DAYS = 3
+const STALE_TASK_DAYS = 7
+const SOURCE_STALE_AFTER_MS = 6 * 60 * 60 * 1000
+
+const SOURCE_URL_DENYLIST_HOSTS = new Set([
+  'api.openai.com',
+  'api.todoist.com',
+  'api.prod.whoop.com',
+  'www.googleapis.com',
+])
+
+const SOURCE_URL_SECRET_PATTERN =
+  /(?:access_token|api[_-]?key|client_secret|refresh_token|id_token|authorization)=/i
+
+function cleanText(value, maxLength = null) {
+  const text = String(value ?? '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (!maxLength || text.length <= maxLength) {
+    return text
+  }
+
+  return `${text.slice(0, maxLength - 3).trimEnd()}...`
+}
+
+function shortenTitle(value, maxLength = 60) {
+  return cleanText(value, maxLength)
+}
+
+function parseLocalDate(value) {
+  if (!value) {
+    return null
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value
+  }
+
+  const normalizedValue = String(value).trim()
+  const isoDateParts = normalizedValue.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  const date = isoDateParts
+    ? new Date(Number(isoDateParts[1]), Number(isoDateParts[2]) - 1, Number(isoDateParts[3]))
+    : new Date(normalizedValue)
+
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function formatDate(value) {
+  if (!value) {
+    return ''
+  }
+
+  const date = parseLocalDate(value)
+
+  if (!date) {
+    return String(value)
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+  }).format(date)
+}
+
+function formatTime(value) {
+  if (!value) {
+    return ''
+  }
+
+  const date = value instanceof Date ? value : new Date(value)
+
+  if (Number.isNaN(date.getTime())) {
+    return ''
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date)
+}
+
+function formatRange(start, end) {
+  const startLabel = formatTime(start)
+  const endLabel = formatTime(end)
+
+  return startLabel && endLabel ? `${startLabel}-${endLabel}` : startLabel || ''
+}
+
+function formatDaysPhrase(days) {
+  if (days === null || days === undefined) {
+    return ''
+  }
+
+  if (days < 0) {
+    return `${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'} overdue`
+  }
+
+  if (days === 0) {
+    return 'due today'
+  }
+
+  return `due in ${days} day${days === 1 ? '' : 's'}`
+}
+
+function getTodoistDateTitlePrefix(task) {
+  if (!task.dueDate) {
+    return 'Stale Task'
+  }
+
+  if (task.daysUntilDue === 0) {
+    return 'Do today'
+  }
+
+  if (task.daysUntilDue === 1) {
+    return 'Do tomorrow'
+  }
+
+  return `Scheduled for ${formatDate(task.dueDate)}`
+}
+
+function getTodoistDateSignal(task) {
+  if (!task.dueDate) {
+    return ''
+  }
+
+  if (task.daysUntilDue === 0) {
+    return 'marked Do today'
+  }
+
+  if (task.daysUntilDue === 1) {
+    return 'marked Do tomorrow'
+  }
+
+  return `scheduled for ${formatDate(task.dueDate)}`
+}
+
+function getTodoistDateDetailLabel(task) {
+  if (task.daysUntilDue === 0) {
+    return 'Do today'
+  }
+
+  if (task.daysUntilDue === 1) {
+    return 'Do tomorrow'
+  }
+
+  return 'Scheduled for'
+}
+
+function formatReviewPhrase(days) {
+  if (days === null || days === undefined) {
+    return ''
+  }
+
+  if (days < 0) {
+    return `${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'} overdue for review`
+  }
+
+  if (days === 0) {
+    return 'due for review today'
+  }
+
+  return `due for review in ${days} day${days === 1 ? '' : 's'}`
+}
+
+function parseSheetDate(value) {
+  if (!value) {
+    return null
+  }
+
+  const normalizedValue = String(value).trim()
+  const isoDateParts = normalizedValue.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+
+  if (isoDateParts) {
+    return new Date(Number(isoDateParts[1]), Number(isoDateParts[2]) - 1, Number(isoDateParts[3]))
+  }
+
+  const parsedTime = new Date(normalizedValue).getTime()
+
+  if (!Number.isNaN(parsedTime)) {
+    return new Date(parsedTime)
+  }
+
+  const dateParts = normalizedValue.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/)
+
+  if (!dateParts) {
+    return null
+  }
+
+  const month = Number(dateParts[1]) - 1
+  const day = Number(dateParts[2])
+  const year =
+    dateParts[3].length === 2 ? Number(`20${dateParts[3]}`) : Number(dateParts[3])
+  const date = new Date(year, month, day)
+
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function getDaysUntil(date, now) {
+  if (!date) {
+    return null
+  }
+
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const startOfTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+
+  return Math.ceil((startOfTarget - startOfToday) / DAY_IN_MS)
+}
+
+function isSameLocalDay(date, comparisonDate) {
+  return (
+    date.getFullYear() === comparisonDate.getFullYear() &&
+    date.getMonth() === comparisonDate.getMonth() &&
+    date.getDate() === comparisonDate.getDate()
+  )
+}
+
+function isOpenSheetStatus(status) {
+  const normalizedStatus = String(status ?? '').toLowerCase()
+
+  return !['done', 'complete', 'completed', 'submitted', 'closed', 'archived'].some((closedStatus) =>
+    normalizedStatus.includes(closedStatus),
+  )
+}
+
+function isActiveProjectStatus(status) {
+  return ['in progress', 'active', 'working'].includes(String(status ?? '').trim().toLowerCase())
+}
+
+function formatWeeklyMinimum(value) {
+  const text = cleanText(value)
+
+  if (!text) {
+    return ''
+  }
+
+  if (/\b(h|hr|hrs|hour|hours|per week|wk)\b/i.test(text)) {
+    return text
+  }
+
+  return `${text} hr`
+}
+
+function formatWeeklyMinimumReason(value) {
+  const text = cleanText(value)
+  const numericValue = Number(text)
+
+  if (Number.isFinite(numericValue) && numericValue > 0) {
+    return `${numericValue} hour${numericValue === 1 ? '' : 's'}`
+  }
+
+  return formatWeeklyMinimum(text)
+}
+
+function isActiveApplicationStatus(status) {
+  const normalizedStatus = String(status ?? '').trim().toLowerCase()
+
+  if (!normalizedStatus) {
+    return false
+  }
+
+  return [
+    'active',
+    'in progress',
+    'working',
+    'drafting',
+    'follow up',
+    'follow-up',
+    'interview',
+    'waiting',
+    'pending',
+  ].some((activeStatus) => normalizedStatus.includes(activeStatus))
+}
+
+function getPriorityValue(row) {
+  return typeof row.priorityValue === 'number' ? row.priorityValue : 1
+}
+
+function normalizeBoolean(value) {
+  if (value === true) {
+    return true
+  }
+
+  if (value === false) {
+    return false
+  }
+
+  return ['1', 'checked', 'true', 'x', 'yes'].includes(
+    String(value ?? '').trim().toLowerCase(),
+  )
+}
+
+function isIgnoredTopic(topic) {
+  if (!isOpenSheetStatus(topic.status)) {
+    return true
+  }
+
+  const searchText = `${topic.status ?? ''} ${topic.notes ?? ''}`.toLowerCase()
+
+  return /\b(ignore|ignored|skip|skipped|archived?)\b/.test(searchText)
+}
+
+function formatTopicDigitizationDetail(topic) {
+  return [
+    cleanText(topic.topic, 90),
+    topic.course ? `Course: ${cleanText(topic.course, 60)}` : '',
+    topic.level ? `Level: ${cleanText(topic.level, 60)}` : '',
+    topic.learnedDate ? `Last reviewed: ${formatDate(topic.learnedDate)}` : '',
+    topic.reviewDateObject ? `Review: ${formatDate(topic.reviewDateObject)}` : '',
+    topic.hasPriority ? `Priority: ${topic.priority}` : '',
+  ]
+    .filter(Boolean)
+    .join(' / ')
+}
+
+function getTopicDigitizationUrgency(topics) {
+  const highPriorityCount = topics.filter((topic) => topic.priority >= 3).length
+  const reviewDueSoonCount = topics.filter(
+    (topic) => topic.daysUntilReview !== null && topic.daysUntilReview <= SOON_DAYS,
+  ).length
+  const highPriorityDueSoonCount = topics.filter(
+    (topic) =>
+      topic.priority >= 3 &&
+      topic.daysUntilReview !== null &&
+      topic.daysUntilReview <= SOON_DAYS,
+  ).length
+
+  if (highPriorityDueSoonCount >= 3) {
+    return 4
+  }
+
+  if (highPriorityCount > 0 || reviewDueSoonCount > 0) {
+    return 3
+  }
+
+  return 2
+}
+
+function getSourceStatus(mode, liveLabel) {
+  if (mode === 'live') {
+    return liveLabel
+  }
+
+  if (mode === 'error') {
+    return 'Error'
+  }
+
+  if (mode === 'unavailable') {
+    return 'Unavailable'
+  }
+
+  return 'Not connected'
+}
+
+function extractUrl(value) {
+  const match = String(value ?? '').match(/https?:\/\/[^\s<>"')]+/i)
+
+  return match ? match[0].replace(/[.,;:!?]+$/, '') : ''
+}
+
+function getSafeSourceUrl(value) {
+  const candidate = typeof value === 'string' && value.startsWith('http')
+    ? value
+    : extractUrl(value)
+
+  if (!candidate || SOURCE_URL_SECRET_PATTERN.test(candidate)) {
+    return null
+  }
+
+  try {
+    const url = new URL(candidate)
+    const hostname = url.hostname.toLowerCase()
+
+    if (!['http:', 'https:'].includes(url.protocol)) {
+      return null
+    }
+
+    if (
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname === '::1' ||
+      SOURCE_URL_DENYLIST_HOSTS.has(hostname)
+    ) {
+      return null
+    }
+
+    return url.toString()
+  } catch {
+    return null
+  }
+}
+
+function normalizeSourceHealth(mode, lastRefreshedAt, now = new Date()) {
+  if (mode === 'error') {
+    return 'error'
+  }
+
+  if (mode === 'unavailable' || mode === 'not_connected' || mode === 'idle') {
+    return 'unavailable'
+  }
+
+  if (mode === 'loading' || mode === 'mock') {
+    return 'warning'
+  }
+
+  if (mode === 'live') {
+    const refreshedAtDate = lastRefreshedAt ? new Date(lastRefreshedAt) : null
+
+    if (
+      refreshedAtDate &&
+      !Number.isNaN(refreshedAtDate.getTime()) &&
+      now.getTime() - refreshedAtDate.getTime() > SOURCE_STALE_AFTER_MS
+    ) {
+      return 'stale'
+    }
+
+    return 'healthy'
+  }
+
+  return 'warning'
+}
+
+function normalizeEvidenceFields(fields) {
+  return (Array.isArray(fields) ? fields : [])
+    .map((field) => {
+      if (!field) {
+        return null
+      }
+
+      if (typeof field === 'string') {
+        return cleanText(field, 96)
+      }
+
+      const label = cleanText(field.label ?? field.key, 36)
+      const value = cleanText(field.value, 96)
+
+      if (!label || !value) {
+        return null
+      }
+
+      return { label, value }
+    })
+    .filter(Boolean)
+}
+
+function buildSourceMetadata({
+  sourceType = 'unknown',
+  sourceName,
+  sourceDetail,
+  groupName,
+  lastRefreshedAt = null,
+  mode = 'live',
+  sourceHealth = null,
+  sourceUrl = null,
+  inclusionReason = '',
+  evidenceFields = [],
+}, now = new Date()) {
+  const refreshedDate = lastRefreshedAt ? new Date(lastRefreshedAt) : null
+  const normalizedLastRefreshedAt =
+    refreshedDate && !Number.isNaN(refreshedDate.getTime())
+      ? refreshedDate.toISOString()
+      : null
+  const metadata = {
+    sourceType,
+    sourceName: cleanText(sourceName || sourceDetail || 'Unknown source', 48),
+    sourceDetail: cleanText(sourceDetail || sourceName || 'Unknown', 48),
+    groupName: cleanText(groupName || 'Other', 48),
+    sourceHealth: sourceHealth ?? normalizeSourceHealth(mode, normalizedLastRefreshedAt, now),
+    inclusionReason: cleanText(inclusionReason, 180),
+    evidenceFields: normalizeEvidenceFields(evidenceFields),
+  }
+  const safeUrl = getSafeSourceUrl(sourceUrl)
+
+  if (normalizedLastRefreshedAt) {
+    metadata.lastRefreshedAt = normalizedLastRefreshedAt
+  }
+
+  if (safeUrl) {
+    metadata.sourceUrl = safeUrl
+  }
+
+  return metadata
+}
+
+function getOptionTimestamp(options, fallbackTimestamp = null) {
+  return options?.lastRefreshedAt ?? options?.syncedAt ?? fallbackTimestamp
+}
+
+function buildSheetMetadata({
+  sourceDetail,
+  groupName,
+  inclusionReason,
+  evidenceFields,
+  options = {},
+  sourceUrl = null,
+}, now) {
+  return buildSourceMetadata({
+    sourceType: 'sheets',
+    sourceName: 'Google Sheets',
+    sourceDetail,
+    groupName,
+    lastRefreshedAt: getOptionTimestamp(options),
+    mode: options.mode ?? 'live',
+    sourceUrl,
+    inclusionReason,
+    evidenceFields,
+  }, now)
+}
+
+function buildDetailText(sections) {
+  return sections
+    .map((section) => {
+      const body = Array.isArray(section.items)
+        ? section.items.filter(Boolean).join(' ')
+        : section.body
+      return [section.title, body].filter(Boolean).join(': ')
+    })
+    .filter(Boolean)
+    .join(' ')
+}
+
+function buildCard({
+  id,
+  category,
+  tone,
+  urgency,
+  title,
+  summary,
+  detailSections,
+  actionLabel,
+  source,
+  sourceStatus,
+  estimatedTime = null,
+  dueDate = null,
+  createdAt,
+  sourceUrl = null,
+  sourcePayload = null,
+  decisionLabel = null,
+  issueKey = null,
+  inclusionReason = '',
+  evidenceFields = [],
+  sourceMetadata = null,
+}) {
+  const normalizedSections = detailSections.filter((section) => {
+    if (!section) {
+      return false
+    }
+
+    if (Array.isArray(section.items)) {
+      return section.items.filter(Boolean).length > 0
+    }
+
+    return Boolean(section.body)
+  })
+  const normalizedEvidenceFields = normalizeEvidenceFields(
+    evidenceFields.length ? evidenceFields : sourceMetadata?.evidenceFields,
+  )
+  const normalizedInclusionReason =
+    cleanText(inclusionReason || sourceMetadata?.inclusionReason || '', 180)
+  const safeSourceUrl = getSafeSourceUrl(sourceUrl)
+  const normalizedSourceMetadata = sourceMetadata
+    ? buildSourceMetadata({
+        ...sourceMetadata,
+        sourceUrl: safeSourceUrl ?? sourceMetadata.sourceUrl,
+        inclusionReason: normalizedInclusionReason,
+        evidenceFields: normalizedEvidenceFields,
+      }, createdAt ? new Date(createdAt) : new Date())
+    : null
+
+  return {
+    id,
+    category,
+    decisionLabel,
+    tone,
+    urgency,
+    title: shortenTitle(title),
+    summary: cleanText(summary, 180),
+    detail: buildDetailText(normalizedSections) || cleanText(summary, 180),
+    detailSections: normalizedSections,
+    actionLabel,
+    source,
+    sourceStatus,
+    estimatedTime,
+    dueDate,
+    createdAt,
+    sourceUrl: safeSourceUrl,
+    inclusionReason: normalizedInclusionReason,
+    evidenceFields: normalizedEvidenceFields,
+    sourceMetadata: normalizedSourceMetadata,
+    issueKey:
+      issueKey ??
+      [source, id, category, dueDate ? String(dueDate).slice(0, 10) : '']
+        .filter(Boolean)
+        .join('|')
+        .toLowerCase(),
+    sourcePayload,
+  }
+}
+
+function inferTodoistCategory(task) {
+  const searchText = `${task.content} ${task.description}`.toLowerCase()
+
+  if (
+    searchText.includes('email') ||
+    searchText.includes('onboarding') ||
+    searchText.includes('admin')
+  ) {
+    return 'Admin'
+  }
+
+  if (
+    searchText.includes('class') ||
+    searchText.includes('study') ||
+    searchText.includes('notes')
+  ) {
+    return 'School'
+  }
+
+  if (
+    searchText.includes('workout') ||
+    searchText.includes('walk') ||
+    searchText.includes('recovery')
+  ) {
+    return 'Health'
+  }
+
+  return 'Projects'
+}
+
+function getTodoistDueDate(task) {
+  return task.dueDate || task.due?.date || task.due?.datetime || null
+}
+
+function getTodoistDaysUntil(task, now) {
+  const dueDate = getTodoistDueDate(task)
+
+  if (!dueDate) {
+    return null
+  }
+
+  const parsedDueDate = parseLocalDate(dueDate)
+
+  return parsedDueDate ? getDaysUntil(parsedDueDate, now) : null
+}
+
+function normalizeTodoistLabels(task) {
+  return Array.isArray(task.labels)
+    ? task.labels.map((label) => String(label).trim()).filter(Boolean)
+    : []
+}
+
+function isWaitingTodoistTask(task) {
+  const waitingLabels = ['waiting', 'wait', 'blocked', 'on hold']
+
+  return normalizeTodoistLabels(task).some((label) => {
+    const normalizedLabel = label.toLowerCase()
+    return waitingLabels.some((waitingLabel) => normalizedLabel === waitingLabel)
+  })
+}
+
+function formatWaitingTaskDetail(task) {
+  return [
+    cleanText(task.content, 90),
+    task.projectName ? `Project: ${task.projectName}` : '',
+    task.dueDate ? `Dated: ${formatDate(task.dueDate)}` : '',
+    typeof task.ageDays === 'number' ? `Age: ${task.ageDays} days` : '',
+    task.url ? `URL: ${task.url}` : '',
+  ]
+    .filter(Boolean)
+    .join(' / ')
+}
+
+function getWaitingTaskUrgency(task) {
+  if (task.isOverdue || (typeof task.daysUntilDue === 'number' && task.daysUntilDue <= 1)) {
+    return 5
+  }
+
+  if (
+    (typeof task.ageDays === 'number' && task.ageDays > 14) ||
+    (typeof task.daysUntilDue === 'number' && task.daysUntilDue >= 0 && task.daysUntilDue <= 7)
+  ) {
+    return 4
+  }
+
+  if (typeof task.ageDays === 'number' && task.ageDays > STALE_TASK_DAYS) {
+    return 3
+  }
+
+  return 2
+}
+
+export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), options = {}) {
+  if (mode !== 'live' || !tasks.length) {
+    return []
+  }
+
+  const createdAt = new Date().toISOString()
+  const sourceStatus = getSourceStatus(mode, 'Live read-only sync')
+  const metadataOptions = { ...options, mode }
+  const enrichedTasks = tasks.map((task) => {
+    const daysUntilDue = getTodoistDaysUntil(task, now)
+    const isOverdue = Boolean(task.isOverdue) || (daysUntilDue !== null && daysUntilDue < 0)
+    const isDueSoon = daysUntilDue !== null && daysUntilDue >= 0 && daysUntilDue <= SOON_DAYS
+    const isHighPriority = Number(task.priority ?? 0) >= 4
+    const isStale =
+      typeof task.ageDays === 'number' && task.ageDays >= STALE_TASK_DAYS && !isOverdue
+    const isWaiting = isWaitingTodoistTask(task)
+
+    return {
+      ...task,
+      dueDate: getTodoistDueDate(task),
+      daysUntilDue,
+      isOverdue,
+      isDueSoon,
+      isHighPriority,
+      isStale,
+      isWaiting,
+      isOverdueForFollowUp: isWaiting && isOverdue,
+      signalScore:
+        Number(isOverdue) * 100 +
+        Number(isDueSoon) * 60 +
+        Number(isHighPriority) * 35 +
+        Number(isStale) * 25 +
+        Number(task.priority ?? 0),
+    }
+  })
+  const waitingTasks = enrichedTasks.filter((task) => task.isWaiting)
+  const waitingReason =
+    'Included because these Todoist tasks are labeled waiting, blocked, wait, or on hold.'
+  const waitingCard = waitingTasks.length
+    ? buildCard({
+        id: `todoist-waiting-${createdAt.slice(0, 10)}`,
+        category: 'Todoist',
+        tone: 'Waiting on',
+        urgency: Math.max(...waitingTasks.map(getWaitingTaskUrgency)),
+        title: `Waiting On: ${waitingTasks.length} item${waitingTasks.length === 1 ? '' : 's'}`,
+        summary: `You are waiting on ${waitingTasks.length} blocked item${waitingTasks.length === 1 ? '' : 's'}. Follow up only if one has been waiting too long.`,
+        detailSections: [
+          {
+            title: 'Waiting tasks',
+            items: waitingTasks.slice(0, 6).map(formatWaitingTaskDetail),
+          },
+          {
+            title: 'Why flagged',
+            items: [
+              'These Todoist tasks have a waiting, wait, blocked, or on hold label.',
+              waitingTasks.some((task) => task.isOverdueForFollowUp)
+                ? 'At least one waiting item is overdue for follow-up.'
+                : 'They are grouped so they do not look like active work to schedule.',
+            ],
+          },
+          {
+            title: 'Suggested action',
+            items: ['Follow up only if an item is old, time-sensitive, or has a date that needs attention.'],
+          },
+          { title: 'Source', items: ['Todoist read-only task sync'] },
+        ],
+        actionLabel: 'Review waiting items',
+        source: 'Todoist',
+        sourceStatus,
+        estimatedTime: '5 min',
+        dueDate: waitingTasks.find((task) => task.dueDate)?.dueDate ?? null,
+        createdAt,
+        inclusionReason: waitingReason,
+        evidenceFields: [
+          { label: 'Waiting items', value: waitingTasks.length },
+          {
+            label: 'Overdue follow-ups',
+            value: waitingTasks.filter((task) => task.isOverdueForFollowUp).length,
+          },
+          {
+            label: 'Source rule',
+            value: 'waiting/blocked labels',
+          },
+        ],
+        sourceMetadata: buildSourceMetadata({
+          sourceType: 'todoist',
+          sourceName: 'Todoist',
+          sourceDetail: 'Todoist',
+          groupName: 'Tasks',
+          lastRefreshedAt: getOptionTimestamp(metadataOptions),
+          mode,
+          inclusionReason: waitingReason,
+          evidenceFields: [
+            { label: 'Waiting items', value: waitingTasks.length },
+            {
+              label: 'Overdue follow-ups',
+              value: waitingTasks.filter((task) => task.isOverdueForFollowUp).length,
+            },
+          ],
+        }, now),
+      })
+    : null
+  const candidates = enrichedTasks
+    .filter((task) => !task.isWaiting || task.isOverdueForFollowUp)
+    .map((task) => {
+      return {
+        ...task,
+        isStale: task.isWaiting ? false : task.isStale,
+      }
+    })
+    .filter((task) => task.isOverdue || task.isDueSoon || task.isHighPriority || task.isStale)
+    .sort((left, right) => {
+      if (right.signalScore !== left.signalScore) {
+        return right.signalScore - left.signalScore
+      }
+
+      return (left.daysUntilDue ?? 99) - (right.daysUntilDue ?? 99)
+    })
+    .slice(0, 4)
+
+  const signalCards = candidates.map((task) => {
+    const titlePrefix = task.dueDate ? getTodoistDateTitlePrefix(task) : 'Stale Task'
+    const whyFlagged = [
+      task.isOverdue || task.isDueSoon ? getTodoistDateSignal(task) : '',
+      task.isHighPriority ? `priority ${task.priority}` : '',
+      task.isStale ? `open for ${task.ageDays} days` : '',
+    ]
+      .filter(Boolean)
+      .join(', ')
+    const inclusionReason = `Included because this Todoist task is ${whyFlagged || 'dated soon, stale, or priority-tagged'}.`
+    const evidenceFields = [
+      task.projectName ? { label: 'Project', value: task.projectName } : null,
+      task.dueDate ? { label: getTodoistDateDetailLabel(task), value: formatDate(task.dueDate) } : null,
+      { label: 'Priority', value: task.priority ?? 'unknown' },
+      typeof task.ageDays === 'number' ? { label: 'Age', value: `${task.ageDays} days` } : null,
+    ].filter(Boolean)
+
+    return buildCard({
+      id: `todoist-${titlePrefix.toLowerCase().replace(/\s+/g, '-')}-${task.id}`,
+      category: task.isOverdue ? 'Urgent' : inferTodoistCategory(task),
+      tone: 'Todoist signal',
+      urgency: task.isOverdue || task.isHighPriority ? 3 : task.isDueSoon ? 2 : 1,
+      title: `${titlePrefix}: ${task.content}`,
+      summary: `${cleanText(task.content, 80)} is flagged for ${whyFlagged}.`,
+      detailSections: [
+        { title: 'Why flagged', items: [whyFlagged] },
+        {
+          title: 'Key details',
+          items: [
+            task.projectName ? `Project: ${task.projectName}` : '',
+            task.dueDate ? `${getTodoistDateDetailLabel(task)}: ${formatDate(task.dueDate)}` : 'Date: none',
+            `Priority: ${task.priority ?? 'unknown'}`,
+            typeof task.ageDays === 'number' ? `Age: ${task.ageDays} days` : '',
+          ],
+        },
+        {
+          title: 'Suggested action',
+          items: [
+            task.isStale
+              ? 'Clarify, defer, or close the task.'
+              : 'Choose the next concrete action and decide whether it belongs today.',
+          ],
+        },
+        { title: 'Source', items: ['Todoist read-only task sync'] },
+      ],
+      actionLabel: 'Review in Todoist',
+      source: 'Todoist',
+      sourceStatus,
+      estimatedTime: task.isStale ? '8 min' : '10 min',
+      dueDate: task.dueDate,
+      createdAt,
+      sourceUrl: task.url ?? null,
+      inclusionReason,
+      evidenceFields,
+      sourceMetadata: buildSourceMetadata({
+        sourceType: 'todoist',
+        sourceName: 'Todoist',
+        sourceDetail: 'Todoist',
+        groupName: 'Tasks',
+        lastRefreshedAt: getOptionTimestamp(metadataOptions),
+        mode,
+        sourceUrl: task.url ?? null,
+        inclusionReason,
+        evidenceFields,
+      }, now),
+      sourcePayload: {
+        taskId: task.id,
+        url: task.url ?? null,
+      },
+    })
+  })
+
+  return [waitingCard, ...signalCards].filter(Boolean)
+}
+
+export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) {
+  if (mode !== 'live') {
+    return []
+  }
+
+  const sourceStatus = getSourceStatus(mode, 'Live read-only sync')
+  const createdAt = new Date().toISOString()
+  const metadataOptions = { ...options, mode }
+  const cards = []
+  const assignments = Array.isArray(tabs.assignments) ? tabs.assignments : []
+  const topics = Array.isArray(tabs.topics) ? tabs.topics : []
+  const projects = Array.isArray(tabs.projects) ? tabs.projects : []
+  const adminItems = Array.isArray(tabs.admin) ? tabs.admin : []
+  const applications = Array.isArray(tabs.applications) ? tabs.applications : []
+
+  const undigitizedTopics = topics
+    .filter((topic) => topic.topic && !isIgnoredTopic(topic) && !normalizeBoolean(topic.obsidian))
+    .map((topic) => {
+      const reviewDate = parseSheetDate(topic.reviewDate)
+
+      return {
+        ...topic,
+        reviewDateObject: reviewDate,
+        daysUntilReview: getDaysUntil(reviewDate, now),
+        priority: getPriorityValue(topic),
+        hasPriority: Boolean(topic.priority || typeof topic.priorityValue === 'number'),
+      }
+    })
+    .sort((left, right) => {
+      if ((left.daysUntilReview ?? 99) !== (right.daysUntilReview ?? 99)) {
+        return (left.daysUntilReview ?? 99) - (right.daysUntilReview ?? 99)
+      }
+
+      return right.priority - left.priority
+    })
+
+  if (undigitizedTopics.length) {
+    const nearestReviewDate = undigitizedTopics.find((topic) => topic.reviewDateObject)?.reviewDateObject
+    const inclusionReason =
+      'Included because these topics are not digitized in Obsidian.'
+    const evidenceFields = [
+      { label: 'Topics', value: undigitizedTopics.length },
+      {
+        label: 'High priority',
+        value: undigitizedTopics.filter((topic) => topic.priority >= 3).length,
+      },
+      nearestReviewDate ? { label: 'Nearest review', value: formatDate(nearestReviewDate) } : null,
+    ].filter(Boolean)
+
+    cards.push(
+      buildCard({
+        id: 'topics-obsidian-missing',
+        category: 'School',
+        decisionLabel: 'Review',
+        tone: 'Review admin',
+        urgency: getTopicDigitizationUrgency(undigitizedTopics),
+        title: `Topics to Digitize: ${undigitizedTopics.length}`,
+        summary: `${undigitizedTopics.length} topic${undigitizedTopics.length === 1 ? '' : 's'} still need paper notes rewritten in Obsidian.`,
+        detailSections: [
+          {
+            title: 'Topics',
+            items: undigitizedTopics.map(formatTopicDigitizationDetail),
+          },
+          {
+            title: 'Why flagged',
+            items: [
+              'These topics are not marked as digitized in the Obsidian column, so they may be harder to review later.',
+            ],
+          },
+          {
+            title: 'Suggested action',
+            items: [
+              'Batch these into one light admin/review block, starting with the highest priority or nearest review date.',
+            ],
+          },
+          { title: 'Source', items: ['Google Sheets Topics tab'] },
+        ],
+        actionLabel: 'Digitize notes',
+        source: 'Google Sheets',
+        sourceStatus,
+        estimatedTime: `${undigitizedTopics.length} topic${undigitizedTopics.length === 1 ? '' : 's'}`,
+        dueDate: nearestReviewDate?.toISOString() ?? null,
+        createdAt,
+        issueKey: 'topics:obsidian-missing',
+        inclusionReason,
+        evidenceFields,
+        sourceMetadata: buildSheetMetadata({
+          sourceDetail: 'Topics',
+          groupName: 'Topics',
+          inclusionReason,
+          evidenceFields,
+          options: metadataOptions,
+        }, now),
+        sourcePayload: {
+          undigitizedTopicCount: undigitizedTopics.length,
+          highPriorityCount: undigitizedTopics.filter((topic) => topic.priority >= 3).length,
+        },
+      }),
+    )
+  }
+
+  const assignmentCandidates = assignments
+    .filter((assignment) => assignment.assignment && isOpenSheetStatus(assignment.status))
+    .map((assignment) => {
+      const dueDate = parseSheetDate(assignment.dueDate)
+      const daysUntilDue = getDaysUntil(dueDate, now)
+      const priority = getPriorityValue(assignment)
+      const estimatedText = `${assignment.estimatedTimeCommitment} ${assignment.timeLeft}`.toLowerCase()
+      const hasHighWorkload =
+        /\b([4-9]|1\d)\s*(h|hr|hrs|hour|hours)\b/.test(estimatedText) ||
+        estimatedText.includes('high')
+
+      return {
+        ...assignment,
+        dueDateObject: dueDate,
+        daysUntilDue,
+        priority,
+        hasHighWorkload,
+      }
+    })
+    .filter(
+      (assignment) =>
+        (assignment.daysUntilDue !== null && assignment.daysUntilDue <= 7) ||
+        assignment.priority >= 3 ||
+        assignment.hasHighWorkload,
+    )
+    .sort((left, right) => {
+      if ((left.daysUntilDue ?? 99) !== (right.daysUntilDue ?? 99)) {
+        return (left.daysUntilDue ?? 99) - (right.daysUntilDue ?? 99)
+      }
+
+      return right.priority - left.priority
+    })
+    .slice(0, 2)
+
+  for (const assignment of assignmentCandidates) {
+    const isOverdue = assignment.daysUntilDue !== null && assignment.daysUntilDue < 0
+    const whyFlagged = [
+      assignment.daysUntilDue !== null ? formatDaysPhrase(assignment.daysUntilDue) : '',
+      assignment.priority >= 3 ? `priority ${assignment.priority}` : '',
+      assignment.hasHighWorkload ? 'high estimated workload' : '',
+    ]
+      .filter(Boolean)
+      .join(', ')
+    const inclusionReason = `Included because this assignment is ${whyFlagged || 'due soon, overdue, or marked high priority'}.`
+    const evidenceFields = [
+      assignment.course ? { label: 'Course', value: assignment.course } : null,
+      assignment.type ? { label: 'Type', value: assignment.type } : null,
+      assignment.status ? { label: 'Status', value: assignment.status } : null,
+      assignment.dueDateObject ? { label: 'Due', value: formatDate(assignment.dueDateObject) } : null,
+      assignment.estimatedTimeCommitment
+        ? { label: 'Estimated time', value: assignment.estimatedTimeCommitment }
+        : null,
+      { label: 'Priority', value: assignment.priority },
+    ].filter(Boolean)
+
+    cards.push(
+      buildCard({
+        id: `sheets-assignment-${assignment.id}`,
+        category: isOverdue ? 'Urgent' : 'School',
+        tone: 'Sheets deadline',
+        urgency: isOverdue || assignment.daysUntilDue <= 1 || assignment.priority >= 3 ? 3 : 2,
+        title: `${isOverdue ? 'Overdue' : 'Due Soon'}: ${assignment.assignment}`,
+        summary: `${cleanText(assignment.assignment, 72)} is ${whyFlagged}.`,
+        detailSections: [
+          { title: 'Why flagged', items: [whyFlagged] },
+          {
+            title: 'Key details',
+            items: [
+              assignment.course ? `Course: ${assignment.course}` : '',
+              assignment.type ? `Type: ${assignment.type}` : '',
+              assignment.status ? `Status: ${assignment.status}` : '',
+              assignment.dueDateObject ? `Due: ${formatDate(assignment.dueDateObject)}` : '',
+              assignment.estimatedTimeCommitment
+                ? `Estimated time: ${assignment.estimatedTimeCommitment}`
+                : '',
+              `Priority: ${assignment.priority}`,
+            ],
+          },
+          { title: 'Suggested action', items: ['Plan the smallest useful work block.'] },
+          { title: 'Source', items: ['Google Sheets Assignments tab'] },
+        ],
+        actionLabel: 'Plan the assignment',
+        source: 'Google Sheets',
+        sourceStatus,
+        estimatedTime: assignment.estimatedTimeCommitment || '30 min',
+        dueDate: assignment.dueDateObject?.toISOString() ?? null,
+        createdAt,
+        inclusionReason,
+        evidenceFields,
+        sourceMetadata: buildSheetMetadata({
+          sourceDetail: 'Assignments',
+          groupName: 'Assignments',
+          inclusionReason,
+          evidenceFields,
+          options: metadataOptions,
+        }, now),
+      }),
+    )
+  }
+
+  const reviewTopic = topics
+    .filter((topic) => topic.topic && isOpenSheetStatus(topic.status))
+    .map((topic) => {
+      const learnedDate = parseSheetDate(topic.learnedDate)
+      const reviewDate = parseSheetDate(topic.reviewDate)
+      const daysUntilReview = getDaysUntil(reviewDate, now)
+      const priority = getPriorityValue(topic)
+      const level = String(topic.level ?? '').toLowerCase()
+      const hasLowUnderstanding =
+        level.includes('shaky') ||
+        level.includes('low') ||
+        level.includes('weak') ||
+        level.includes('unclear')
+
+      return {
+        ...topic,
+        learnedDateObject: learnedDate,
+        reviewDateObject: reviewDate,
+        daysUntilReview,
+        priority,
+        hasLowUnderstanding,
+      }
+    })
+    .filter(
+      (topic) =>
+        (topic.daysUntilReview !== null && topic.daysUntilReview <= 1) ||
+        topic.hasLowUnderstanding ||
+        topic.priority >= 3,
+    )
+    .sort((left, right) => {
+      if ((left.daysUntilReview ?? 99) !== (right.daysUntilReview ?? 99)) {
+        return (left.daysUntilReview ?? 99) - (right.daysUntilReview ?? 99)
+      }
+
+      return right.priority - left.priority
+    })[0]
+
+  if (reviewTopic) {
+    const whyFlagged = [
+      reviewTopic.daysUntilReview !== null ? formatReviewPhrase(reviewTopic.daysUntilReview) : '',
+      reviewTopic.hasLowUnderstanding ? `understanding: ${reviewTopic.level || 'unclear'}` : '',
+      reviewTopic.priority >= 3 ? `priority ${reviewTopic.priority}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ')
+    const inclusionReason = `Included because this topic is ${whyFlagged || 'due for review'}.`
+    const evidenceFields = [
+      reviewTopic.course ? { label: 'Course', value: reviewTopic.course } : null,
+      reviewTopic.level ? { label: 'Understanding', value: reviewTopic.level } : null,
+      reviewTopic.learnedDateObject
+        ? { label: 'Last reviewed', value: formatDate(reviewTopic.learnedDateObject) }
+        : null,
+      reviewTopic.reviewDateObject
+        ? { label: 'Review date', value: formatDate(reviewTopic.reviewDateObject) }
+        : null,
+      { label: 'Priority', value: reviewTopic.priority },
+      { label: 'Obsidian', value: normalizeBoolean(reviewTopic.obsidian) ? 'Yes' : 'No' },
+    ].filter(Boolean)
+
+    cards.push(
+      buildCard({
+        id: `sheets-topic-${reviewTopic.id}`,
+        category: 'School',
+        tone: 'Review signal',
+        urgency: reviewTopic.daysUntilReview < 0 || reviewTopic.priority >= 3 ? 3 : 2,
+        title: `Review: ${reviewTopic.topic}`,
+        summary: `${cleanText(reviewTopic.topic, 80)} is flagged for ${whyFlagged}.`,
+        detailSections: [
+          { title: 'Why flagged', items: [whyFlagged] },
+          {
+            title: 'Key details',
+            items: [
+              reviewTopic.course ? `Course: ${reviewTopic.course}` : '',
+              reviewTopic.level ? `Understanding: ${reviewTopic.level}` : '',
+              reviewTopic.learnedDateObject
+                ? `Last reviewed: ${formatDate(reviewTopic.learnedDateObject)}`
+                : '',
+              reviewTopic.reviewDateObject ? `Review date: ${formatDate(reviewTopic.reviewDateObject)}` : '',
+              `Obsidian: ${normalizeBoolean(reviewTopic.obsidian) ? 'Yes' : 'No'}`,
+              `Priority: ${reviewTopic.priority}`,
+            ],
+          },
+          { title: 'Suggested action', items: ['Do one active-recall pass.'] },
+          { title: 'Source', items: ['Google Sheets Topics tab'] },
+        ],
+        actionLabel: 'Review the topic',
+        source: 'Google Sheets',
+        sourceStatus,
+        estimatedTime: '20 min',
+        dueDate: reviewTopic.reviewDateObject?.toISOString() ?? null,
+        createdAt,
+        inclusionReason,
+        evidenceFields,
+        sourceMetadata: buildSheetMetadata({
+          sourceDetail: 'Topics',
+          groupName: 'Topics',
+          inclusionReason,
+          evidenceFields,
+          options: metadataOptions,
+        }, now),
+      }),
+    )
+  }
+
+  const activeProjects = projects
+    .filter((project) => project.project && isActiveProjectStatus(project.status))
+    .map((project) => {
+      const deadline = parseSheetDate(project.deadline)
+      const lastWork = parseSheetDate(project.lastWork)
+      const daysUntilDeadline = getDaysUntil(deadline, now)
+      const daysSinceWork = lastWork ? Math.max(0, -getDaysUntil(lastWork, now)) : null
+      const priority = getPriorityValue(project)
+
+      return {
+        ...project,
+        deadlineObject: deadline,
+        daysUntilDeadline,
+        daysSinceWork,
+        priority,
+        riskScore:
+          priority * 5 +
+          (daysUntilDeadline !== null ? Math.max(0, 14 - daysUntilDeadline) : 0) +
+          (daysSinceWork ?? 0) +
+          (project.nextStep ? 2 : 0),
+      }
+    })
+    .sort((left, right) => right.riskScore - left.riskScore)
+
+  if (activeProjects.length > 0) {
+    for (const project of activeProjects.slice(0, 2)) {
+      const whyFlagged = [
+        project.priority >= 3 ? `priority ${project.priority}` : '',
+        project.daysUntilDeadline !== null ? formatDaysPhrase(project.daysUntilDeadline) : '',
+        typeof project.daysSinceWork === 'number' ? `last worked ${project.daysSinceWork} days ago` : '',
+        project.nextStep ? 'clear next step' : 'next step missing',
+      ]
+        .filter(Boolean)
+        .join(', ')
+      const weeklyMinimum = formatWeeklyMinimum(project.hoursPerWeek)
+      const weeklyMinimumReason = formatWeeklyMinimumReason(project.hoursPerWeek)
+      const inclusionReason = weeklyMinimum
+        ? `Included because this project is active and has a ${weeklyMinimumReason} weekly minimum.`
+        : 'Included because this project is active, in progress, or working.'
+      const evidenceFields = [
+        project.status ? { label: 'Status', value: project.status } : null,
+        weeklyMinimum ? { label: 'Weekly minimum', value: weeklyMinimum } : null,
+        project.deadlineObject ? { label: 'Deadline', value: formatDate(project.deadlineObject) } : null,
+        project.lastWork ? { label: 'Last work', value: project.lastWork } : null,
+        project.nextStep ? { label: 'Next step', value: project.nextStep } : null,
+        { label: 'Priority', value: project.priority },
+      ].filter(Boolean)
+
+      cards.push(
+        buildCard({
+          id: `sheets-project-${project.id}`,
+          category: 'Projects',
+          tone: 'Project pacing',
+          urgency:
+            project.priority >= 3 ||
+            (project.daysUntilDeadline !== null && project.daysUntilDeadline <= 5)
+              ? 3
+              : 2,
+          title: `Project: ${project.project}`,
+          summary: `${cleanText(project.project, 70)} is In Progress with ${whyFlagged}.`,
+          detailSections: [
+            { title: 'Why flagged', items: [whyFlagged] },
+            {
+              title: 'Key details',
+              items: [
+                project.status ? `Status: ${project.status}` : '',
+                project.deadlineObject ? `Deadline: ${formatDate(project.deadlineObject)}` : '',
+                project.lastWork ? `Last work: ${project.lastWork}` : '',
+                weeklyMinimum ? `Weekly minimum: ${weeklyMinimum}` : '',
+                `Priority: ${project.priority}`,
+              ],
+            },
+            {
+              title: 'Suggested action',
+              items: [project.nextStep ? project.nextStep : 'Write the next visible project step.'],
+            },
+            { title: 'Source', items: ['Google Sheets Projects tab'] },
+          ],
+          actionLabel: 'Move the project',
+          source: 'Google Sheets',
+          sourceStatus,
+          estimatedTime: weeklyMinimum ? `${weeklyMinimum} weekly min` : '25 min',
+          dueDate: project.deadlineObject?.toISOString() ?? null,
+          createdAt,
+          inclusionReason,
+          evidenceFields,
+          sourceMetadata: buildSheetMetadata({
+            sourceDetail: 'Projects',
+            groupName: 'Projects',
+            inclusionReason,
+            evidenceFields,
+            options: metadataOptions,
+          }, now),
+        }),
+      )
+    }
+  } else if (projects.length > 0) {
+    const inclusionReason =
+      'Included because no Projects row is marked In Progress, Active, or Working.'
+    const evidenceFields = [
+      { label: 'Projects checked', value: projects.length },
+      { label: 'Required status', value: 'In Progress, Active, or Working' },
+    ]
+
+    cards.push(
+      buildCard({
+        id: 'sheets-project-choice-needed',
+        category: 'Projects',
+        tone: 'Project status',
+        urgency: 1,
+        title: 'Project Choice Needed',
+        summary: 'No project is marked In Progress.',
+        detailSections: [
+          { title: 'Why flagged', items: ['No Projects row has status In Progress, Active, or Working.'] },
+          { title: 'Key details', items: [`Projects checked: ${projects.length}`] },
+          {
+            title: 'Suggested action',
+            items: ['Mark one project as In Progress in the Projects sheet.'],
+          },
+          { title: 'Source', items: ['Google Sheets Projects tab'] },
+        ],
+        actionLabel: 'Choose a project',
+        source: 'Google Sheets',
+        sourceStatus,
+        estimatedTime: '5 min',
+        createdAt,
+        inclusionReason,
+        evidenceFields,
+        sourceMetadata: buildSheetMetadata({
+          sourceDetail: 'Projects',
+          groupName: 'Projects',
+          inclusionReason,
+          evidenceFields,
+          options: metadataOptions,
+        }, now),
+      }),
+    )
+  }
+
+  const adminRisk = adminItems
+    .filter((item) => item.item && isOpenSheetStatus(item.status))
+    .map((item) => {
+      const deadline = parseSheetDate(item.deadline)
+      const daysUntilDeadline = getDaysUntil(deadline, now)
+      const priority = getPriorityValue(item)
+
+      return {
+        ...item,
+        deadlineObject: deadline,
+        daysUntilDeadline,
+        priority,
+        hasWaitingOn: Boolean(cleanText(item.waitingOn)),
+      }
+    })
+    .filter(
+      (item) =>
+        item.priority >= 3 ||
+        (item.daysUntilDeadline !== null && item.daysUntilDeadline <= SOON_DAYS) ||
+        item.hasWaitingOn,
+    )
+    .sort((left, right) => {
+      if ((left.daysUntilDeadline ?? 99) !== (right.daysUntilDeadline ?? 99)) {
+        return (left.daysUntilDeadline ?? 99) - (right.daysUntilDeadline ?? 99)
+      }
+
+      return right.priority - left.priority
+    })[0]
+
+  if (adminRisk) {
+    const isOverdue = adminRisk.daysUntilDeadline !== null && adminRisk.daysUntilDeadline < 0
+    const hasImminentDeadline =
+      adminRisk.daysUntilDeadline !== null && adminRisk.daysUntilDeadline <= 1
+    const whyFlagged = [
+      adminRisk.daysUntilDeadline !== null ? formatDaysPhrase(adminRisk.daysUntilDeadline) : '',
+      adminRisk.priority >= 3 ? `priority ${adminRisk.priority}` : '',
+      adminRisk.waitingOn ? `waiting on ${adminRisk.waitingOn}` : '',
+      adminRisk.status ? `status ${adminRisk.status}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ')
+    const inclusionReason = adminRisk.waitingOn
+      ? `Included because this item is waiting on ${cleanText(adminRisk.waitingOn, 80)}.`
+      : `Included because this admin item has ${whyFlagged || 'an upcoming deadline or high priority'}.`
+    const evidenceFields = [
+      adminRisk.area ? { label: 'Area', value: adminRisk.area } : null,
+      adminRisk.deadlineObject ? { label: 'Deadline', value: formatDate(adminRisk.deadlineObject) } : null,
+      adminRisk.status ? { label: 'Status', value: adminRisk.status } : null,
+      adminRisk.waitingOn ? { label: 'Waiting on', value: adminRisk.waitingOn } : null,
+      { label: 'Priority', value: adminRisk.priority },
+    ].filter(Boolean)
+    const adminSourceUrl = getSafeSourceUrl(adminRisk.link)
+
+    cards.push(
+      buildCard({
+        id: `sheets-admin-${adminRisk.id}`,
+        category: isOverdue || hasImminentDeadline ? 'Urgent' : 'Admin',
+        tone: 'Admin signal',
+        urgency: isOverdue || hasImminentDeadline || adminRisk.priority >= 3 ? 3 : 2,
+        title: `${isOverdue ? 'Overdue' : 'Admin'}: ${adminRisk.item}`,
+        summary: `${cleanText(adminRisk.item, 80)} is flagged for ${whyFlagged}.`,
+        detailSections: [
+          { title: 'Why flagged', items: [whyFlagged] },
+          {
+            title: 'Key details',
+            items: [
+              adminRisk.area ? `Area: ${adminRisk.area}` : '',
+              adminRisk.deadlineObject ? `Deadline: ${formatDate(adminRisk.deadlineObject)}` : '',
+              adminRisk.status ? `Status: ${adminRisk.status}` : '',
+              adminRisk.waitingOn ? `Waiting on: ${adminRisk.waitingOn}` : '',
+              `Priority: ${adminRisk.priority}`,
+            ],
+          },
+          { title: 'Suggested action', items: ['Clear it or capture the blocker.'] },
+          { title: 'Source', items: ['Google Sheets Admin tab'] },
+        ],
+        actionLabel: 'Clear the admin item',
+        source: 'Google Sheets',
+        sourceStatus,
+        estimatedTime: '12 min',
+        dueDate: adminRisk.deadlineObject?.toISOString() ?? null,
+        createdAt,
+        sourceUrl: adminSourceUrl,
+        inclusionReason,
+        evidenceFields,
+        sourceMetadata: buildSheetMetadata({
+          sourceDetail: 'Admin',
+          groupName: 'Admin',
+          inclusionReason,
+          evidenceFields,
+          options: metadataOptions,
+          sourceUrl: adminSourceUrl,
+        }, now),
+      }),
+    )
+  }
+
+  const applicationRisk = applications
+    .filter((application) => application.company || application.position)
+    .map((application) => {
+      const deadline = parseSheetDate(application.deadline)
+      const daysUntilDeadline = getDaysUntil(deadline, now)
+      const priority = getPriorityValue(application)
+      const hasNextAction = Boolean(cleanText(application.nextAction))
+      const isActive = isActiveApplicationStatus(application.status)
+
+      return {
+        ...application,
+        deadlineObject: deadline,
+        daysUntilDeadline,
+        priority,
+        hasNextAction,
+        isActive,
+      }
+    })
+    .filter(
+      (application) =>
+        application.isActive ||
+        application.hasNextAction ||
+        (application.daysUntilDeadline !== null && application.daysUntilDeadline <= 14),
+    )
+    .sort((left, right) => {
+      if ((left.daysUntilDeadline ?? 99) !== (right.daysUntilDeadline ?? 99)) {
+        return (left.daysUntilDeadline ?? 99) - (right.daysUntilDeadline ?? 99)
+      }
+
+      if (Number(right.hasNextAction) !== Number(left.hasNextAction)) {
+        return Number(right.hasNextAction) - Number(left.hasNextAction)
+      }
+
+      return right.priority - left.priority
+    })[0]
+
+  if (applicationRisk) {
+    const name = [applicationRisk.company, applicationRisk.position].filter(Boolean).join(' - ')
+    const isUpcomingDeadline =
+      applicationRisk.daysUntilDeadline !== null && applicationRisk.daysUntilDeadline <= 14
+    const reasonParts = [
+      isUpcomingDeadline ? `an upcoming deadline (${formatDaysPhrase(applicationRisk.daysUntilDeadline)})` : '',
+      applicationRisk.hasNextAction ? 'a next action' : '',
+      applicationRisk.isActive ? `active status ${applicationRisk.status}` : '',
+    ].filter(Boolean)
+    const inclusionReason = `Included because this application has ${reasonParts.join(' and ') || 'an active status and needs follow-up'}.`
+    const evidenceFields = [
+      applicationRisk.company ? { label: 'Company', value: applicationRisk.company } : null,
+      applicationRisk.position ? { label: 'Position', value: applicationRisk.position } : null,
+      applicationRisk.type ? { label: 'Type', value: applicationRisk.type } : null,
+      applicationRisk.deadlineObject ? { label: 'Deadline', value: formatDate(applicationRisk.deadlineObject) } : null,
+      applicationRisk.status ? { label: 'Status', value: applicationRisk.status } : null,
+      applicationRisk.nextAction ? { label: 'Next action', value: applicationRisk.nextAction } : null,
+    ].filter(Boolean)
+
+    cards.push(
+      buildCard({
+        id: `sheets-application-${applicationRisk.id}`,
+        category: 'Admin',
+        tone: 'Application follow-up',
+        urgency: 2,
+        title: `Admin: ${name}`,
+        summary: `${cleanText(name, 80)} needs follow-up${applicationRisk.status ? ` with status ${applicationRisk.status}` : ''}.`,
+        detailSections: [
+          { title: 'Why flagged', items: [reasonParts.join(', ') || `active application status: ${applicationRisk.status}`] },
+          {
+            title: 'Key details',
+            items: [
+              applicationRisk.company ? `Company: ${applicationRisk.company}` : '',
+              applicationRisk.position ? `Position: ${applicationRisk.position}` : '',
+              applicationRisk.type ? `Type: ${applicationRisk.type}` : '',
+              applicationRisk.location ? `Location: ${applicationRisk.location}` : '',
+              applicationRisk.deadlineObject ? `Deadline: ${formatDate(applicationRisk.deadlineObject)}` : '',
+              applicationRisk.status ? `Status: ${applicationRisk.status}` : '',
+              applicationRisk.nextAction ? `Next action: ${applicationRisk.nextAction}` : '',
+              applicationRisk.notes ? `Notes: ${cleanText(applicationRisk.notes, 120)}` : '',
+            ],
+          },
+          { title: 'Suggested action', items: ['Decide the next follow-up step.'] },
+          { title: 'Source', items: ['Google Sheets Applications tab'] },
+        ],
+        actionLabel: 'Review application',
+        source: 'Google Sheets',
+        sourceStatus,
+        estimatedTime: '10 min',
+        dueDate: applicationRisk.deadlineObject?.toISOString() ?? null,
+        createdAt,
+        inclusionReason,
+        evidenceFields,
+        sourceMetadata: buildSheetMetadata({
+          sourceDetail: 'Applications',
+          groupName: 'Applications',
+          inclusionReason,
+          evidenceFields,
+          options: metadataOptions,
+        }, now),
+      }),
+    )
+  }
+
+  return cards
+}
+
+function getBestFreeBlock(freeBlocksToday, summary) {
+  return (
+    summary?.bestFreeBlockToday ??
+    summary?.bestFreeBlock ??
+    freeBlocksToday
+      .slice()
+      .sort((left, right) => right.durationMinutes - left.durationMinutes)[0] ??
+    null
+  )
+}
+
+function getTimedEventsToday(events, now) {
+  return events
+    .filter((event) => {
+      if (event.isAllDay || !event.start) {
+        return false
+      }
+
+      const start = new Date(event.start)
+
+      return !Number.isNaN(start.getTime()) && isSameLocalDay(start, now)
+    })
+    .sort((left, right) => new Date(left.start).getTime() - new Date(right.start).getTime())
+}
+
+function getBlockStart(block, offsetMinutes = 0) {
+  const start = new Date(block.start)
+  start.setMinutes(start.getMinutes() + offsetMinutes)
+  return start
+}
+
+function makeSuggestedScheduleBlock(label, block, durationMinutes, offsetMinutes = 0) {
+  if (!block || block.durationMinutes < durationMinutes + offsetMinutes) {
+    return ''
+  }
+
+  const start = getBlockStart(block, offsetMinutes)
+  const end = new Date(start)
+  end.setMinutes(end.getMinutes() + durationMinutes)
+
+  return `${label}: ${formatRange(start, end)}`
+}
+
+export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) {
+  if (snapshot.status !== 'live') {
+    return []
+  }
+
+  const events = Array.isArray(snapshot.events) ? snapshot.events : []
+  const freeBlocksToday = Array.isArray(snapshot.freeBlocksToday) ? snapshot.freeBlocksToday : []
+  const sourceStatus = getSourceStatus(snapshot.status, 'Live read-only sync')
+  const createdAt = new Date().toISOString()
+  const metadataOptions = { ...options, mode: snapshot.status }
+  const summary = snapshot.summary ?? {}
+  const bestFreeBlock = getBestFreeBlock(freeBlocksToday, summary)
+  const timedEventsToday = getTimedEventsToday(events, now)
+  const eventLines = timedEventsToday
+    .slice(0, 6)
+    .map((event) =>
+      [
+        formatRange(event.start, event.end),
+        cleanText(event.title, 70),
+        event.location ? `(${cleanText(event.location, 40)})` : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+    )
+  const suggestedBlocks = [
+    makeSuggestedScheduleBlock('Deep work', bestFreeBlock, Math.min(120, Math.max(60, bestFreeBlock?.durationMinutes ?? 0))),
+    makeSuggestedScheduleBlock('Workout', bestFreeBlock, 60, bestFreeBlock?.durationMinutes >= 210 ? 150 : 0),
+    makeSuggestedScheduleBlock('Admin', bestFreeBlock, 30, bestFreeBlock?.durationMinutes >= 300 ? 240 : 0),
+  ].filter(Boolean)
+  const blockSummary = suggestedBlocks[0] || 'No clear open block found.'
+  const summaryText = timedEventsToday.length
+    ? `${timedEventsToday.length} timed event${timedEventsToday.length === 1 ? '' : 's'} today; ${blockSummary}.`
+    : `No timed events today; ${blockSummary}.`
+  const inclusionReason =
+    "Included because calendar events affect today's schedule or available work blocks."
+  const evidenceFields = [
+    { label: 'Timed events today', value: timedEventsToday.length },
+    { label: 'Free blocks today', value: freeBlocksToday.length },
+    bestFreeBlock ? { label: 'Largest open span', value: formatRange(bestFreeBlock.start, bestFreeBlock.end) } : null,
+  ].filter(Boolean)
+  const calendarSourceUrl = getSafeSourceUrl(
+    timedEventsToday.find((event) => event.htmlLink)?.htmlLink,
+  )
+
+  return [
+    buildCard({
+      id: `calendar-schedule-${now.toISOString().slice(0, 10)}`,
+      category: 'Calendar',
+      tone: 'Schedule',
+      urgency: timedEventsToday.length >= 4 ? 3 : 2,
+      title: 'Schedule: Today',
+      summary: summaryText,
+      detailSections: [
+        { title: 'Why flagged', items: ['Today schedule context shapes the useful source feed.'] },
+        {
+          title: 'Key details',
+          items: eventLines.length ? eventLines : ['No timed calendar events today.'],
+        },
+        {
+          title: 'Suggested action',
+          items: suggestedBlocks.length ? suggestedBlocks : ['Keep the day flexible; no strong block recommendation.'],
+        },
+        {
+          title: 'Source',
+          items: [
+            'Google Calendar read-only events',
+            bestFreeBlock ? `Largest open span: ${formatRange(bestFreeBlock.start, bestFreeBlock.end)}` : '',
+          ],
+        },
+      ],
+      actionLabel: 'Review schedule',
+      source: 'Google Calendar',
+      sourceStatus,
+      estimatedTime: bestFreeBlock ? `${Math.min(bestFreeBlock.durationMinutes, 120)} min usable` : 'Today',
+      dueDate: now.toISOString(),
+      createdAt,
+      sourceUrl: calendarSourceUrl,
+      inclusionReason,
+      evidenceFields,
+      sourceMetadata: buildSourceMetadata({
+        sourceType: 'calendar',
+        sourceName: 'Google Calendar',
+        sourceDetail: 'Calendar',
+        groupName: "Today's Schedule",
+        lastRefreshedAt: getOptionTimestamp(metadataOptions, snapshot.syncedAt),
+        mode: snapshot.status,
+        sourceUrl: calendarSourceUrl,
+        inclusionReason,
+        evidenceFields,
+      }, now),
+    }),
+  ]
+}
+
+function getWeatherUrgency(weather) {
+  const condition = String(weather?.condition ?? '').toLowerCase()
+
+  if (/(thunder|storm|snow|ice|freezing|heavy|fog|rain)/i.test(condition)) {
+    return 2
+  }
+
+  return 1
+}
+
+export function buildWeatherSuggestionCards(snapshot, now) {
+  if (!snapshot?.isLive || !snapshot.weather) {
+    return []
+  }
+
+  const weather = snapshot.weather
+  const createdAt = new Date().toISOString()
+  const inclusionReason =
+    "Included because today's weather may affect schedule, travel, or outdoor timing."
+  const evidenceFields = [
+    weather.location ? { label: 'Location', value: weather.location } : null,
+    weather.condition ? { label: 'Condition', value: weather.condition } : null,
+    Number.isFinite(Number(weather.temperature))
+      ? { label: 'Current', value: `${weather.temperature} deg` }
+      : null,
+    Number.isFinite(Number(weather.high)) && Number.isFinite(Number(weather.low))
+      ? { label: 'Range', value: `${weather.low}-${weather.high} deg` }
+      : null,
+  ].filter(Boolean)
+
+  return [
+    buildCard({
+      id: `weather-today-${now.toISOString().slice(0, 10)}`,
+      category: 'Weather',
+      tone: 'Weather context',
+      urgency: getWeatherUrgency(weather),
+      title: `Weather: ${weather.condition}`,
+      summary: `${weather.location}: ${weather.temperature} deg, high ${weather.high} deg / low ${weather.low} deg.`,
+      detailSections: [
+        { title: 'Why flagged', items: [inclusionReason] },
+        {
+          title: 'Key details',
+          items: [
+            weather.location ? `Location: ${weather.location}` : '',
+            weather.condition ? `Condition: ${weather.condition}` : '',
+            Number.isFinite(Number(weather.temperature)) ? `Current: ${weather.temperature} deg` : '',
+            Number.isFinite(Number(weather.high)) ? `High: ${weather.high} deg` : '',
+            Number.isFinite(Number(weather.low)) ? `Low: ${weather.low} deg` : '',
+          ],
+        },
+        { title: 'Suggested action', items: ['Use this as planning context for travel and outdoor timing.'] },
+        { title: 'Source', items: ['Browser weather snapshot'] },
+      ],
+      actionLabel: 'Review weather',
+      source: 'Weather',
+      sourceStatus: snapshot.isCached ? 'Cached live weather' : 'Live weather',
+      estimatedTime: 'Today',
+      dueDate: now.toISOString(),
+      createdAt,
+      inclusionReason,
+      evidenceFields,
+      sourceMetadata: buildSourceMetadata({
+        sourceType: 'weather',
+        sourceName: 'Weather',
+        sourceDetail: 'Weather',
+        groupName: 'Weather',
+        lastRefreshedAt: snapshot.fetchedAt,
+        mode: 'live',
+        inclusionReason,
+        evidenceFields,
+      }, now),
+    }),
+  ]
+}
+
+function formatWhoopNumber(value, suffix = '') {
+  if (value === null || value === undefined || value === '') {
+    return ''
+  }
+
+  const numericValue = Number(value)
+
+  if (!Number.isFinite(numericValue)) {
+    return ''
+  }
+
+  return `${numericValue}${suffix}`
+}
+
+function getSettingsValue(settings, matcher) {
+  const rows = Array.isArray(settings) ? settings : []
+
+  for (const row of rows) {
+    const settingName = cleanText(row.setting).toLowerCase()
+
+    if (matcher(settingName)) {
+      const value = cleanText(row.value || row.notes, 120)
+
+      if (value) {
+        return value
+      }
+    }
+  }
+
+  return ''
+}
+
+function getWorkoutSplitSetting(settings) {
+  return getSettingsValue(
+    settings,
+    (settingName) => settingName.includes('workout') && settingName.includes('split'),
+  )
+}
+
+function getWhoopCandidateCards(snapshot, createdAt) {
+  const readinessLabel = String(snapshot.readiness?.label ?? '').toLowerCase()
+  const recoveryLabel = String(snapshot.recovery?.statusLabel ?? '').toLowerCase()
+  const sleepLabel = String(snapshot.sleep?.statusLabel ?? '').toLowerCase()
+  const strainLabel = String(snapshot.strain?.statusLabel ?? '').toLowerCase()
+  const candidates = []
+  const recoveryScore = Number(snapshot.recovery?.score)
+  const sleepPerformance = Number(snapshot.sleep?.sleepPerformancePercentage)
+  const yesterdayStrain = Number(snapshot.strain?.yesterday)
+  const todayStrain = Number(snapshot.strain?.today)
+  const latestWorkout = snapshot.workouts?.latestWorkout ?? null
+  const latestWorkoutToday = snapshot.workouts?.latestWorkoutToday ?? null
+  const latestWorkoutStrain = Number(latestWorkout?.strain)
+  const latestWorkoutCalories = Number(latestWorkout?.estimatedCalories)
+  const todayWorkoutCalories = Number(snapshot.energy?.todayWorkoutEstimatedCalories)
+  const energyLabels = Array.isArray(snapshot.energy?.planningLabels) ? snapshot.energy.planningLabels : []
+
+  if (snapshot.workouts?.loggedToday) {
+    const workoutName = cleanText(latestWorkoutToday?.sportName || 'Workout', 60)
+
+    candidates.push({
+      id: `whoop-workout-today-${createdAt.slice(0, 10)}`,
+      priority: 48,
+      urgency: 2,
+      title: 'WHOOP: Workout logged today',
+      summary: `${workoutName} already logged today. Use training suggestions accordingly.`,
+      action: 'Treat extra training as optional recovery, mobility, walking, or rest unless you explicitly want more training.',
+      details: [
+        latestWorkoutToday?.durationMinutes ? `${latestWorkoutToday.durationMinutes} min` : '',
+        latestWorkoutToday?.strain ? `Strain: ${latestWorkoutToday.strain}` : '',
+        Number.isFinite(todayWorkoutCalories)
+          ? `About ${todayWorkoutCalories} WHOOP estimated calories burned from workouts today`
+          : '',
+      ],
+    })
+  }
+
+  if (readinessLabel.includes('low') || recoveryLabel.includes('low')) {
+    candidates.push({
+      id: `whoop-low-recovery-${createdAt.slice(0, 10)}`,
+      priority: 50,
+      urgency: 3,
+      title: 'WHOOP: Low recovery',
+      summary: `WHOOP shows ${snapshot.readiness?.label ?? snapshot.recovery?.statusLabel ?? 'lower readiness'}${Number.isFinite(recoveryScore) ? ` with recovery ${recoveryScore}%` : ''}.`,
+      action: snapshot.readiness?.workSuggestion || 'Keep intensity realistic around hard commitments.',
+      details: [
+        snapshot.recovery?.statusLabel ? `Recovery: ${snapshot.recovery.statusLabel}` : '',
+        snapshot.sleep?.statusLabel ? `Sleep: ${snapshot.sleep.statusLabel}` : '',
+        snapshot.strain?.statusLabel ? `Strain: ${snapshot.strain.statusLabel}` : '',
+      ],
+    })
+  }
+
+  if (sleepLabel.includes('poor') || (Number.isFinite(sleepPerformance) && sleepPerformance < 70)) {
+    candidates.push({
+      id: `whoop-sleep-debt-${createdAt.slice(0, 10)}`,
+      priority: 44,
+      urgency: 3,
+      title: 'WHOOP: Sleep debt',
+      summary: `WHOOP sleep looks light${Number.isFinite(sleepPerformance) ? ` with ${sleepPerformance}% performance` : ''}.`,
+      action: 'Favor a lighter workout or admin/review block where the schedule allows.',
+      details: [
+        formatWhoopNumber(snapshot.sleep?.durationHours, ' hr sleep'),
+        formatWhoopNumber(snapshot.sleep?.sleepNeedHours, ' hr need'),
+        snapshot.sleep?.sleepEfficiencyPercentage
+          ? `${snapshot.sleep.sleepEfficiencyPercentage}% efficiency`
+          : '',
+      ],
+    })
+  }
+
+  if (
+    strainLabel.includes('high') ||
+    (Number.isFinite(todayStrain) && todayStrain >= 14) ||
+    (Number.isFinite(yesterdayStrain) && yesterdayStrain >= 14)
+  ) {
+    const highStrainWhen = Number.isFinite(todayStrain) && todayStrain >= 14 ? 'today' : 'yesterday'
+    const highStrainValue = highStrainWhen === 'today' ? todayStrain : yesterdayStrain
+
+    candidates.push({
+      id: `whoop-high-strain-${createdAt.slice(0, 10)}`,
+      priority: 40,
+      urgency: 2,
+      title: highStrainWhen === 'today' ? 'WHOOP: High strain today' : 'WHOOP: High strain yesterday',
+      summary: `WHOOP strain was high${Number.isFinite(highStrainValue) ? ` ${highStrainWhen} at ${highStrainValue}` : ''}.`,
+      action: 'Use this as planning context before stacking another demanding workout or late work block.',
+      details: [
+        snapshot.strain?.today !== null && snapshot.strain?.today !== undefined
+          ? `Today strain: ${snapshot.strain.today}`
+          : '',
+        snapshot.strain?.yesterday !== null && snapshot.strain?.yesterday !== undefined
+          ? `Yesterday strain: ${snapshot.strain.yesterday}`
+          : '',
+      ],
+    })
+  }
+
+  if (
+    (Number.isFinite(latestWorkoutStrain) && latestWorkoutStrain >= 10) ||
+    (Number.isFinite(latestWorkoutCalories) && latestWorkoutCalories >= 450)
+  ) {
+    const workoutLoadDetails = [
+      Number.isFinite(latestWorkoutStrain) ? `${latestWorkoutStrain} strain` : '',
+      Number.isFinite(latestWorkoutCalories) ? `about ${latestWorkoutCalories} WHOOP estimated calories burned` : '',
+    ].filter(Boolean).join(' and ') || 'a notable workout load'
+
+    candidates.push({
+      id: `whoop-workout-load-${createdAt.slice(0, 10)}`,
+      priority: 34,
+      urgency: 2,
+      title: 'WHOOP: Recent workout load',
+      summary: `${cleanText(latestWorkout?.sportName || 'Recent workout', 60)} logged ${workoutLoadDetails}.`,
+      action: 'Treat the workout load as planning context for today, not an exact calorie target.',
+      details: [
+        latestWorkout?.durationMinutes ? `${latestWorkout.durationMinutes} min` : '',
+        latestWorkout?.kilojoule ? `${latestWorkout.kilojoule} kJ` : '',
+      ],
+    })
+  }
+
+  if (energyLabels.includes('high output day') && !snapshot.workouts?.loggedToday) {
+    candidates.push({
+      id: `whoop-high-output-${createdAt.slice(0, 10)}`,
+      priority: 32,
+      urgency: 2,
+      title: 'WHOOP: High output day',
+      summary: 'WHOOP energy estimates point to a higher-output day.',
+      action: 'Use the energy estimate as planning context for workload and meals, not as an exact calorie target.',
+      details: [
+        Number.isFinite(Number(snapshot.energy?.estimatedCalories))
+          ? `Cycle estimate: ${snapshot.energy.estimatedCalories} WHOOP estimated calories burned`
+          : '',
+        snapshot.energy?.outputLabel ? `Label: ${snapshot.energy.outputLabel}` : '',
+      ],
+    })
+  }
+
+  if (readinessLabel.includes('high')) {
+    candidates.push({
+      id: `whoop-high-readiness-${createdAt.slice(0, 10)}`,
+      priority: 22,
+      urgency: 1,
+      title: 'WHOOP: High readiness',
+      summary: snapshot.workouts?.loggedToday
+        ? 'WHOOP readiness is high, and a workout is already logged today, so place intensity into work only if the schedule supports it.'
+        : 'WHOOP readiness is high, so a harder workout or deeper work block can fit if the schedule supports it.',
+      action: snapshot.workouts?.loggedToday
+        ? 'Avoid defaulting to another workout; use the signal for deep work or recovery-aware planning.'
+        : snapshot.readiness?.trainingSuggestion || 'Place intensity intentionally instead of adding filler.',
+      details: [
+        snapshot.recovery?.statusLabel ? `Recovery: ${snapshot.recovery.statusLabel}` : '',
+        snapshot.sleep?.statusLabel ? `Sleep: ${snapshot.sleep.statusLabel}` : '',
+      ],
+    })
+  }
+
+  return candidates
+}
+
+export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
+  if (snapshot.status !== 'live') {
+    return []
+  }
+
+  const createdAt = new Date().toISOString()
+  const candidate = getWhoopCandidateCards(snapshot, createdAt)
+    .sort((left, right) => right.priority - left.priority)[0]
+
+  if (!candidate) {
+    return []
+  }
+
+  const workoutSplit = getWorkoutSplitSetting(options.settings)
+  const inclusionReason =
+    'Included because WHOOP readiness, sleep, strain, workout, or recovery data is available today.'
+  const evidenceFields = [
+    snapshot.readiness?.label ? { label: 'Readiness', value: snapshot.readiness.label } : null,
+    snapshot.recovery?.statusLabel ? { label: 'Recovery', value: snapshot.recovery.statusLabel } : null,
+    snapshot.sleep?.statusLabel ? { label: 'Sleep', value: snapshot.sleep.statusLabel } : null,
+    snapshot.strain?.statusLabel ? { label: 'Strain', value: snapshot.strain.statusLabel } : null,
+    snapshot.workouts?.loggedToday ? { label: 'Workout today', value: 'Logged' } : null,
+    workoutSplit ? { label: 'Workout split', value: workoutSplit } : null,
+  ].filter(Boolean)
+
+  return [
+    buildCard({
+      id: candidate.id,
+      category: 'Health',
+      decisionLabel: 'Plan around this',
+      tone: 'WHOOP readiness',
+      urgency: candidate.urgency,
+      title: candidate.title,
+      summary: candidate.summary,
+      detailSections: [
+        { title: 'Why flagged', items: [candidate.summary] },
+        {
+          title: 'Key details',
+          items: [
+            ...candidate.details.filter(Boolean),
+            workoutSplit ? `Workout split: ${workoutSplit}` : '',
+          ].filter(Boolean),
+        },
+        {
+          title: 'Suggested action',
+          items: [candidate.action],
+        },
+        {
+          title: 'Boundary',
+          items: ['WHOOP data is planning context only, not medical or nutrition advice.'],
+        },
+        { title: 'Source', items: ['WHOOP read-only OAuth snapshot'] },
+      ],
+      actionLabel: 'Plan intensity',
+      source: 'WHOOP',
+      sourceStatus: getSourceStatus(snapshot.status, 'Live read-only sync'),
+      estimatedTime: snapshot.readiness?.label || 'Readiness',
+      dueDate: now.toISOString(),
+      createdAt,
+      inclusionReason,
+      evidenceFields,
+      sourceMetadata: buildSourceMetadata({
+        sourceType: 'whoop',
+        sourceName: 'WHOOP',
+        sourceDetail: 'WHOOP',
+        groupName: 'Health and Readiness',
+        lastRefreshedAt: getOptionTimestamp(options, snapshot.syncedAt ?? snapshot.lastSyncedAt),
+        mode: snapshot.status,
+        inclusionReason,
+        evidenceFields,
+      }, now),
+      sourcePayload: {
+        recovery: snapshot.recovery,
+        sleep: snapshot.sleep,
+        strain: snapshot.strain,
+        readiness: snapshot.readiness,
+        energy: snapshot.energy,
+        workouts: snapshot.workouts,
+      },
+    }),
+  ]
+}
+
+function getEventDaysUntil(event, now) {
+  if (!event?.start) {
+    return null
+  }
+
+  const eventDate = new Date(event.start)
+
+  if (Number.isNaN(eventDate.getTime())) {
+    return null
+  }
+
+  return getDaysUntil(eventDate, now)
+}
+
+function formatDaysUntilEvent(daysUntilEvent) {
+  if (daysUntilEvent === 0) {
+    return 'today'
+  }
+
+  if (daysUntilEvent === 1) {
+    return 'tomorrow'
+  }
+
+  return `in ${daysUntilEvent} days`
+}
+
+function cleanEventName(title) {
+  return shortenTitle(
+    cleanText(title)
+      .replace(/\s*[-|]\s*Brown University.*$/i, '')
+      .replace(/\s*\|\s*Events.*$/i, ''),
+    44,
+  )
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function textMatchesKeyword(searchText, keyword) {
+  return new RegExp(`(^|[^a-z0-9])${escapeRegExp(keyword)}([^a-z0-9]|$)`, 'i').test(searchText)
+}
+
+const BROWN_EVENT_INTEREST_TERMS = [
+  'engineering',
+  'undergraduate research',
+  'research symposium',
+  'symposium',
+  'technology',
+  'tech',
+  'computer science',
+  'design',
+  'entrepreneurship',
+  'startup',
+  'innovation',
+  'career',
+  'networking',
+  'sustainability',
+  'climate',
+  'energy',
+  'lecture',
+  'workshop',
+  'research',
+  'maker',
+  'robotics',
+  'electrical',
+  'systems',
+  'ai',
+  'data science',
+  'campus',
+  'community',
+]
+
+const BROWN_EVENT_ATHLETIC_TERMS = [
+  'athletics',
+  'athletic',
+  'sports',
+  'sport',
+  'baseball',
+  'basketball',
+  'hockey',
+  'football',
+  'soccer',
+  'lacrosse',
+  'tennis',
+  'track',
+  'softball',
+  'volleyball',
+  'wrestling',
+  'crew',
+  'rowing',
+  'swimming',
+  'diving',
+  'golf',
+  'rugby',
+  'squash',
+  'water polo',
+  'game',
+  'match',
+  'meet',
+  'tournament',
+  'brown bears',
+]
+const BROWN_EVENT_PRIORITY_TERMS = BROWN_EVENT_INTEREST_TERMS.filter(
+  (term) => !['campus', 'community'].includes(term),
+)
+const BROWN_EVENT_STRONG_TERM_SCORES = new Map([
+  ['undergraduate research', 12],
+  ['research symposium', 12],
+  ['engineering', 10],
+  ['symposium', 8],
+  ['computer science', 8],
+  ['technology', 7],
+  ['innovation', 7],
+  ['research', 7],
+  ['robotics', 7],
+  ['design', 6],
+  ['entrepreneurship', 6],
+  ['startup', 6],
+  ['sustainability', 6],
+  ['career', 6],
+  ['networking', 6],
+  ['workshop', 6],
+  ['climate', 6],
+  ['energy', 6],
+  ['maker', 6],
+  ['electrical', 6],
+  ['systems', 5],
+  ['lecture', 5],
+  ['tech', 5],
+  ['ai', 5],
+  ['data science', 5],
+])
+
+function getBrownEventSearchText(event) {
+  return [
+    event.category,
+    event.title,
+    event.description,
+    event.location,
+    ...(event.relevanceReasons ?? []),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+}
+
+function getBrownEventInterestTerms(settings) {
+  const interestText = getSettingsValue(
+    settings,
+    (settingName) =>
+      settingName.includes('event') ||
+      settingName.includes('campus') ||
+      settingName.includes('interest'),
+  )
+
+  return cleanText(interestText)
+    .split(/[,;/\n]+/)
+    .map((term) => term.trim().toLowerCase())
+    .filter(Boolean)
+}
+
+function isAthleticBrownEvent(event) {
+  const searchText = getBrownEventSearchText(event)
+
+  return (
+    String(event.category ?? '').toLowerCase().includes('athletic') ||
+    BROWN_EVENT_ATHLETIC_TERMS.some((term) => textMatchesKeyword(searchText, term))
+  )
+}
+
+function isInterestBrownEvent(event, terms = BROWN_EVENT_INTEREST_TERMS) {
+  const searchText = getBrownEventSearchText(event)
+
+  return terms.some((term) => textMatchesKeyword(searchText, term))
+}
+
+function isPriorityInterestBrownEvent(event, terms = BROWN_EVENT_PRIORITY_TERMS) {
+  if (isAthleticBrownEvent(event)) {
+    return false
+  }
+
+  return isInterestBrownEvent(event, terms)
+}
+
+function getBrownEventInterestScore(event, terms = BROWN_EVENT_INTEREST_TERMS) {
+  const searchText = getBrownEventSearchText(event)
+
+  return terms.reduce((score, term) => {
+    if (!textMatchesKeyword(searchText, term)) {
+      return score
+    }
+
+    return score + (BROWN_EVENT_STRONG_TERM_SCORES.get(term) ?? 2)
+  }, 0)
+}
+
+function getBrownEventSelectionScore(
+  event,
+  scoringTerms = BROWN_EVENT_INTEREST_TERMS,
+  priorityTerms = BROWN_EVENT_PRIORITY_TERMS,
+) {
+  const interestScore = getBrownEventInterestScore(event, scoringTerms)
+  const priorityBoost = isPriorityInterestBrownEvent(event, priorityTerms) ? 20 : 0
+
+  return (Number(event.relevanceScore) || 0) + interestScore + priorityBoost
+}
+
+function pickUnchosenEvent(events, chosenEvents) {
+  const chosenIds = new Set(chosenEvents.map((event) => event.id))
+
+  return events.find((event) => !chosenIds.has(event.id)) ?? null
+}
+
+function chooseBalancedBrownEvents(sortedEvents, settings) {
+  const explicitInterestTerms = getBrownEventInterestTerms(settings)
+  const interestTerms = [...new Set([...explicitInterestTerms, ...BROWN_EVENT_INTEREST_TERMS])]
+  const priorityTerms = [...new Set([...explicitInterestTerms, ...BROWN_EVENT_PRIORITY_TERMS])]
+  const rankedEvents = [...sortedEvents].sort((left, right) => {
+    const leftScore = getBrownEventSelectionScore(left, interestTerms, priorityTerms)
+    const rightScore = getBrownEventSelectionScore(right, interestTerms, priorityTerms)
+
+    if (rightScore !== leftScore) {
+      return rightScore - leftScore
+    }
+
+    return new Date(left.start).getTime() - new Date(right.start).getTime()
+  })
+  const chosenEvents = []
+  const interestEvent = pickUnchosenEvent(
+    rankedEvents.filter((event) => isPriorityInterestBrownEvent(event, priorityTerms)),
+    chosenEvents,
+  )
+
+  if (interestEvent) {
+    chosenEvents.push(interestEvent)
+  }
+
+  const athleticEvent = pickUnchosenEvent(
+    rankedEvents.filter((event) => isAthleticBrownEvent(event)),
+    chosenEvents,
+  )
+
+  if (athleticEvent) {
+    chosenEvents.push(athleticEvent)
+  }
+
+  const otherEvent = pickUnchosenEvent(
+    rankedEvents.filter((event) => !isAthleticBrownEvent(event) && !isPriorityInterestBrownEvent(event, priorityTerms)),
+    chosenEvents,
+  )
+
+  if (otherEvent) {
+    chosenEvents.push(otherEvent)
+  }
+
+  while (chosenEvents.length < 3) {
+    const fallbackEvent = pickUnchosenEvent(rankedEvents, chosenEvents)
+
+    if (!fallbackEvent) {
+      break
+    }
+
+    chosenEvents.push(fallbackEvent)
+  }
+
+  return chosenEvents
+}
+
+export function buildBrownEventsSuggestionCards(snapshot, now, options = {}) {
+  if (snapshot.status !== 'live') {
+    return []
+  }
+
+  const events = Array.isArray(snapshot.events) ? snapshot.events : []
+  const sourceStatus = getSourceStatus(snapshot.status, 'Live public events feed')
+  const createdAt = new Date().toISOString()
+  const metadataOptions = { ...options, mode: snapshot.status }
+  const sourceScopeIssue = snapshot.summary?.sourceIssue || ''
+  const sortedEvents = events
+    .filter((event) => getEventDaysUntil(event, now) !== null)
+    .sort((left, right) => {
+      if (right.relevanceScore !== left.relevanceScore) {
+        return right.relevanceScore - left.relevanceScore
+      }
+
+      return new Date(left.start).getTime() - new Date(right.start).getTime()
+    })
+  const chosenEvents = chooseBalancedBrownEvents(sortedEvents, options.settings)
+
+  const issueCard = sourceScopeIssue
+    ? buildCard({
+        id: `brown-events-source-scope-${createdAt.slice(0, 10)}`,
+        category: 'Campus',
+        tone: 'Event source scope',
+      urgency: 2,
+      title: 'Brown Events source looks athletics-heavy',
+      summary: 'The current Brown Events feed returned an athletic-heavy mix, so Northline may not be able to show the campus variety you expect from this source yet.',
+        detailSections: [
+          { title: 'Why flagged', items: [sourceScopeIssue] },
+          {
+            title: 'Key details',
+            items: [
+              `Window events: ${snapshot.summary?.windowEvents ?? 0}`,
+              `Athletic events: ${snapshot.summary?.athleticEvents ?? 0}`,
+              `Non-athletic events: ${snapshot.summary?.nonAthleticWindowEvents ?? 0}`,
+            ],
+          },
+          { title: 'Suggested action', items: ['Point BROWN_EVENTS_SOURCE_URL at a broader public Events@Brown calendar feed.'] },
+          { title: 'Source', items: ['Brown Events public feed'] },
+        ],
+        actionLabel: 'Check Brown Events source',
+        source: 'Brown Events',
+        sourceStatus,
+        estimatedTime: 'Source check',
+        dueDate: now.toISOString(),
+        createdAt,
+        inclusionReason: sourceScopeIssue,
+        evidenceFields: [
+          { label: 'Source scope', value: snapshot.summary?.sourceScope ?? 'athletics-heavy' },
+          { label: 'Window events', value: snapshot.summary?.windowEvents ?? 0 },
+          { label: 'Non-athletic events', value: snapshot.summary?.nonAthleticWindowEvents ?? 0 },
+        ],
+        sourceMetadata: buildSourceMetadata({
+          sourceType: 'brown_events',
+          sourceName: 'Brown Events',
+          sourceDetail: 'Brown Events',
+          groupName: 'Events',
+          lastRefreshedAt: getOptionTimestamp(metadataOptions, snapshot.syncedAt),
+          mode: snapshot.status,
+          sourceHealth: 'warning',
+          inclusionReason: sourceScopeIssue,
+          evidenceFields: [
+            { label: 'Source scope', value: snapshot.summary?.sourceScope ?? 'athletics-heavy' },
+            { label: 'Window events', value: snapshot.summary?.windowEvents ?? 0 },
+            { label: 'Non-athletic events', value: snapshot.summary?.nonAthleticWindowEvents ?? 0 },
+          ],
+        }, now),
+      })
+    : null
+
+  const eventCards = chosenEvents.map((event) => {
+    const daysUntilEvent = getEventDaysUntil(event, now)
+    const eventName = cleanEventName(event.title)
+    const relevanceReasons = (event.relevanceReasons ?? []).slice(0, 3)
+    const description = cleanText(event.description, 220)
+    const inclusionReason = relevanceReasons.length
+      ? `Included because this Brown event matches ${relevanceReasons.join(', ')}.`
+      : 'Included because this Brown event is upcoming and relevant to the current event filters.'
+    const evidenceFields = [
+      event.start ? { label: 'When', value: `${formatDate(event.start)} ${formatRange(event.start, event.end)}` } : null,
+      event.location ? { label: 'Location', value: cleanText(event.location, 90) } : null,
+      event.category ? { label: 'Category', value: event.category } : null,
+      relevanceReasons.length ? { label: 'Matches', value: relevanceReasons.join(', ') } : null,
+    ].filter(Boolean)
+
+    return buildCard({
+      id: `brown-event-${event.id}`,
+      category: 'Campus',
+      tone: 'Campus event',
+      urgency: daysUntilEvent <= 2 ? 2 : 1,
+      title: `Event: ${eventName}`,
+      summary: `${eventName} is ${formatDaysUntilEvent(daysUntilEvent)}${relevanceReasons.length ? ` and relevant to ${relevanceReasons.join(', ')}` : ''}.`,
+      detailSections: [
+        {
+          title: 'Why flagged',
+          items: [
+            relevanceReasons.length
+              ? `Matches ${relevanceReasons.join(', ')}`
+              : `Category: ${event.category || 'Campus'}`,
+          ],
+        },
+        {
+          title: 'Key details',
+          items: [
+            event.start ? `When: ${formatDate(event.start)} ${formatRange(event.start, event.end)}` : '',
+            event.location ? `Location: ${cleanText(event.location, 90)}` : '',
+            description ? `Highlight: ${description}` : '',
+            event.url ? `Link: ${event.url}` : '',
+          ],
+        },
+        { title: 'Suggested action', items: ['Check fit before giving it calendar space.'] },
+        { title: 'Source', items: ['Brown Events public feed'] },
+      ],
+      actionLabel: 'Consider event',
+      source: 'Brown Events',
+      sourceStatus,
+      estimatedTime: '10 min review',
+      dueDate: event.start,
+      createdAt,
+      sourceUrl: event.url ?? null,
+      inclusionReason,
+      evidenceFields,
+      sourceMetadata: buildSourceMetadata({
+        sourceType: 'brown_events',
+        sourceName: 'Brown Events',
+        sourceDetail: 'Brown Events',
+        groupName: 'Events',
+        lastRefreshedAt: getOptionTimestamp(metadataOptions, snapshot.syncedAt),
+        mode: snapshot.status,
+        sourceUrl: event.url ?? null,
+        inclusionReason,
+        evidenceFields,
+      }, now),
+      sourcePayload: {
+        eventId: event.id,
+        start: event.start,
+        end: event.end,
+        url: event.url ?? null,
+      },
+    })
+  })
+
+  return [issueCard, ...eventCards].filter(Boolean)
+}
+
+const HALL_ALIASES = {
+  'sharpe refectory': 'Ratty',
+  ratty: 'Ratty',
+  'verney-woolley': 'V-Dub',
+  'verney woolley': 'V-Dub',
+  'v-dub': 'V-Dub',
+  vdub: 'V-Dub',
+  "josiah's": "Jo\u2019s",
+  'josiah\u2019s': "Jo\u2019s",
+  josiahs: "Jo\u2019s",
+  "jo's": "Jo\u2019s",
+  'jo\u2019s': "Jo\u2019s",
+  'andrews commons': 'Andrews',
+  andrews: 'Andrews',
+  'ivy room': 'Ivy',
+  ivy: 'Ivy',
+}
+
+const MEAL_HALLS = {
+  Lunch: ['Ratty', 'V-Dub', 'Ivy', 'Andrews'],
+  Dinner: ['Ratty', 'V-Dub', 'Andrews', "Jo\u2019s"],
+}
+
+const HALL_EXCLUDE_TERMS = {
+  Andrews: ['deli andrews', 'sandwich bar', 'salad bar', 'condiment', 'pizza'],
+  Ratty: ['salad bar', 'kosher-dairy', 'kosher-meat', 'pasta', 'pizza', 'allergen aware', 'deli', 'special'],
+  Ivy: ['grab and go', 'smoothie', 'deli'],
+  'V-Dub': ['salad bar', 'deli', 'waffles', 'condiment', 'accompaniments'],
+  "Jo\u2019s": ['salad bar', 'sweets', 'milkshake', 'panini', 'condiment'],
+}
+
+const GENERIC_DINING_EXCLUDES = [
+  'beverage',
+  'dessert',
+  'bakery',
+  'fruit',
+  'cereal',
+  'yogurt bar',
+  'toast',
+  'bagel',
+  'sauce',
+  'toppings',
+  'all day',
+  'grab & go',
+  'grab and go',
+]
+
+function normalizeDiningHallAlias(value) {
+  const normalized = cleanText(value).toLowerCase()
+
+  return HALL_ALIASES[normalized] ?? cleanText(value)
+}
+
+function splitSettingsList(value) {
+  return cleanText(value)
+    .split(/[,;/\n]+/)
+    .map((item) => normalizeDiningHallAlias(item))
+    .filter(Boolean)
+}
+
+function getSettingsList(settings, matcher) {
+  const rows = Array.isArray(settings) ? settings : []
+
+  return rows.flatMap((row) => {
+    const settingName = cleanText(row.setting).toLowerCase()
+
+    if (!matcher(settingName)) {
+      return []
+    }
+
+    return splitSettingsList([row.value, row.notes].filter(Boolean).join(','))
+  })
+}
+
+function uniqueDiningHalls(halls) {
+  return [...new Set(halls.filter(Boolean))]
+}
+
+function getDiningHallPreferences(settings) {
+  const lunchHalls = getSettingsList(
+    settings,
+    (settingName) => settingName.includes('lunch') && settingName.includes('hall'),
+  )
+  const diningHalls = getSettingsList(
+    settings,
+    (settingName) =>
+      (settingName.includes('dining') || settingName.includes('dinner')) &&
+      settingName.includes('hall'),
+  )
+
+  return {
+    Lunch: uniqueDiningHalls(lunchHalls),
+    Dinner: uniqueDiningHalls(diningHalls),
+  }
+}
+
+function orderDiningHallsForMeal(targetMeal, preferences) {
+  return uniqueDiningHalls([
+    ...(preferences?.[targetMeal] ?? []),
+    ...MEAL_HALLS[targetMeal],
+  ])
+}
+
+function isMealName(meal, targetMeal) {
+  return cleanText(meal.meal).toLowerCase().includes(targetMeal.toLowerCase())
+}
+
+function getTodayDiningMeals(meals, now) {
+  return meals.filter((meal) => {
+    if (!meal.date) {
+      return false
+    }
+
+    const mealDate = new Date(meal.date)
+
+    return !Number.isNaN(mealDate.getTime()) && isSameLocalDay(mealDate, now)
+  })
+}
+
+function diningTextIncludes(text, terms) {
+  const normalizedText = cleanText(text).toLowerCase()
+
+  return terms.some((term) => normalizedText.includes(term))
+}
+
+function isExcludedDiningItem(alias, item) {
+  const station = item.station || ''
+  const itemText = item.item || item
+  const excludedTerms = [...(HALL_EXCLUDE_TERMS[alias] ?? []), ...GENERIC_DINING_EXCLUDES]
+
+  return diningTextIncludes(station, excludedTerms) || diningTextIncludes(itemText, GENERIC_DINING_EXCLUDES)
+}
+
+function getMealItemDetails(meal) {
+  if (Array.isArray(meal.itemDetails) && meal.itemDetails.length > 0) {
+    return meal.itemDetails
+      .map((item) => ({
+        item: cleanText(item.item ?? item.name ?? item.title),
+        station: cleanText(item.station),
+      }))
+      .filter((item) => item.item)
+  }
+
+  return (Array.isArray(meal.items) ? meal.items : []).map((item) => ({
+    item: cleanText(item),
+    station: '',
+  }))
+}
+
+function extractMainOptions(meal, alias) {
+  const seenItems = new Set()
+  const options = getMealItemDetails(meal)
+    .filter((item) => !isExcludedDiningItem(alias, item))
+    .filter((item) => {
+      const key = item.item.toLowerCase()
+
+      if (seenItems.has(key)) {
+        return false
+      }
+
+      seenItems.add(key)
+      return true
+    })
+    .slice(0, 5)
+
+  return options.length
+    ? options
+    : [{ item: 'No clear main option found', station: '' }]
+}
+
+function buildDiningMealCard(targetMeal, todayMeals, sourceStatus, createdAt, options = {}) {
+  const halls = orderDiningHallsForMeal(targetMeal, options.preferences)
+  const hallSummaries = halls
+    .map((alias) => {
+      const meal = todayMeals.find(
+        (candidate) => normalizeDiningHallAlias(candidate.diningHall) === alias && isMealName(candidate, targetMeal),
+      )
+
+      if (!meal) {
+        return null
+      }
+
+      return {
+        hall: alias,
+        meal: targetMeal,
+        options: extractMainOptions(meal, alias),
+        sourceMealId: meal.id,
+      }
+    })
+    .filter(Boolean)
+
+  if (!hallSummaries.length) {
+    return null
+  }
+
+  const hallNames = hallSummaries.map((hall) => hall.hall).join(', ')
+  const preferredHalls = options.preferences?.[targetMeal] ?? []
+  const usedPreferredHalls = hallSummaries
+    .map((hall) => hall.hall)
+    .filter((hall) => preferredHalls.includes(hall))
+  const inclusionReason =
+    `Included because dining data is available for today's ${targetMeal.toLowerCase()}.`
+  const evidenceFields = [
+    { label: 'Meal', value: targetMeal },
+    { label: 'Halls', value: hallNames },
+    usedPreferredHalls.length
+      ? { label: 'Preferred halls first', value: usedPreferredHalls.join(', ') }
+      : null,
+  ].filter(Boolean)
+
+  return buildCard({
+    id: `brown-dining-${targetMeal.toLowerCase()}-${createdAt.slice(0, 10)}`,
+    category: 'Food',
+    tone: 'Dining menu',
+    urgency: 1,
+    title: `Dining ${targetMeal}: Main options`,
+    summary: `${targetMeal} menus parsed for today across ${hallNames}.`,
+    detailSections: [
+      { title: 'Why flagged', items: [inclusionReason] },
+      ...hallSummaries.map((hall) => ({
+        title: hall.hall,
+        items: hall.options.map((option) =>
+          option.station ? `${option.item} (${option.station})` : option.item,
+        ),
+      })),
+      { title: 'Suggested action', items: ['Use this as source evidence; let Insights decide the best choice.'] },
+      { title: 'Source', items: ['Brown Dining public menu source'] },
+    ],
+    actionLabel: 'Review menu',
+    source: 'Brown Dining',
+    sourceStatus,
+    estimatedTime: targetMeal,
+    dueDate: new Date(createdAt).toISOString(),
+    createdAt,
+    inclusionReason,
+    evidenceFields,
+    sourceMetadata: buildSourceMetadata({
+      sourceType: 'brown_dining',
+      sourceName: 'Brown Dining',
+      sourceDetail: 'Brown Dining',
+      groupName: 'Dining',
+      lastRefreshedAt: getOptionTimestamp(options, options.syncedAt),
+      mode: options.mode ?? 'live',
+      inclusionReason,
+      evidenceFields,
+    }, new Date(createdAt)),
+    sourcePayload: {
+      meal: targetMeal,
+      halls: hallSummaries.map((hall) => ({
+        hall: hall.hall,
+        meal: hall.meal,
+        mainOptions: hall.options.map((option) => option.item),
+        stations: [...new Set(hall.options.map((option) => option.station).filter(Boolean))],
+        sourceMealId: hall.sourceMealId,
+      })),
+    },
+  })
+}
+
+export function buildBrownDiningSuggestionCards(snapshot, now, options = {}) {
+  if (snapshot.status !== 'live') {
+    return []
+  }
+
+  const meals = Array.isArray(snapshot.meals) ? snapshot.meals : []
+  const todayMeals = getTodayDiningMeals(meals, now)
+  const sourceStatus = getSourceStatus(snapshot.status, 'Live public menu source')
+  const createdAt = new Date().toISOString()
+  const diningOptions = {
+    ...options,
+    mode: snapshot.status,
+    syncedAt: getOptionTimestamp(options, snapshot.syncedAt),
+    preferences: getDiningHallPreferences(options.settings),
+  }
+
+  return [
+    buildDiningMealCard('Lunch', todayMeals, sourceStatus, createdAt, diningOptions),
+    buildDiningMealCard('Dinner', todayMeals, sourceStatus, createdAt, diningOptions),
+  ].filter(Boolean)
+}

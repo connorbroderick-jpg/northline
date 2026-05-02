@@ -1,0 +1,58 @@
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+*.local
+
+# Backend-only secrets, OAuth tokens, and runtime data
+server/tokens/**
+server/cache/**
+server/credentials/**
+**/google-service-account*.json
+**/*service-account*.json
+**/whoop-token*.json
+**/whoop-oauth-state*.json
+
+# Dependency folders
+node_modules/**
+
+# Build and packaging output
+dist/**
+dist-ssr/**
+dist-electron/**
+release/**
+out/**
+*.blockmap
+builder-debug.yml
+builder-effective-config.yaml
+
+# Logs
+logs
+logs/**
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Local caches and temporary runtime artifacts
+.vite/**
+.cache/**
+coverage/**
+tmp/**
+temp/**
+*.tmp
+*.tsbuildinfo
+
+# Editor and OS files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+Thumbs.db
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

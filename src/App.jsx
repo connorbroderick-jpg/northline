@@ -1,0 +1,4699 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import BackgroundAttribution from './components/BackgroundAttribution.jsx'
+import DataSourcesPanel from './components/DataSourcesPanel.jsx'
+import FocusWidget from './components/FocusWidget.jsx'
+import GreetingPanel from './components/GreetingPanel.jsx'
+import PromptComposer from './components/PromptComposer.jsx'
+import ReadinessCheckinWidget from './components/ReadinessCheckinWidget.jsx'
+import SuggestionFeed from './components/SuggestionFeed.jsx'
+import ThemeToggle from './components/ThemeToggle.jsx'
+import WeatherWidget from './components/WeatherWidget.jsx'
+import { getDailyQuote } from './data/quotes.js'
+import { useDailyBackground } from './hooks/useDailyBackground.js'
+import {
+  mockDataSources,
+  mockWeather,
+} from './data/mockDashboard.js'
+import {
+  loadBackgroundPreferences,
+  normalizeBackgroundPreferences,
+  saveBackgroundPreferences,
+} from './utils/backgroundPreferences.js'
+import {
+  createPromptSuggestion,
+  cleanupPromptResponses,
+  loadAutoDailyBriefingState,
+  loadAiBriefing,
+  getDateKey,
+  loadAiUsageCounters,
+  loadAiUsageSettings,
+  loadDismissedSuggestionState,
+  loadFocusGoal,
+  loadFocusSessionsByDate,
+  loadPromptSuggestions,
+  loadSourceAutoRefreshState,
+  loadSourceSnapshotCache,
+  resetAiUsageCounters,
+  saveAutoDailyBriefingState,
+  saveAiUsageCounters,
+  saveAiBriefing,
+  saveDismissedSuggestionState,
+  saveFocusGoal,
+  saveFocusSessionsByDate,
+  savePromptSuggestions,
+  saveSourceAutoRefreshState,
+  saveSourceSnapshotCache,
+  upsertPromptResponse,
+} from './utils/dashboardStorage.js'
+import {
+  fetchBrownDiningSnapshot,
+  fetchBrownEventsSnapshot,
+  fetchAiSuggestion,
+  fetchBackendHealth,
+  fetchDailyBriefing,
+  fetchWeekAheadForecast,
+  fetchGoogleCalendarSnapshot,
+  fetchGoogleSheetsSnapshot,
+  fetchWhoopSnapshot,
+  fetchTodoistTasks,
+  apiUrl,
+  disconnectWhoop,
+} from './utils/backendClient.js'
+import { commonIconMap } from './utils/iconMap.js'
+import {
+  computeOverallIntegrationHealth,
+  getIntegrationHealthIndicatorClasses,
+  getIntegrationHealthLabel,
+} from './utils/integrationHealth.js'
+import { normalizeSuggestionCard } from './utils/suggestionCard.js'
+import {
+  buildBrownDiningSuggestionCards,
+  buildBrownEventsSuggestionCards,
+  buildGoogleCalendarSuggestionCards,
+  buildGoogleSheetsSuggestionCards,
+  buildTodoistSuggestionCards,
+  buildWeatherSuggestionCards,
+  buildWhoopSuggestionCards,
+} from './utils/sourceSuggestionCards.js'
+import {
+  formatWeatherLocationLabel,
+  getSavedWeatherLocation,
+  getWeatherSnapshot,
+  saveWeatherLocation,
+} from './utils/weatherClient.js'
+import {
+  buildReadinessSummary,
+  clearCurrentReadinessCheckin,
+  loadReadinessCheckinStore,
+  saveReadinessCheckinUpdate,
+} from './utils/readinessCheckin.js'
+import {
+  clearSnooze,
+  filterCardsForLocalActionState,
+  getActionItemsForTab,
+  getFocusCategoryForCard,
+  getFocusLabelForCard,
+  getFocusMinutesForCard,
+  loadCardActionState,
+  markHandled,
+  normalizeCardActionState,
+  restoreHandled,
+  saveCardActionState,
+  snoozeCard,
+} from './utils/cardActions.js'
+import {
+  clearInsightFeedback,
+  INSIGHT_FEEDBACK_LABELS,
+  loadInsightFeedbackState,
+  normalizeInsightFeedbackState,
+  saveInsightFeedbackState,
+  upsertInsightFeedback,
+} from './utils/insightFeedback.js'
+import {
+  buildAiPreferenceSummary,
+  loadAiPreferenceProfile,
+  saveAiPreferenceProfile,
+  updateAiPreferenceFlag,
+} from './utils/aiPreferences.js'
+
+const DAY_IN_MS = 24 * 60 * 60 * 1000
+const SOURCE_AUTO_REFRESH_INTERVAL_MS = 60 * 60 * 1000
+const DEFAULT_FOCUS_GOAL_MINUTES = 240
+const DEFAULT_PROMPT_TEXT = 'Ask Northline what to do next...'
+const WORDMARK_SRC = '/brand/northline-wordmark.svg'
+const SOURCE_CACHE_KEYS = {
+  todoist: 'todoist',
+  googleSheets: 'googleSheets',
+  googleCalendar: 'googleCalendar',
+  brownEvents: 'brownEvents',
+  brownDining: 'brownDining',
+  whoop: 'whoop',
+}
+const requiredBriefingCardOrder = [
+  'daily_schedule',
+  'next_best_action',
+  'risk_radar',
+  'lunch',
+  'dinner',
+]
+
+const requiredWeekForecastCardOrder = [
+  'week_shape',
+  'top_priorities',
+  'deadline_risk_radar',
+  'project_study_plan',
+  'what_can_wait',
+]
+
+function getInitialTheme() {
+  if (typeof window === 'undefined') {
+    return 'dark'
+  }
+
+  try {
+    const storedTheme = window.localStorage.getItem('signal-theme')
+
+    if (storedTheme === 'light' || storedTheme === 'dark') {
+      return storedTheme
+    }
+  } catch {
+    // Theme persistence is optional; fall back to the browser preference.
+  }
+
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
+
+function getCssBackgroundUrl(value) {
+  const url = String(value ?? '').trim()
+
+  if (!url) {
+    return 'none'
+  }
+
+  return `url("${url.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`
+}
+
+function getBackgroundGradient(theme) {
+  if (theme === 'light') {
+    return 'linear-gradient(145deg, #e9f1f6 0%, #d8e4ee 38%, #f2e3dc 68%, #eef4f8 100%)'
+  }
+
+  return 'linear-gradient(145deg, #06131d 0%, #0d1f27 40%, #281f2d 70%, #10121a 100%)'
+}
+
+function getBackgroundOverlay(theme, strength) {
+  const normalizedStrength = Math.min(100, Math.max(0, Number(strength) || 0)) / 100
+
+  if (theme === 'light') {
+    const top = 0.14 + normalizedStrength * 0.48
+    const middle = 0.2 + normalizedStrength * 0.5
+    const bottom = 0.3 + normalizedStrength * 0.52
+
+    return `linear-gradient(180deg, rgba(248, 251, 255, ${top}), rgba(240, 246, 252, ${middle}) 42%, rgba(232, 239, 247, ${bottom}) 100%)`
+  }
+
+  const top = 0.12 + normalizedStrength * 0.5
+  const middle = 0.2 + normalizedStrength * 0.52
+  const bottom = 0.34 + normalizedStrength * 0.54
+
+  return `linear-gradient(180deg, rgba(3, 8, 14, ${top}), rgba(5, 10, 18, ${middle}) 42%, rgba(4, 7, 12, ${bottom}) 100%)`
+}
+
+function buildInitialExpandedIds(promptSuggestions) {
+  return promptSuggestions.reduce((accumulator, suggestion, index) => {
+    accumulator[suggestion.id] = index < 2
+    return accumulator
+  }, {})
+}
+
+function getSettingsRowsForAiPreferences(snapshot, fallbackRows) {
+  if (snapshot?.mode === 'live' && Array.isArray(snapshot.tabs?.settings)) {
+    return snapshot.tabs.settings
+  }
+
+  return Array.isArray(fallbackRows) ? fallbackRows : []
+}
+
+function flattenSearchValue(value, depth = 0) {
+  if (value === null || value === undefined || depth > 3) {
+    return []
+  }
+
+  if (Array.isArray(value)) {
+    return value.flatMap((item) => flattenSearchValue(item, depth + 1))
+  }
+
+  if (typeof value === 'object') {
+    return Object.entries(value).flatMap(([key, nestedValue]) => [
+      key,
+      ...flattenSearchValue(nestedValue, depth + 1),
+    ])
+  }
+
+  return [String(value)]
+}
+
+function getSuggestionSearchText(suggestion) {
+  return flattenSearchValue({
+    title: suggestion.title,
+    summary: suggestion.summary,
+    short: suggestion.short,
+    detail: suggestion.detail,
+    details: suggestion.details,
+    detailSections: suggestion.detailSections,
+    bullets: suggestion.bullets,
+    category: suggestion.category,
+    group: suggestion.sourceMetadata?.groupName,
+    source: suggestion.source,
+    sourceStatus: suggestion.sourceStatus,
+    sourceMetadata: suggestion.sourceMetadata,
+    inclusionReason: suggestion.inclusionReason,
+    evidenceFields: suggestion.evidenceFields ?? suggestion.sourceMetadata?.evidenceFields,
+    dueDate: suggestion.dueDate,
+    estimatedTime: suggestion.estimatedTime,
+    sourcePayload: suggestion.sourcePayload,
+  })
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+}
+
+function matchesSuggestionSearch(suggestion, searchValue) {
+  const tokens = searchValue
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+
+  if (!tokens.length) {
+    return true
+  }
+
+  const searchText = getSuggestionSearchText(suggestion)
+
+  return tokens.every((token) => searchText.includes(token))
+}
+
+function getAllSuggestionRank(suggestion) {
+  const title = suggestion.title ?? ''
+
+  if (title.startsWith('Schedule:')) {
+    return 10
+  }
+
+  if (title.startsWith('Overdue:') || suggestion.category === 'Urgent') {
+    return 20
+  }
+
+  if (suggestion.source === 'Todoist') {
+    return title.startsWith('Stale Task:') || suggestion.urgency >= 3 ? 30 : 35
+  }
+
+  if (title.startsWith('Review:')) {
+    return 40
+  }
+
+  if (title.startsWith('Topics to Digitize:')) {
+    return 45
+  }
+
+  if (title.startsWith('Project:') || title === 'Project Choice Needed') {
+    return 50
+  }
+
+  if (suggestion.category === 'Admin') {
+    return 60
+  }
+
+  if (title.startsWith('Dining Lunch:')) {
+    return 70
+  }
+
+  if (title.startsWith('Dining Dinner:')) {
+    return 71
+  }
+
+  if (title.startsWith('Event:')) {
+    return 80
+  }
+
+  if (title.startsWith('Weather:') || title.startsWith('Focus Check:')) {
+    return 90
+  }
+
+  return 100
+}
+
+function sortPromptInsightCards(cards) {
+  return [...cards].sort(
+    (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
+  )
+}
+
+function sortBriefingInsightCards(cards) {
+  return [...cards].sort((left, right) => {
+    const leftGroupRank = left.cardGroup === 'required' ? 0 : 1
+    const rightGroupRank = right.cardGroup === 'required' ? 0 : 1
+
+    if (leftGroupRank !== rightGroupRank) {
+      return leftGroupRank - rightGroupRank
+    }
+
+    const leftTypeRank = requiredBriefingCardOrder.indexOf(left.cardType)
+    const rightTypeRank = requiredBriefingCardOrder.indexOf(right.cardType)
+    const safeLeftTypeRank =
+      leftTypeRank === -1 ? requiredBriefingCardOrder.length : leftTypeRank
+    const safeRightTypeRank =
+      rightTypeRank === -1 ? requiredBriefingCardOrder.length : rightTypeRank
+
+    if (safeLeftTypeRank !== safeRightTypeRank) {
+      return safeLeftTypeRank - safeRightTypeRank
+    }
+
+    if ((right.urgency ?? 0) !== (left.urgency ?? 0)) {
+      return (right.urgency ?? 0) - (left.urgency ?? 0)
+    }
+
+    return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
+  })
+}
+
+function sortWeekForecastInsightCards(cards) {
+  return [...cards].sort((left, right) => {
+    const leftTypeRank = requiredWeekForecastCardOrder.indexOf(left.cardType)
+    const rightTypeRank = requiredWeekForecastCardOrder.indexOf(right.cardType)
+    const safeLeftTypeRank =
+      leftTypeRank === -1 ? requiredWeekForecastCardOrder.length : leftTypeRank
+    const safeRightTypeRank =
+      rightTypeRank === -1 ? requiredWeekForecastCardOrder.length : rightTypeRank
+
+    if (safeLeftTypeRank !== safeRightTypeRank) {
+      return safeLeftTypeRank - safeRightTypeRank
+    }
+
+    if ((right.urgency ?? 0) !== (left.urgency ?? 0)) {
+      return (right.urgency ?? 0) - (left.urgency ?? 0)
+    }
+
+    return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
+  })
+}
+
+function sortAllSuggestions(suggestions) {
+  return [...suggestions].sort((left, right) => {
+    const leftRank = getAllSuggestionRank(left)
+    const rightRank = getAllSuggestionRank(right)
+
+    if (leftRank !== rightRank) {
+      return leftRank - rightRank
+    }
+
+    if (right.urgency !== left.urgency) {
+      return right.urgency - left.urgency
+    }
+
+    return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
+  })
+}
+
+function getLatestIsoTimestamp(timestamps) {
+  const latestTime = timestamps
+    .filter(Boolean)
+    .map((timestamp) => new Date(timestamp).getTime())
+    .filter((timestamp) => !Number.isNaN(timestamp))
+    .sort((left, right) => right - left)[0]
+
+  return latestTime ? new Date(latestTime).toISOString() : null
+}
+
+function isReturnedCountMessage(message) {
+  return /\b(returned|cards?)\b/i.test(String(message ?? '')) &&
+    /(daily ai briefing|week ahead forecast|briefing|forecast)/i.test(String(message ?? ''))
+}
+
+function shouldShowAiStateMessage(state) {
+  const message = String(state?.message ?? '').trim()
+
+  if (!message || isReturnedCountMessage(message)) {
+    return false
+  }
+
+  if (state?.isRefreshing) {
+    return true
+  }
+
+  const status = String(state?.status || state?.mode || '').toLowerCase()
+
+  if (['error', 'mock', 'not_connected', 'unavailable'].includes(status)) {
+    return true
+  }
+
+  return /\b(error|failed|unable|unavailable|not configured|cooldown|limit|fallback|mock|api key|source)\b/i.test(message)
+}
+
+function getAiStateStatusMessage(state) {
+  return shouldShowAiStateMessage(state) ? state.message : ''
+}
+
+function formatWeatherUpdateLabel(fetchedAt) {
+  if (!fetchedAt) {
+    return 'Not connected'
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(fetchedAt))
+}
+
+function formatStatusMetricTime(timestamp, fallbackLabel) {
+  if (!timestamp) {
+    return fallbackLabel
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(timestamp))
+}
+
+function getCooldownMinutesRemaining(lastRunAt, cooldownMinutes, now) {
+  if (!lastRunAt || cooldownMinutes <= 0) {
+    return 0
+  }
+
+  const lastRunTime = new Date(lastRunAt).getTime()
+
+  if (Number.isNaN(lastRunTime)) {
+    return 0
+  }
+
+  const elapsedMinutes = Math.floor((now.getTime() - lastRunTime) / 60000)
+
+  return Math.max(0, cooldownMinutes - elapsedMinutes)
+}
+
+function getPluralizedMinutes(minutes) {
+  return `${minutes} minute${minutes === 1 ? '' : 's'}`
+}
+
+function getBriefingUsageBlockMessage(settings, counters, now) {
+  const minutesRemaining = getCooldownMinutesRemaining(
+    counters.lastBriefingRefreshAt,
+    settings.briefingCooldownMinutes,
+    now,
+  )
+
+  if (minutesRemaining <= 0) {
+    return ''
+  }
+
+  return `Northline is spacing briefing refreshes. Try again in about ${getPluralizedMinutes(minutesRemaining)}.`
+}
+
+function getWeekForecastUsageBlockMessage(settings, counters, now) {
+  if (counters.weekForecastsToday >= settings.maxWeekForecastsPerDay) {
+    return `You've used today's ${settings.maxWeekForecastsPerDay} Week Ahead Forecasts.`
+  }
+
+  const minutesRemaining = getCooldownMinutesRemaining(
+    counters.lastWeekForecastAt,
+    settings.weekForecastCooldownMinutes,
+    now,
+  )
+
+  if (minutesRemaining <= 0) {
+    return ''
+  }
+
+  return `Northline is spacing Week Ahead Forecasts. Try again in about ${getPluralizedMinutes(minutesRemaining)}.`
+}
+
+function getDirectQuestionUsageBlockMessage(settings, counters, now) {
+  if (counters.directQuestionsToday >= settings.maxDirectQuestionsPerDay) {
+    return `You've used today's ${settings.maxDirectQuestionsPerDay} direct Ask Northline questions.`
+  }
+
+  const minutesRemaining = getCooldownMinutesRemaining(
+    counters.lastDirectQuestionAt,
+    settings.directQuestionCooldownMinutes,
+    now,
+  )
+
+  if (minutesRemaining <= 0) {
+    return ''
+  }
+
+  return `Northline is spacing direct questions. Try again in about ${getPluralizedMinutes(minutesRemaining)}.`
+}
+
+function logAiUsageCheck(requestType, allowed, counters, cooldownRemaining = 0) {
+  console.log('Signal AI usage check', {
+    requestType,
+    allowed,
+    cooldownRemaining,
+    directQuestionsToday: counters.directQuestionsToday,
+    briefingRefreshesToday: counters.briefingRefreshesToday,
+    weekForecastsToday: counters.weekForecastsToday,
+  })
+}
+
+function recordBriefingRefresh(counters, dateKey, requestedAt) {
+  return {
+    ...counters,
+    dateKey,
+    briefingRefreshesToday: counters.briefingRefreshesToday + 1,
+    aiRefreshesUsedToday:
+      counters.briefingRefreshesToday + counters.directQuestionsToday + counters.weekForecastsToday + 1,
+    lastBriefingRefreshAt: requestedAt.toISOString(),
+    lastAiRefreshAt: requestedAt.toISOString(),
+  }
+}
+
+function recordWeekForecast(counters, dateKey, requestedAt) {
+  return {
+    ...counters,
+    dateKey,
+    weekForecastsToday: counters.weekForecastsToday + 1,
+    aiRefreshesUsedToday:
+      counters.briefingRefreshesToday + counters.directQuestionsToday + counters.weekForecastsToday + 1,
+    lastWeekForecastAt: requestedAt.toISOString(),
+    lastAiRefreshAt: requestedAt.toISOString(),
+  }
+}
+
+function recordDirectQuestion(counters, dateKey, requestedAt) {
+  return {
+    ...counters,
+    dateKey,
+    directQuestionsToday: counters.directQuestionsToday + 1,
+    aiRefreshesUsedToday:
+      counters.briefingRefreshesToday + counters.directQuestionsToday + counters.weekForecastsToday + 1,
+    lastDirectQuestionAt: requestedAt.toISOString(),
+    lastAiRefreshAt: requestedAt.toISOString(),
+  }
+}
+
+function getRecentDateKeys(now, count) {
+  return Array.from({ length: count }, (_, index) => {
+    const date = new Date(now.getTime() - index * DAY_IN_MS)
+    return getDateKey(date)
+  })
+}
+
+function buildRecentHistory(sessionsByDate) {
+  return Object.values(sessionsByDate)
+    .flat()
+    .sort((left, right) => new Date(right.completedAt).getTime() - new Date(left.completedAt).getTime())
+    .slice(0, 6)
+}
+
+function getFocusStreakDays(sessionsByDate, now) {
+  const completedDateKeys = new Set(
+    Object.entries(sessionsByDate)
+      .filter(([, sessions]) => Array.isArray(sessions) && sessions.length > 0)
+      .map(([dateKey]) => dateKey),
+  )
+  let cursor = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+
+  if (!completedDateKeys.has(getDateKey(cursor))) {
+    cursor = new Date(cursor.getTime() - DAY_IN_MS)
+  }
+
+  let streakDays = 0
+
+  while (completedDateKeys.has(getDateKey(cursor))) {
+    streakDays += 1
+    cursor = new Date(cursor.getTime() - DAY_IN_MS)
+  }
+
+  return streakDays
+}
+
+function normalizeSnapshotStatus(mode) {
+  if (['live', 'error', 'not_connected', 'unavailable', 'loading', 'idle'].includes(mode)) {
+    return mode
+  }
+
+  if (mode === 'mock') {
+    return 'not_connected'
+  }
+
+  return 'error'
+}
+
+function getStatusLabel(status) {
+  if (status === 'live') {
+    return 'Live'
+  }
+
+  if (status === 'error') {
+    return 'Error'
+  }
+
+  if (status === 'unavailable') {
+    return 'Unavailable'
+  }
+
+  if (status === 'backend_ready') {
+    return 'Backend ready'
+  }
+
+  if (status === 'loading') {
+    return 'Loading'
+  }
+
+  if (status === 'mock') {
+    return 'AI fallback'
+  }
+
+  return 'Not connected'
+}
+
+function getCachedSourceSnapshot(cache, key) {
+  return cache?.snapshots?.[key] && typeof cache.snapshots[key] === 'object'
+    ? cache.snapshots[key]
+    : null
+}
+
+function getTodoistStateFromSnapshot(snapshot) {
+  const status = normalizeSnapshotStatus(snapshot?.mode)
+
+  return {
+    status,
+    tasks: status === 'live' && Array.isArray(snapshot?.tasks) ? snapshot.tasks : [],
+    syncedAt: snapshot?.syncedAt ?? new Date().toISOString(),
+    error: status === 'error' ? snapshot?.message || 'Unable to load Todoist tasks.' : '',
+    message: snapshot?.message ?? '',
+  }
+}
+
+function getGoogleSheetsStateFromSnapshot(snapshot) {
+  const status = normalizeSnapshotStatus(snapshot?.mode)
+
+  return {
+    status,
+    tabs: status === 'live' ? snapshot?.tabs ?? {} : {},
+    syncedAt: snapshot?.syncedAt ?? new Date().toISOString(),
+    error: status === 'error' ? snapshot?.message || 'Unable to load Google Sheets data.' : '',
+    message: snapshot?.message ?? '',
+  }
+}
+
+function getGoogleCalendarStateFromSnapshot(snapshot) {
+  const status = normalizeSnapshotStatus(snapshot?.mode)
+
+  return {
+    status,
+    events: status === 'live' && Array.isArray(snapshot?.events) ? snapshot.events : [],
+    freeBlocksToday:
+      status === 'live' && Array.isArray(snapshot?.freeBlocksToday)
+        ? snapshot.freeBlocksToday
+        : [],
+    summary: status === 'live' ? snapshot?.summary ?? null : null,
+    syncedAt: snapshot?.syncedAt ?? new Date().toISOString(),
+    error: status === 'error' ? snapshot?.message || 'Unable to load Calendar data.' : '',
+    message: snapshot?.message ?? '',
+  }
+}
+
+function getBrownEventsStateFromSnapshot(snapshot) {
+  const status = normalizeSnapshotStatus(snapshot?.mode)
+
+  return {
+    status,
+    events: status === 'live' && Array.isArray(snapshot?.events) ? snapshot.events : [],
+    athleticEvents:
+      status === 'live' && Array.isArray(snapshot?.athleticEvents)
+        ? snapshot.athleticEvents
+        : [],
+    summary: status === 'live' ? snapshot?.summary ?? null : null,
+    syncedAt: snapshot?.syncedAt ?? new Date().toISOString(),
+    error: status === 'error' ? snapshot?.message || 'Unable to load Brown Events.' : '',
+    message: snapshot?.message ?? '',
+  }
+}
+
+function getBrownDiningStateFromSnapshot(snapshot) {
+  const status = normalizeSnapshotStatus(snapshot?.mode)
+
+  return {
+    status,
+    meals: status === 'live' && Array.isArray(snapshot?.meals) ? snapshot.meals : [],
+    summary: status === 'live' ? snapshot?.summary ?? null : null,
+    syncedAt: snapshot?.syncedAt ?? new Date().toISOString(),
+    error: status === 'error' ? snapshot?.message || 'Unable to load Brown Dining.' : '',
+    message: snapshot?.message ?? '',
+  }
+}
+
+function getSourceRefreshReferenceTime(state) {
+  const timestamps = [
+    state?.lastSourceRefreshCompletedAt,
+    state?.lastSourceRefreshStartedAt,
+  ]
+    .map((value) => new Date(value).getTime())
+    .filter((value) => Number.isFinite(value))
+
+  return timestamps.length ? Math.max(...timestamps) : null
+}
+
+function isSourceRefreshStale(state, now = new Date()) {
+  const referenceTime = getSourceRefreshReferenceTime(state)
+
+  if (!referenceTime) {
+    return true
+  }
+
+  return now.getTime() - referenceTime >= SOURCE_AUTO_REFRESH_INTERVAL_MS
+}
+
+function getOpenAiConfigured(backendStatus) {
+  return Boolean(
+    backendStatus.status === 'connected' &&
+      backendStatus.health?.integrations?.openAi?.configured,
+  )
+}
+
+function hasBriefingGeneratedToday(briefingState, usageCounters, todayKey) {
+  const lastRefreshDate = new Date(usageCounters?.lastBriefingRefreshAt)
+
+  if (!Number.isNaN(lastRefreshDate.getTime()) && getDateKey(lastRefreshDate) === todayKey) {
+    return true
+  }
+
+  const refreshedAt = new Date(briefingState?.refreshedAt)
+
+  if (
+    briefingState?.cards?.length &&
+    !Number.isNaN(refreshedAt.getTime()) &&
+    getDateKey(refreshedAt) === todayKey
+  ) {
+    return true
+  }
+
+  return (briefingState?.cards ?? []).some((card) => {
+    const cardDate = new Date(card?.createdAt ?? card?.syncedAt)
+
+    return !Number.isNaN(cardDate.getTime()) && getDateKey(cardDate) === todayKey
+  })
+}
+
+function buildSourceRefreshErrorMessage(error, fallbackMessage) {
+  return error instanceof Error ? error.message : fallbackMessage
+}
+
+let sharedSourceRefreshPromise = null
+
+function runSharedSourceRefresh({ fallbackWeather, savedWeatherLocation }) {
+  if (sharedSourceRefreshPromise) {
+    return sharedSourceRefreshPromise
+  }
+
+  sharedSourceRefreshPromise = (async () => {
+    const [
+      todoistResult,
+      googleSheetsResult,
+      googleCalendarResult,
+      brownEventsResult,
+      brownDiningResult,
+      whoopResult,
+      weatherResult,
+    ] = await Promise.allSettled([
+      fetchTodoistTasks(),
+      fetchGoogleSheetsSnapshot(),
+      fetchGoogleCalendarSnapshot(),
+      fetchBrownEventsSnapshot(),
+      fetchBrownDiningSnapshot(),
+      fetchWhoopSnapshot(),
+      getWeatherSnapshot({
+        forceRefresh: true,
+        fallbackWeather,
+        locationName: savedWeatherLocation,
+      }),
+    ])
+
+    return {
+      results: {
+        todoist: todoistResult,
+        googleSheets: googleSheetsResult,
+        googleCalendar: googleCalendarResult,
+        brownEvents: brownEventsResult,
+        brownDining: brownDiningResult,
+        whoop: whoopResult,
+        weather: weatherResult,
+      },
+      weatherSnapshot: weatherResult.status === 'fulfilled' ? weatherResult.value : null,
+      googleSheetsSnapshot:
+        googleSheetsResult.status === 'fulfilled' ? googleSheetsResult.value : null,
+      failedSources: [
+        todoistResult.status === 'rejected' ? 'Todoist' : '',
+        googleSheetsResult.status === 'rejected' ? 'Google Sheets' : '',
+        googleCalendarResult.status === 'rejected' ? 'Google Calendar' : '',
+        brownEventsResult.status === 'rejected' ? 'Brown Events' : '',
+        brownDiningResult.status === 'rejected' ? 'Brown Dining' : '',
+        whoopResult.status === 'rejected' ? 'WHOOP' : '',
+        weatherResult.status === 'rejected' ? 'Weather' : '',
+      ].filter(Boolean),
+    }
+  })()
+
+  sharedSourceRefreshPromise.finally(() => {
+    sharedSourceRefreshPromise = null
+  })
+
+  return sharedSourceRefreshPromise
+}
+
+function getStartOfLocalDay(date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate())
+}
+
+function parseOptionalDate(value) {
+  if (!value) {
+    return null
+  }
+
+  const normalizedValue = String(value)
+  const dateOnlyMatch = normalizedValue.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  const date = dateOnlyMatch
+    ? new Date(Number(dateOnlyMatch[1]), Number(dateOnlyMatch[2]) - 1, Number(dateOnlyMatch[3]))
+    : new Date(value)
+
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function normalizeIdentityText(value, maxLength = 80) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/&amp;/g, 'and')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, maxLength)
+}
+
+function normalizeInsightCardType(card) {
+  const rawType = String(card.cardType ?? card.type ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+  const title = String(card.title ?? '').toLowerCase()
+  const decisionLabel = String(card.decisionLabel ?? '').toLowerCase()
+
+  if (rawType === 'daily_schedule' || title.includes('daily schedule') || decisionLabel === 'daily plan') {
+    return 'daily_schedule'
+  }
+
+  if (rawType === 'week_shape' || title.includes('week shape')) {
+    return 'week_shape'
+  }
+
+  if (rawType === 'top_priorities' || title.includes('top priorities')) {
+    return 'top_priorities'
+  }
+
+  if (rawType === 'deadline_risk_radar' || title.includes('deadline/risk radar')) {
+    return 'deadline_risk_radar'
+  }
+
+  if (rawType === 'project_study_plan' || title.includes('project/study plan')) {
+    return 'project_study_plan'
+  }
+
+  if (rawType === 'what_can_wait' || title.includes('what can wait')) {
+    return 'what_can_wait'
+  }
+
+  if (rawType === 'risk_radar' || title.includes('risk radar') || decisionLabel === 'at risk') {
+    return 'risk_radar'
+  }
+
+  if (
+    rawType === 'next_best_action' ||
+    title.includes('next best') ||
+    decisionLabel === 'next best action'
+  ) {
+    return 'next_best_action'
+  }
+
+  if (rawType === 'lunch' || title.startsWith('lunch')) {
+    return 'lunch'
+  }
+
+  if (rawType === 'dinner' || title.startsWith('dinner')) {
+    return 'dinner'
+  }
+
+  return rawType
+}
+
+function getCardLocalDateKey(card, now, fallbackToCreatedAt = true) {
+  const dueDate = parseOptionalDate(card.dueDate)
+  const createdAt = fallbackToCreatedAt ? parseOptionalDate(card.createdAt) : null
+
+  return getDateKey(dueDate ?? createdAt ?? now)
+}
+
+function stripInsightTitlePrefix(title) {
+  return String(title ?? '')
+    .replace(
+      /^(overdue|due soon|admin|review|project|event|athletic event|lunch|dinner|schedule|daily schedule|next best action|risk radar)\s*:\s*/i,
+      '',
+    )
+    .trim()
+}
+
+function getInsightIssueKey(card, now = new Date()) {
+  const cardType = normalizeInsightCardType(card)
+  const category = String(card.category ?? '').toLowerCase()
+  const source = String(card.source ?? '').toLowerCase()
+  const sourceId = normalizeIdentityText(card.sourceId ?? card.sourcePayload?.sourceMealId ?? card.id)
+  const title = normalizeIdentityText(stripInsightTitlePrefix(card.title))
+  const dueDate = parseOptionalDate(card.dueDate)
+  const dueDateKey = dueDate ? getDateKey(dueDate) : ''
+  const currentDateKey = getDateKey(now)
+
+  if (card.isUserGenerated || source.includes('ask signal') || source.includes('ask northline')) {
+    return normalizeIdentityText(
+      card.issueKey || `prompt:${card.promptIntent || card.promptText || card.id || card.title}`,
+      140,
+    )
+  }
+
+  if (
+    source.includes('week ahead forecast') ||
+    card.cardGroup === 'weekly_forecast' ||
+    card.issueKey?.startsWith?.('week-forecast:')
+  ) {
+    return normalizeIdentityText(
+      card.issueKey ||
+        `week-forecast:${card.forecastDateKey || currentDateKey}:${cardType || title || sourceId}`,
+      140,
+    )
+  }
+
+  if (['daily_schedule', 'next_best_action', 'risk_radar'].includes(cardType)) {
+    return `${cardType}:${currentDateKey}`
+  }
+
+  if (cardType === 'lunch' || cardType === 'dinner') {
+    return `${cardType}:${getCardLocalDateKey(card, now)}`
+  }
+
+  if (category === 'food' || cardType.includes('dining') || source.includes('dining')) {
+    const meal = cardType === 'lunch' || cardType === 'dinner'
+      ? cardType
+      : normalizeIdentityText(cardType || card.estimatedTime || 'meal')
+    return `dining:${meal}:${getCardLocalDateKey(card, now)}`
+  }
+
+  if (
+    category === 'campus' ||
+    source.includes('event') ||
+    cardType.includes('attend') ||
+    cardType.includes('event')
+  ) {
+    return `event:${title || sourceId}:${dueDateKey || getCardLocalDateKey(card, now)}`
+  }
+
+  if (
+    cardType.includes('protect') ||
+    cardType.includes('workout') ||
+    cardType.includes('weather') ||
+    cardType.includes('outdoor') ||
+    cardType.includes('focus')
+  ) {
+    return `${cardType || 'timing'}:${getCardLocalDateKey(card, now)}`
+  }
+
+  if (
+    category === 'admin' ||
+    title.includes('admin') ||
+    cardType.includes('admin') ||
+    cardType.includes('follow_up') ||
+    cardType.includes('small_task')
+  ) {
+    return `admin:${title || sourceId}:${dueDateKey}`
+  }
+
+  if (category === 'projects' || category === 'project' || cardType.includes('project')) {
+    return `project:${title || sourceId}:${dueDateKey}`
+  }
+
+  if (cardType.includes('topic') || cardType.includes('review') || title.includes('review')) {
+    return `topic:${title || sourceId}:${dueDateKey}`
+  }
+
+  if (
+    category === 'school' ||
+    cardType.includes('assignment') ||
+    title.includes('assignment') ||
+    title.includes('due')
+  ) {
+    return `assignment:${title || sourceId}:${dueDateKey}`
+  }
+
+  if (card.issueKey) {
+    const normalizedIssueKey = normalizeIdentityText(card.issueKey, 140)
+
+    if (normalizedIssueKey) {
+      return normalizedIssueKey
+    }
+  }
+
+  return `fallback:${normalizeIdentityText(cardType || 'card')}:${title || sourceId}:${dueDateKey}`
+}
+
+function isExpiredInsightCard(card, now) {
+  const dueDate = parseOptionalDate(card.dueDate)
+  const createdAt = parseOptionalDate(card.createdAt)
+  const cardType = normalizeInsightCardType(card)
+  const title = String(card.title ?? '').toLowerCase()
+  const source = String(card.source ?? '').toLowerCase()
+  const category = String(card.category ?? '').toLowerCase()
+  const todayStart = getStartOfLocalDay(now)
+  const todayKey = getDateKey(now)
+  const isScheduleCard =
+    cardType === 'daily_schedule' ||
+    title.includes('daily schedule') ||
+    title.includes('schedule:')
+  const isDiningCard =
+    cardType === 'lunch' ||
+    cardType === 'dinner' ||
+    category === 'food' ||
+    title.startsWith('lunch') ||
+    title.startsWith('dinner')
+  const isEventCard =
+    category === 'campus' ||
+    source.includes('events') ||
+    cardType.includes('attend') ||
+    cardType.includes('event')
+  const isWeatherTimingCard = cardType.includes('weather') || cardType.includes('outdoor')
+  const isRequiredDailyCard = requiredBriefingCardOrder.includes(cardType)
+  const isWeekForecastCard =
+    source.includes('week ahead forecast') ||
+    card.cardGroup === 'weekly_forecast' ||
+    String(card.issueKey ?? '').startsWith('week-forecast:')
+  const isOverdueWorkCard =
+    title.includes('overdue') ||
+    category === 'urgent' ||
+    category === 'school' ||
+    category === 'admin' ||
+    category === 'projects' ||
+    cardType.includes('assignment') ||
+    cardType.includes('admin') ||
+    cardType.includes('project')
+
+  if (card.isUserGenerated || source.includes('ask signal') || source.includes('ask northline')) {
+    return false
+  }
+
+  if (isWeekForecastCard) {
+    const forecastDateKey =
+      typeof card.forecastDateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(card.forecastDateKey)
+        ? card.forecastDateKey
+        : getDateKey(parseOptionalDate(card.forecastWindow?.startsAt) ?? createdAt ?? now)
+
+    return forecastDateKey !== todayKey
+  }
+
+  if (isRequiredDailyCard || (isDiningCard && source.includes('daily ai briefing'))) {
+    const cardDateKey = getDateKey(createdAt ?? dueDate ?? now)
+
+    return cardDateKey !== todayKey
+  }
+
+  if ((isScheduleCard || isDiningCard) && (!dueDate || getDateKey(dueDate) !== getDateKey(now))) {
+    return true
+  }
+
+  if ((isEventCard || isWeatherTimingCard) && dueDate && dueDate.getTime() < now.getTime()) {
+    return true
+  }
+
+  return dueDate ? dueDate.getTime() < todayStart.getTime() && !isOverdueWorkCard : false
+}
+
+function compactActiveInsight(card, now = new Date()) {
+  return {
+    id: card.id,
+    issueKey: getInsightIssueKey(card, now),
+    cardType: card.cardType ?? null,
+    cardGroup: card.cardGroup ?? null,
+    title: card.title,
+    source: card.source,
+    short: card.short ?? card.summary,
+    dueDate: card.dueDate ?? null,
+    recommendedAction: card.recommendedAction ?? card.actionLabel ?? '',
+    urgency: card.urgency,
+  }
+}
+
+function getCurrentDayDismissedIssueKeys(dismissedState, tab, todayKey, now) {
+  if (dismissedState.dateKey !== todayKey) {
+    return new Set()
+  }
+
+  return new Set(
+    (dismissedState.history ?? [])
+      .filter((item) => item.tab === tab && item.card)
+      .filter((item) => {
+        const dismissedAt = parseOptionalDate(item.dismissedAt)
+
+        return dismissedAt ? getDateKey(dismissedAt) === todayKey : false
+      })
+      .map((item) => getInsightIssueKey(item.card, now))
+      .filter(Boolean),
+  )
+}
+
+function mergeBriefingCards({
+  currentCards,
+  returnedCards,
+  dismissedInsightIds,
+  dismissedInsightIssueKeys = new Set(),
+  now,
+}) {
+  const oldInsightCount = currentCards.length
+  const nextCards = []
+  const seenKeys = new Set()
+  let expiredRemovedCount = 0
+  let duplicatesMergedCount = 0
+  let invalidRemovedCount = 0
+
+  const addCard = (rawCard) => {
+    if (!rawCard || typeof rawCard !== 'object') {
+      invalidRemovedCount += 1
+      return
+    }
+
+    const card = normalizeSuggestionCard({
+      ...rawCard,
+      source: rawCard.source || 'Daily AI Briefing',
+      isUserGenerated: false,
+    })
+    const hasUsefulContent = Boolean(card.title && (card.short || card.details || card.why || card.recommendedAction))
+
+    if (!hasUsefulContent) {
+      invalidRemovedCount += 1
+      return
+    }
+
+    if (isExpiredInsightCard(card, now)) {
+      expiredRemovedCount += 1
+      return
+    }
+
+    const key = getInsightIssueKey(card, now)
+
+    if (!seenKeys.has(key)) {
+      nextCards.push({
+        ...card,
+        issueKey: key,
+      })
+      seenKeys.add(key)
+      return
+    }
+
+    duplicatesMergedCount += 1
+  }
+
+  for (const card of returnedCards) {
+    addCard(card)
+  }
+
+  const sortedCards = sortBriefingInsightCards(nextCards)
+  const dismissedFilteredCount = sortedCards.filter((card) => {
+    const key = getInsightIssueKey(card, now)
+
+    return dismissedInsightIds.includes(card.id) || dismissedInsightIssueKeys.has(key)
+  }).length
+
+  return {
+    cards: sortedCards,
+    debug: {
+      oldInsightCount,
+      backendCardCount: returnedCards.length,
+      acceptedFrontendCardCount: sortedCards.length,
+      invalidFilteredCount: invalidRemovedCount,
+      expiredRemovedCount,
+      dismissedFilteredCount,
+      duplicateFilteredCount: duplicatesMergedCount,
+      finalRenderedBriefingCount: Math.max(0, sortedCards.length - dismissedFilteredCount),
+    },
+  }
+}
+
+function sanitizeDismissedCard(card) {
+  return {
+    id: card.id,
+    category: card.category,
+    decisionLabel: card.decisionLabel,
+    title: card.title,
+    short: card.short ?? card.summary ?? '',
+    summary: card.summary ?? card.short ?? '',
+    detail: card.detail ?? card.details ?? '',
+    details: card.details ?? card.detail ?? '',
+    why: card.why ?? '',
+    recommendedAction: card.recommendedAction ?? '',
+    summaryBullets: Array.isArray(card.summaryBullets) ? card.summaryBullets.slice(0, 4) : [],
+    detailsBullets: Array.isArray(card.detailsBullets) ? card.detailsBullets.slice(0, 6) : [],
+    whyBullets: Array.isArray(card.whyBullets) ? card.whyBullets.slice(0, 4) : [],
+    actionBullets: Array.isArray(card.actionBullets) ? card.actionBullets.slice(0, 4) : [],
+    urgency: card.urgency,
+    source: card.source,
+    sourceUrl: card.sourceUrl ?? null,
+    sourceMetadata: card.sourceMetadata ?? null,
+    inclusionReason: card.inclusionReason ?? card.sourceMetadata?.inclusionReason ?? '',
+    evidenceFields: Array.isArray(card.evidenceFields)
+      ? card.evidenceFields.slice(0, 12)
+      : Array.isArray(card.sourceMetadata?.evidenceFields)
+        ? card.sourceMetadata.evidenceFields.slice(0, 12)
+        : [],
+    sourcesUsed: Array.isArray(card.sourcesUsed) ? card.sourcesUsed.slice(0, 8) : [],
+    estimatedTime: card.estimatedTime ?? null,
+    dueDate: card.dueDate ?? null,
+    createdAt: card.createdAt ?? new Date().toISOString(),
+    tone: card.tone ?? '',
+    sourceStatus: card.sourceStatus ?? '',
+    bullets: Array.isArray(card.bullets) ? card.bullets.slice(0, 8) : [],
+    detailSections: Array.isArray(card.detailSections) ? card.detailSections.slice(0, 6) : [],
+    actionLabel: card.actionLabel ?? card.recommendedAction ?? 'Review',
+    promptText: card.promptText ?? '',
+    isUserGenerated: Boolean(card.isUserGenerated),
+    integrationMode: card.integrationMode ?? null,
+    cardType: card.cardType ?? null,
+    cardGroup: card.cardGroup ?? null,
+    issueKey: getInsightIssueKey(card),
+  }
+}
+
+function createDismissedHistoryItem(card, tab, dismissedAt = new Date()) {
+  const dismissedAtIso = dismissedAt.toISOString()
+
+  return {
+    id: `${tab}-${card.id}-${dismissedAt.getTime()}`,
+    tab,
+    cardId: card.id,
+    title: card.title,
+    source: card.source,
+    dismissedAt: dismissedAtIso,
+    card: sanitizeDismissedCard(card),
+  }
+}
+
+function getLatestUndoItem(state, tab) {
+  const stack = tab === 'insights' ? state.insightUndoStack ?? [] : state.sourceUndoStack ?? []
+  const historyById = new Map((state.history ?? []).map((item) => [item.id, item]))
+
+  for (let index = stack.length - 1; index >= 0; index -= 1) {
+    const item = historyById.get(stack[index])
+
+    if (item && item.tab === tab) {
+      return item
+    }
+  }
+
+  return null
+}
+
+function NorthlineWordmark() {
+  return (
+    <div className="flex min-w-0 items-center">
+      <span
+        aria-label="Northline"
+        className="block h-11 w-[220px] bg-[color:var(--text-primary)] drop-shadow-[0_1px_7px_rgba(0,0,0,0.22)] sm:h-[54px] sm:w-[267px]"
+        role="img"
+        style={{
+          WebkitMaskImage: `url(${WORDMARK_SRC})`,
+          WebkitMaskRepeat: 'no-repeat',
+          WebkitMaskPosition: 'left center',
+          WebkitMaskSize: 'contain',
+          maskImage: `url(${WORDMARK_SRC})`,
+          maskRepeat: 'no-repeat',
+          maskPosition: 'left center',
+          maskSize: 'contain',
+        }}
+      />
+    </div>
+  )
+}
+
+function compactPromptText(value, maxLength = 160) {
+  const normalizedValue = String(value ?? '').replace(/\s+/g, ' ').trim()
+
+  if (normalizedValue.length <= maxLength) {
+    return normalizedValue
+  }
+
+  return `${normalizedValue.slice(0, maxLength - 3).trimEnd()}...`
+}
+
+function compactPromptEvent(event) {
+  return {
+    title: compactPromptText(event.title, 110),
+    start: event.start ?? null,
+    end: event.end ?? null,
+    location: compactPromptText(event.location, 90),
+    url: compactPromptText(event.url, 180),
+    category: compactPromptText(event.category, 50),
+    description: compactPromptText(event.description, 180),
+    relevanceScore: event.relevanceScore ?? 0,
+    relevanceReasons: Array.isArray(event.relevanceReasons)
+      ? event.relevanceReasons.slice(0, 5)
+      : [],
+  }
+}
+
+function compactPromptTask(task) {
+  return {
+    title: compactPromptText(task.content, 100),
+    content: compactPromptText(task.content, 100),
+    description: compactPromptText(task.description, 140),
+    projectName: compactPromptText(task.projectName, 60),
+    labels: Array.isArray(task.labels) ? task.labels.slice(0, 5) : [],
+    priority: task.priority,
+    dueDate: task.dueDate,
+    isOverdue: task.isOverdue,
+    ageDays: task.ageDays,
+    url: compactPromptText(task.url, 180),
+  }
+}
+
+function compactPromptSheetRows(rows, columns, maxRows = 8) {
+  return (Array.isArray(rows) ? rows : []).slice(0, maxRows).map((row) =>
+    columns.reduce((compactRow, column) => {
+      compactRow[column] =
+        typeof row[column] === 'boolean'
+          ? row[column]
+          : compactPromptText(row[column], column === 'notes' ? 140 : 100)
+      return compactRow
+    }, {
+      id: row.id,
+      priorityValue: row.priorityValue,
+    }),
+  )
+}
+
+function isCheckedValue(value) {
+  if (value === true) {
+    return true
+  }
+
+  if (value === false) {
+    return false
+  }
+
+  return ['1', 'checked', 'true', 'x', 'yes'].includes(
+    String(value ?? '').trim().toLowerCase(),
+  )
+}
+
+function getDaysUntilDate(value, now) {
+  const date = parseOptionalDate(value)
+
+  if (!date) {
+    return null
+  }
+
+  const today = getStartOfLocalDay(now)
+  const target = getStartOfLocalDay(date)
+
+  return Math.ceil((target.getTime() - today.getTime()) / DAY_IN_MS)
+}
+
+function compactTopicDigitizationSignal(rows, now) {
+  const undigitizedTopics = (Array.isArray(rows) ? rows : [])
+    .filter((row) => {
+      const searchText = `${row.status ?? ''} ${row.notes ?? ''}`.toLowerCase()
+
+      return row.topic && !isCheckedValue(row.obsidian) && !/\b(ignore|ignored|skip|skipped|archived?)\b/.test(searchText)
+    })
+    .map((row) => ({
+      topic: compactPromptText(row.topic, 80),
+      course: compactPromptText(row.course, 50),
+      level: compactPromptText(row.level, 50),
+      priority: typeof row.priorityValue === 'number' ? row.priorityValue : null,
+      reviewDate: compactPromptText(row.reviewDate, 40),
+      daysUntilReview: getDaysUntilDate(row.reviewDate, now),
+    }))
+    .sort((left, right) => {
+      if ((left.daysUntilReview ?? 99) !== (right.daysUntilReview ?? 99)) {
+        return (left.daysUntilReview ?? 99) - (right.daysUntilReview ?? 99)
+      }
+
+      return (right.priority ?? 0) - (left.priority ?? 0)
+    })
+
+  return {
+    undigitizedTopicCount: undigitizedTopics.length,
+    highPriorityUndigitizedTopics: undigitizedTopics
+      .filter((topic) => (topic.priority ?? 0) >= 3)
+      .slice(0, 3),
+    reviewDueUndigitizedTopics: undigitizedTopics
+      .filter((topic) => topic.daysUntilReview !== null && topic.daysUntilReview <= 3)
+      .slice(0, 3),
+  }
+}
+
+function compactPromptMeal(meal) {
+  return {
+    diningHall: compactPromptText(meal.diningHall, 80),
+    meal: compactPromptText(meal.meal, 40),
+    date: meal.date ?? null,
+    recommendedItems: Array.isArray(meal.recommendedItems)
+      ? meal.recommendedItems.slice(0, 5)
+      : [],
+    proteinOptions: Array.isArray(meal.proteinOptions)
+      ? meal.proteinOptions.slice(0, 4)
+      : [],
+    avoidItems: Array.isArray(meal.avoidItems) ? meal.avoidItems.slice(0, 3) : [],
+    fitScore: meal.fitScore ?? 0,
+  }
+}
+
+function compactPromptCalendarEvent(event) {
+  return {
+    title: compactPromptText(event.title, 90),
+    start: event.start,
+    end: event.end,
+    location: compactPromptText(event.location, 90),
+  }
+}
+
+function compactPromptFreeBlock(block) {
+  return {
+    label: compactPromptText(block.label, 80),
+    start: block.start,
+    end: block.end,
+    durationMinutes: block.durationMinutes,
+    recommendedUse: compactPromptText(block.recommendedUse, 80),
+  }
+}
+
+function getWhoopStateFromSnapshot(snapshot = {}) {
+  const status = normalizeSnapshotStatus(snapshot.mode)
+
+  return {
+    status,
+    configured: Boolean(snapshot.configured),
+    connected: Boolean(snapshot.connected || status === 'live'),
+    recovery: status === 'live' ? snapshot.recovery ?? null : null,
+    sleep: status === 'live' ? snapshot.sleep ?? null : null,
+    strain: status === 'live' ? snapshot.strain ?? null : null,
+    energy: status === 'live' ? snapshot.energy ?? null : null,
+    workouts: status === 'live' ? snapshot.workouts ?? null : null,
+    readiness: status === 'live' ? snapshot.readiness ?? null : null,
+    syncedAt: snapshot.syncedAt ?? snapshot.lastSyncedAt ?? null,
+    lastSyncedAt: snapshot.lastSyncedAt ?? snapshot.syncedAt ?? null,
+    expiresAt: snapshot.expiresAt ?? null,
+    scopes: Array.isArray(snapshot.scopes) ? snapshot.scopes : [],
+    error: status === 'error' ? snapshot.message || 'Unable to load WHOOP snapshot.' : '',
+    message: snapshot.message ?? '',
+  }
+}
+
+function compactPromptWhoop(whoopState) {
+  if (whoopState.status !== 'live') {
+    return {
+      status: whoopState.status,
+      configured: whoopState.configured,
+      connected: whoopState.connected,
+    }
+  }
+
+  return {
+    status: 'live',
+    recovery: whoopState.recovery
+      ? {
+          score: whoopState.recovery.score,
+          label: whoopState.recovery.statusLabel,
+          hrv: whoopState.recovery.hrv,
+          restingHeartRate: whoopState.recovery.restingHeartRate,
+        }
+      : null,
+    sleep: whoopState.sleep
+      ? {
+          label: whoopState.sleep.statusLabel,
+          durationHours: whoopState.sleep.durationHours,
+          sleepPerformancePercentage: whoopState.sleep.sleepPerformancePercentage,
+        }
+      : null,
+    strain: whoopState.strain
+      ? {
+          label: whoopState.strain.statusLabel,
+          today: whoopState.strain.today,
+          yesterday: whoopState.strain.yesterday,
+        }
+      : null,
+    workouts: whoopState.workouts
+      ? {
+          recentCount: whoopState.workouts.recentCount,
+          loggedToday: Boolean(whoopState.workouts.loggedToday),
+          todayCount: whoopState.workouts.todayCount ?? 0,
+          latestWorkoutToday: whoopState.workouts.latestWorkoutToday
+            ? {
+                sportName: whoopState.workouts.latestWorkoutToday.sportName,
+                strain: whoopState.workouts.latestWorkoutToday.strain,
+                kilojoule: whoopState.workouts.latestWorkoutToday.kilojoule,
+                durationMinutes: whoopState.workouts.latestWorkoutToday.durationMinutes,
+                estimatedCalories: whoopState.workouts.latestWorkoutToday.estimatedCalories,
+                startedAt: whoopState.workouts.latestWorkoutToday.startedAt,
+                endedAt: whoopState.workouts.latestWorkoutToday.endedAt,
+              }
+            : null,
+          latestWorkout: whoopState.workouts.latestWorkout
+            ? {
+                sportName: whoopState.workouts.latestWorkout.sportName,
+                strain: whoopState.workouts.latestWorkout.strain,
+                kilojoule: whoopState.workouts.latestWorkout.kilojoule,
+                durationMinutes: whoopState.workouts.latestWorkout.durationMinutes,
+                estimatedCalories: whoopState.workouts.latestWorkout.estimatedCalories,
+                startedAt: whoopState.workouts.latestWorkout.startedAt,
+                endedAt: whoopState.workouts.latestWorkout.endedAt,
+              }
+            : null,
+        }
+      : null,
+    energy: whoopState.energy
+      ? {
+          cycleKilojoule: whoopState.energy.cycleKilojoule,
+          estimatedCalories: whoopState.energy.estimatedCalories,
+          workoutKilojouleRecent: whoopState.energy.workoutKilojouleRecent,
+          workoutEstimatedCaloriesRecent: whoopState.energy.workoutEstimatedCaloriesRecent,
+          todayWorkoutEstimatedCalories: whoopState.energy.todayWorkoutEstimatedCalories,
+          outputLabel: whoopState.energy.outputLabel,
+          planningLabels: whoopState.energy.planningLabels,
+          label: whoopState.energy.label,
+        }
+      : null,
+    readiness: whoopState.readiness
+      ? {
+          label: whoopState.readiness.label,
+          trainingSuggestion: whoopState.readiness.trainingSuggestion,
+          workSuggestion: whoopState.readiness.workSuggestion,
+        }
+      : null,
+    syncedAt: whoopState.syncedAt,
+  }
+}
+
+function formatWhoopEnergyMetric(energy) {
+  if (!energy) {
+    return 'No energy estimate'
+  }
+
+  if (energy.outputLabel && energy.todayWorkoutEstimatedCalories) {
+    return `${energy.outputLabel}, ${energy.todayWorkoutEstimatedCalories} WHOOP estimated workout calories`
+  }
+
+  if (energy.outputLabel && energy.estimatedCalories) {
+    return `${energy.outputLabel}, ${energy.estimatedCalories} WHOOP estimated calories`
+  }
+
+  if (energy.estimatedCalories) {
+    return `${energy.estimatedCalories} WHOOP estimated calories`
+  }
+
+  if (energy.cycleKilojoule) {
+    return `${energy.cycleKilojoule} kJ`
+  }
+
+  return 'No energy estimate'
+}
+
+function App() {
+  const [theme, setTheme] = useState(getInitialTheme)
+  const [now, setNow] = useState(() => new Date())
+  const [prompt, setPrompt] = useState('')
+  const [activeSuggestionsTab, setActiveSuggestionsTab] = useState('insights')
+  const [suggestionSearch, setSuggestionSearch] = useState('')
+  const [isSourcesPanelOpen, setIsSourcesPanelOpen] = useState(false)
+  const [backendStatus, setBackendStatus] = useState({
+    status: 'checking',
+    label: 'Checking',
+    error: '',
+    health: null,
+  })
+  const [aiStatus, setAiStatus] = useState({
+    mode: 'idle',
+    submitError: '',
+    isSubmitting: false,
+  })
+  const [sourceAutoRefreshState, setSourceAutoRefreshState] = useState(loadSourceAutoRefreshState)
+  const [autoDailyBriefingState, setAutoDailyBriefingState] = useState(loadAutoDailyBriefingState)
+  const [sourceSnapshotCache, setSourceSnapshotCache] = useState(loadSourceSnapshotCache)
+  const [feedState, setFeedState] = useState({
+    isRefreshing: false,
+    refreshedAt: sourceAutoRefreshState.lastSourceRefreshCompletedAt
+      ? new Date(sourceAutoRefreshState.lastSourceRefreshCompletedAt)
+      : null,
+  })
+  const initialBriefingState = loadAiBriefing()
+  const initialPromptResponses = cleanupPromptResponses([
+    ...loadPromptSuggestions(),
+    ...(initialBriefingState.promptResponses ?? []),
+  ])
+  const [briefingState, setBriefingState] = useState({
+    cards: initialBriefingState.dailyBriefingCards ?? initialBriefingState.cards,
+    mode: initialBriefingState.mode,
+    status: initialBriefingState.status,
+    isRefreshing: false,
+    refreshedAt: initialBriefingState.refreshedAt,
+    error: '',
+    message: initialBriefingState.message,
+    summary: initialBriefingState.summary,
+    syncedAt: initialBriefingState.syncedAt,
+  })
+  const [weekForecastState, setWeekForecastState] = useState({
+    cards: initialBriefingState.weekForecastCards ?? [],
+    mode: initialBriefingState.weekForecastMode,
+    status: initialBriefingState.weekForecastStatus,
+    isRefreshing: false,
+    refreshedAt: initialBriefingState.weekForecastRefreshedAt,
+    error: '',
+    message: initialBriefingState.weekForecastMessage,
+    summary: initialBriefingState.weekForecastSummary,
+    syncedAt: initialBriefingState.weekForecastSyncedAt,
+    forecastDateKey: initialBriefingState.weekForecastDateKey,
+    window: initialBriefingState.weekForecastWindow,
+  })
+  const initialDateKey = getDateKey(new Date())
+  const [aiUsageSettings] = useState(loadAiUsageSettings)
+  const [aiUsageState, setAiUsageState] = useState(() => loadAiUsageCounters(initialDateKey))
+  const [promptSuggestions, setPromptSuggestions] = useState(initialPromptResponses)
+  const [readinessCheckinStore, setReadinessCheckinStore] = useState(loadReadinessCheckinStore)
+  const [focusGoalMinutes, setFocusGoalMinutes] = useState(() =>
+    loadFocusGoal(DEFAULT_FOCUS_GOAL_MINUTES),
+  )
+  const [focusSessionsByDate, setFocusSessionsByDate] = useState(loadFocusSessionsByDate)
+  const [activeFocusSession, setActiveFocusSession] = useState(null)
+  const [dismissedState, setDismissedState] = useState(() => ({
+    ...loadDismissedSuggestionState(initialDateKey),
+  }))
+  const [cardActionState, setCardActionState] = useState(() =>
+    loadCardActionState(new Date()),
+  )
+  const [insightFeedbackState, setInsightFeedbackState] = useState(() =>
+    loadInsightFeedbackState(new Date()),
+  )
+  const [aiPreferenceProfile, setAiPreferenceProfile] = useState(() =>
+    loadAiPreferenceProfile(new Date()),
+  )
+  const [backgroundPreferences, setBackgroundPreferences] = useState(loadBackgroundPreferences)
+  const [localActionNotice, setLocalActionNotice] = useState('')
+  const focusWidgetRef = useRef(null)
+  const [restoredSourceCards, setRestoredSourceCards] = useState([])
+  const [expandedIds, setExpandedIds] = useState(() =>
+    buildInitialExpandedIds(initialPromptResponses),
+  )
+  const [savedWeatherLocation, setSavedWeatherLocation] = useState(getSavedWeatherLocation)
+  const [weatherState, setWeatherState] = useState({
+    weather: {
+      ...mockWeather,
+      location: formatWeatherLocationLabel(savedWeatherLocation || mockWeather.location),
+    },
+    isLoading: true,
+    isLive: false,
+    isCached: false,
+    error: '',
+    fetchedAt: null,
+  })
+  const [todoistState, setTodoistState] = useState(() => {
+    const snapshot = getCachedSourceSnapshot(sourceSnapshotCache, SOURCE_CACHE_KEYS.todoist)
+
+    return snapshot
+      ? getTodoistStateFromSnapshot(snapshot)
+      : {
+          status: 'idle',
+          tasks: [],
+          syncedAt: null,
+          error: '',
+          message: '',
+        }
+  })
+  const [googleSheetsState, setGoogleSheetsState] = useState(() => {
+    const snapshot = getCachedSourceSnapshot(sourceSnapshotCache, SOURCE_CACHE_KEYS.googleSheets)
+
+    return snapshot
+      ? getGoogleSheetsStateFromSnapshot(snapshot)
+      : {
+          status: 'idle',
+          tabs: {},
+          syncedAt: null,
+          error: '',
+          message: '',
+        }
+  })
+  const [googleCalendarState, setGoogleCalendarState] = useState(() => {
+    const snapshot = getCachedSourceSnapshot(sourceSnapshotCache, SOURCE_CACHE_KEYS.googleCalendar)
+
+    return snapshot
+      ? getGoogleCalendarStateFromSnapshot(snapshot)
+      : {
+          status: 'idle',
+          events: [],
+          freeBlocksToday: [],
+          summary: null,
+          syncedAt: null,
+          error: '',
+          message: '',
+        }
+  })
+  const [brownEventsState, setBrownEventsState] = useState(() => {
+    const snapshot = getCachedSourceSnapshot(sourceSnapshotCache, SOURCE_CACHE_KEYS.brownEvents)
+
+    return snapshot
+      ? getBrownEventsStateFromSnapshot(snapshot)
+      : {
+          status: 'idle',
+          events: [],
+          athleticEvents: [],
+          summary: null,
+          syncedAt: null,
+          error: '',
+          message: '',
+        }
+  })
+  const [brownDiningState, setBrownDiningState] = useState(() => {
+    const snapshot = getCachedSourceSnapshot(sourceSnapshotCache, SOURCE_CACHE_KEYS.brownDining)
+
+    return snapshot
+      ? getBrownDiningStateFromSnapshot(snapshot)
+      : {
+          status: 'idle',
+          meals: [],
+          summary: null,
+          syncedAt: null,
+          error: '',
+          message: '',
+        }
+  })
+  const [whoopState, setWhoopState] = useState(() => {
+    const snapshot = getCachedSourceSnapshot(sourceSnapshotCache, SOURCE_CACHE_KEYS.whoop)
+
+    return snapshot
+      ? getWhoopStateFromSnapshot(snapshot)
+      : {
+          status: 'idle',
+          configured: false,
+          connected: false,
+          recovery: null,
+          sleep: null,
+          strain: null,
+          energy: null,
+          workouts: null,
+          readiness: null,
+          syncedAt: null,
+          lastSyncedAt: null,
+          expiresAt: null,
+          scopes: [],
+          error: '',
+          message: '',
+        }
+  })
+  const dailyBackgroundState = useDailyBackground()
+  const sourceAutoRefreshStateRef = useRef(sourceAutoRefreshState)
+  const autoDailyBriefingStateRef = useRef(autoDailyBriefingState)
+  const backendStatusRef = useRef(backendStatus)
+  const briefingStateRef = useRef(briefingState)
+  const latestSourceRefreshSummaryRef = useRef(null)
+  const sourceRefreshAttemptedThisLoadRef = useRef(false)
+  const sourceAutoRefreshOpenCheckScheduledRef = useRef(false)
+  const autoDailyBriefingInProgressRef = useRef(false)
+  const autoDailyBriefingOpenCheckScheduledRef = useRef(false)
+  const maybeAutoRefreshSourcesRef = useRef(null)
+  const maybeRunAutoDailyBriefingRef = useRef(null)
+
+  const SettingsIcon = commonIconMap.settings
+  const todayKey = getDateKey(now)
+  const dailyQuote = useMemo(() => getDailyQuote(now), [now])
+  const dismissedSourceIds = useMemo(
+    () => (dismissedState.dateKey === todayKey ? dismissedState.sourceIds ?? [] : []),
+    [dismissedState, todayKey],
+  )
+  const dismissedInsightIds = useMemo(
+    () => (dismissedState.dateKey === todayKey ? dismissedState.insightIds ?? [] : []),
+    [dismissedState, todayKey],
+  )
+  const dismissedInsightIssueKeysToday = useMemo(
+    () => getCurrentDayDismissedIssueKeys(dismissedState, 'insights', todayKey, now),
+    [dismissedState, now, todayKey],
+  )
+  const todayAiUsage = useMemo(
+    () => (aiUsageState.dateKey === todayKey ? aiUsageState : loadAiUsageCounters(todayKey)),
+    [aiUsageState, todayKey],
+  )
+  const todayAiUsageRef = useRef(todayAiUsage)
+  const todayFocusSessions = focusSessionsByDate[todayKey] ?? []
+  const todayAddedMinutes = todayFocusSessions.reduce(
+    (totalMinutes, session) => totalMinutes + session.minutes,
+    0,
+  )
+  const shouldCountActiveFocusToday =
+    activeFocusSession?.dateKey === todayKey || activeFocusSession?.isRunning
+  const activeFocusElapsedMinutes = activeFocusSession && shouldCountActiveFocusToday
+    ? Math.floor(Math.max(0, Number(activeFocusSession.elapsedSeconds) || 0) / 60)
+    : 0
+  const displayedTodayMinutes = todayAddedMinutes + activeFocusElapsedMinutes
+  const recentWeekKeys = useMemo(() => getRecentDateKeys(now, 7), [now])
+  const recentWeekSessions = useMemo(
+    () => recentWeekKeys.flatMap((dateKey) => focusSessionsByDate[dateKey] ?? []),
+    [focusSessionsByDate, recentWeekKeys],
+  )
+  const weeklyMinutes = recentWeekSessions.reduce(
+    (totalMinutes, session) => totalMinutes + session.minutes,
+    0,
+  )
+  const focusDetails = useMemo(
+    () => ({
+      weeklyMinutes,
+      weeklySessions: recentWeekSessions.length,
+      recentWeekSessions,
+      recentHistory: buildRecentHistory(focusSessionsByDate),
+    }),
+    [focusSessionsByDate, recentWeekSessions, weeklyMinutes],
+  )
+  const focus = {
+    goalMinutes: focusGoalMinutes,
+    minutesComplete: displayedTodayMinutes,
+    sessionsToday: todayFocusSessions.length,
+    streakDays: getFocusStreakDays(focusSessionsByDate, now),
+    addedMinutesToday: todayAddedMinutes,
+    activeMinutesToday: activeFocusElapsedMinutes,
+    localSessionCount: todayFocusSessions.length,
+    recentSessions: todayFocusSessions.slice(0, 3),
+  }
+  const todoistSuggestions = useMemo(
+    () =>
+      buildTodoistSuggestionCards(
+        todoistState.tasks,
+        todoistState.status,
+        now,
+        { syncedAt: todoistState.syncedAt },
+      ),
+    [now, todoistState.status, todoistState.syncedAt, todoistState.tasks],
+  )
+  const googleSheetsSuggestions = useMemo(
+    () =>
+      buildGoogleSheetsSuggestionCards(
+        googleSheetsState.tabs,
+        googleSheetsState.status,
+        now,
+        { syncedAt: googleSheetsState.syncedAt },
+      ),
+    [googleSheetsState.status, googleSheetsState.syncedAt, googleSheetsState.tabs, now],
+  )
+  const googleCalendarSuggestions = useMemo(
+    () => buildGoogleCalendarSuggestionCards(
+      googleCalendarState,
+      now,
+      { syncedAt: googleCalendarState.syncedAt },
+    ),
+    [googleCalendarState, now],
+  )
+  const brownEventsSuggestions = useMemo(
+    () => buildBrownEventsSuggestionCards(
+      brownEventsState,
+      now,
+      {
+        settings: googleSheetsState.tabs.settings,
+        syncedAt: brownEventsState.syncedAt,
+      },
+    ),
+    [brownEventsState, googleSheetsState.tabs.settings, now],
+  )
+  const brownDiningSuggestions = useMemo(
+    () => buildBrownDiningSuggestionCards(
+      brownDiningState,
+      now,
+      {
+        settings: googleSheetsState.tabs.settings,
+        syncedAt: brownDiningState.syncedAt,
+      },
+    ),
+    [brownDiningState, googleSheetsState.tabs.settings, now],
+  )
+  const weatherSuggestions = useMemo(
+    () => buildWeatherSuggestionCards(weatherState, now),
+    [now, weatherState],
+  )
+  const whoopSuggestions = useMemo(
+    () => buildWhoopSuggestionCards(
+      whoopState,
+      now,
+      {
+        settings: googleSheetsState.tabs.settings,
+        syncedAt: whoopState.syncedAt,
+      },
+    ),
+    [googleSheetsState.tabs.settings, now, whoopState],
+  )
+  const todoistPreview = useMemo(() => {
+    const overdueTasks = todoistState.tasks.filter((task) => task.isOverdue)
+    const highestPriorityTask = [...todoistState.tasks].sort((left, right) => {
+      if (right.priority !== left.priority) {
+        return right.priority - left.priority
+      }
+
+      return Number(right.isOverdue) - Number(left.isOverdue)
+    })[0] ?? null
+
+    return {
+      taskCount: todoistState.tasks.length,
+      overdueCount: overdueTasks.length,
+      highestPriorityTask,
+      status: todoistState.status,
+    }
+  }, [todoistState.status, todoistState.tasks])
+  const googleSheetsPreview = useMemo(() => {
+    const tabs = googleSheetsState.tabs ?? {}
+    const tabCounts = {
+      assignments: tabs.assignments?.length ?? 0,
+      topics: tabs.topics?.length ?? 0,
+      projects: tabs.projects?.length ?? 0,
+      applications: tabs.applications?.length ?? 0,
+      admin: tabs.admin?.length ?? 0,
+    }
+
+    return {
+      status: googleSheetsState.status,
+      syncedAt: googleSheetsState.syncedAt,
+      message: googleSheetsState.message,
+      totalRows: Object.values(tabCounts).reduce((total, count) => total + count, 0),
+      tabCounts,
+      suggestionCount: googleSheetsSuggestions.length,
+    }
+  }, [
+    googleSheetsState.message,
+    googleSheetsState.status,
+    googleSheetsState.syncedAt,
+    googleSheetsState.tabs,
+    googleSheetsSuggestions.length,
+  ])
+  const googleCalendarPreview = useMemo(() => {
+    const bestFreeBlock =
+      googleCalendarState.summary?.bestFreeBlockToday ??
+      googleCalendarState.summary?.bestFreeBlock ??
+      googleCalendarState.freeBlocksToday
+        .slice()
+        .sort((left, right) => right.durationMinutes - left.durationMinutes)[0] ??
+      null
+
+    return {
+      status: googleCalendarState.status,
+      syncedAt: googleCalendarState.syncedAt,
+      message: googleCalendarState.message,
+      error: googleCalendarState.error,
+      eventsToday: googleCalendarState.summary?.eventsToday ?? 0,
+      eventsNext7Days: googleCalendarState.summary?.eventsNext7Days ?? 0,
+      nextEvent: googleCalendarState.summary?.nextEvent ?? null,
+      freeBlocksToday:
+        googleCalendarState.summary?.freeBlocksToday ??
+        googleCalendarState.freeBlocksToday.length,
+      bestFreeBlock,
+    }
+  }, [
+    googleCalendarState.error,
+    googleCalendarState.freeBlocksToday,
+    googleCalendarState.message,
+    googleCalendarState.status,
+    googleCalendarState.summary,
+    googleCalendarState.syncedAt,
+  ])
+  const brownEventsPreview = useMemo(
+    () => ({
+      status: brownEventsState.status,
+      syncedAt: brownEventsState.syncedAt,
+      message: brownEventsState.message,
+      error: brownEventsState.error,
+      relevantEvents: brownEventsState.summary?.relevantEvents ?? brownEventsState.events.length,
+      athleticEvents: brownEventsState.summary?.athleticEvents ?? brownEventsState.athleticEvents.length,
+      nonAthleticWindowEvents: brownEventsState.summary?.nonAthleticWindowEvents ?? null,
+      sourceScope: brownEventsState.summary?.sourceScope ?? null,
+      sourceIssue: brownEventsState.summary?.sourceIssue ?? '',
+      nextRelevantEvent: brownEventsState.summary?.nextRelevantEvent ?? null,
+      nextAthleticEvent: brownEventsState.summary?.nextAthleticEvent ?? null,
+      topCategory: brownEventsState.summary?.topCategory ?? null,
+    }),
+    [
+      brownEventsState.error,
+      brownEventsState.athleticEvents.length,
+      brownEventsState.events.length,
+      brownEventsState.message,
+      brownEventsState.status,
+      brownEventsState.summary,
+      brownEventsState.syncedAt,
+    ],
+  )
+  const brownDiningPreview = useMemo(
+    () => ({
+      status: brownDiningState.status,
+      syncedAt: brownDiningState.syncedAt,
+      message: brownDiningState.message,
+      error: brownDiningState.error,
+      hallsLoaded: brownDiningState.summary?.hallsLoaded ?? 0,
+      mealsLoaded: brownDiningState.summary?.mealsLoaded ?? brownDiningState.meals.length,
+      bestHallToday: brownDiningState.summary?.bestHallToday ?? null,
+      bestMealToday: brownDiningState.summary?.bestMealToday ?? null,
+    }),
+    [
+      brownDiningState.error,
+      brownDiningState.meals.length,
+      brownDiningState.message,
+      brownDiningState.status,
+      brownDiningState.summary,
+      brownDiningState.syncedAt,
+    ],
+  )
+  const whoopPreview = useMemo(
+    () => ({
+      status: whoopState.status,
+      configured: whoopState.configured,
+      connected: whoopState.connected,
+      syncedAt: whoopState.syncedAt,
+      lastSyncedAt: whoopState.lastSyncedAt,
+      recoveryLabel: whoopState.recovery?.statusLabel ?? null,
+      recoveryScore: whoopState.recovery?.score ?? null,
+      sleepLabel: whoopState.sleep?.statusLabel ?? null,
+      sleepDurationHours: whoopState.sleep?.durationHours ?? null,
+      strainLabel: whoopState.strain?.statusLabel ?? null,
+      todayStrain: whoopState.strain?.today ?? null,
+      yesterdayStrain: whoopState.strain?.yesterday ?? null,
+      readinessLabel: whoopState.readiness?.label ?? null,
+      energyLabel: formatWhoopEnergyMetric(whoopState.energy),
+      recentWorkouts: whoopState.workouts?.recentCount ?? 0,
+      workoutLoggedToday: Boolean(whoopState.workouts?.loggedToday),
+      workoutTodayCount: whoopState.workouts?.todayCount ?? 0,
+      latestWorkoutToday: whoopState.workouts?.latestWorkoutToday ?? null,
+      latestWorkout: whoopState.workouts?.latestWorkout ?? null,
+      message: whoopState.message,
+      error: whoopState.error,
+    }),
+    [
+      whoopState.configured,
+      whoopState.connected,
+      whoopState.energy,
+      whoopState.error,
+      whoopState.lastSyncedAt,
+      whoopState.message,
+      whoopState.readiness,
+      whoopState.recovery,
+      whoopState.sleep,
+      whoopState.status,
+      whoopState.strain,
+      whoopState.syncedAt,
+      whoopState.workouts,
+    ],
+  )
+  const weather = weatherState.weather
+  const dataSources = useMemo(
+    () => {
+      const integrationConfig = backendStatus.health?.integrations ?? {}
+      const sourceConfigured = {
+        brownDining: Boolean(integrationConfig.brownDining?.configured),
+        brownEvents: Boolean(integrationConfig.brownEvents?.configured),
+        googleCalendar: Boolean(integrationConfig.googleCalendar?.configured),
+        googleSheets: Boolean(integrationConfig.googleSheets?.configured),
+        openAi: Boolean(integrationConfig.openAi?.configured),
+        todoist: Boolean(integrationConfig.todoist?.configured),
+        whoop: Boolean(integrationConfig.whoop?.configured || whoopPreview.configured),
+      }
+      const normalizePanelStatus = (status) => (status === 'idle' ? 'not_connected' : status)
+      const withStatus = (source, status, options = {}) => ({
+        ...source,
+        displayName: options.displayName ?? source.displayName,
+        status: normalizePanelStatus(status),
+        statusLabel: options.statusLabel ?? getStatusLabel(normalizePanelStatus(status)),
+        lastSynced: options.lastSynced ?? null,
+        lastSyncedLabel: options.lastSyncedLabel ?? null,
+        usedForSuggestions: Boolean(options.usedForSuggestions),
+        description: options.description,
+        health: options.health ?? source.health ?? {
+          configured: false,
+          expected: false,
+        },
+        metrics: options.metrics ?? [],
+        whoopConfigured: options.whoopConfigured ?? source.whoopConfigured,
+        whoopConnected: options.whoopConnected ?? source.whoopConnected,
+      })
+
+      const sources = mockDataSources.map((source) => {
+        if (source.name === 'Todoist') {
+          const metrics = [
+            { label: 'Tasks loaded', value: todoistPreview.taskCount },
+            { label: 'Overdue', value: todoistPreview.overdueCount },
+            {
+              label: 'Top priority',
+              value: todoistPreview.highestPriorityTask
+                ? `${todoistPreview.highestPriorityTask.content} (P${todoistPreview.highestPriorityTask.priority})`
+                : 'No task loaded',
+            },
+          ]
+
+          if (todoistState.status === 'live') {
+            return withStatus(source, 'live', {
+              health: {
+                configured: sourceConfigured.todoist,
+                expected: sourceConfigured.todoist,
+              },
+              lastSynced: todoistState.syncedAt,
+              usedForSuggestions: true,
+              description:
+                'A read-only Todoist backend sync is live and can surface active tasks as source evidence.',
+              metrics,
+            })
+          }
+
+          return withStatus(source, todoistState.status, {
+            health: {
+              configured: sourceConfigured.todoist,
+              expected: sourceConfigured.todoist,
+            },
+            lastSynced: todoistState.syncedAt,
+            description:
+              todoistState.error ||
+              todoistState.message ||
+              'Todoist is not connected. No task cards are generated until TODOIST_API_TOKEN is configured.',
+            metrics,
+          })
+        }
+
+        if (source.name === 'Google Calendar') {
+          const metrics = [
+            { label: 'Events today', value: googleCalendarPreview.eventsToday },
+            { label: 'Events next 7 days', value: googleCalendarPreview.eventsNext7Days },
+            { label: 'Free blocks today', value: googleCalendarPreview.freeBlocksToday },
+            {
+              label: 'Next event',
+              value: googleCalendarPreview.nextEvent
+                ? googleCalendarPreview.nextEvent.title
+                : 'No upcoming event',
+            },
+          ]
+
+          if (googleCalendarState.status === 'live') {
+            return withStatus(source, 'live', {
+              health: {
+                configured: sourceConfigured.googleCalendar,
+                expected: sourceConfigured.googleCalendar,
+              },
+              lastSynced: googleCalendarState.syncedAt,
+              usedForSuggestions: true,
+              description:
+                'A backend-only Google Calendar read is live. Timed events and free blocks can become source evidence.',
+              metrics,
+            })
+          }
+
+          return withStatus(source, googleCalendarState.status, {
+            health: {
+              configured: sourceConfigured.googleCalendar,
+              expected: sourceConfigured.googleCalendar,
+            },
+            lastSynced: googleCalendarState.syncedAt,
+            description:
+              googleCalendarState.error ||
+              googleCalendarState.message ||
+              'Google Calendar is not connected. No calendar cards are generated until the calendar ID and service account are configured.',
+            metrics,
+          })
+        }
+
+        if (source.name === 'Google Sheets') {
+          const metrics = [
+            { label: 'Rows loaded', value: googleSheetsPreview.totalRows },
+            { label: 'Cards generated', value: googleSheetsPreview.suggestionCount },
+            { label: 'Assignments', value: googleSheetsPreview.tabCounts.assignments },
+            { label: 'Topics', value: googleSheetsPreview.tabCounts.topics },
+            { label: 'Projects', value: googleSheetsPreview.tabCounts.projects },
+            { label: 'Admin', value: googleSheetsPreview.tabCounts.admin },
+          ]
+
+          if (googleSheetsState.status === 'live') {
+            return withStatus(source, 'live', {
+              health: {
+                configured: sourceConfigured.googleSheets,
+                expected: sourceConfigured.googleSheets,
+              },
+              lastSynced: googleSheetsState.syncedAt,
+              usedForSuggestions: true,
+              description:
+                'A backend-only service account sync is live. The sheet can surface deadline, review, and pacing evidence.',
+              metrics,
+            })
+          }
+
+          return withStatus(source, googleSheetsState.status, {
+            health: {
+              configured: sourceConfigured.googleSheets,
+              expected: sourceConfigured.googleSheets,
+            },
+            lastSynced: googleSheetsState.syncedAt,
+            description:
+              googleSheetsState.error ||
+              googleSheetsState.message ||
+              'Google Sheets is not connected. No assignment, admin, or project cards are generated until live access is configured.',
+            metrics,
+          })
+        }
+
+        if (source.name === 'Brown Events') {
+          const metrics = [
+            { label: 'Relevant events', value: brownEventsPreview.relevantEvents },
+            { label: 'Non-athletic', value: brownEventsPreview.nonAthleticWindowEvents ?? 'Unknown' },
+            {
+              label: 'Next relevant',
+              value: brownEventsPreview.nextRelevantEvent
+                ? brownEventsPreview.nextRelevantEvent.title
+                : 'No relevant event',
+            },
+            { label: 'Top category', value: brownEventsPreview.topCategory || 'None' },
+          ]
+
+          if (brownEventsState.status === 'live') {
+            return withStatus(source, 'live', {
+              health: {
+                configured: sourceConfigured.brownEvents,
+                expected: sourceConfigured.brownEvents,
+              },
+              lastSynced: brownEventsState.syncedAt,
+              usedForSuggestions: true,
+              description:
+                brownEventsPreview.sourceIssue ||
+                'A public Brown Events feed is live. Relevant campus events can become source evidence.',
+              metrics,
+            })
+          }
+
+          return withStatus(source, brownEventsState.status, {
+            health: {
+              configured: sourceConfigured.brownEvents,
+              expected: sourceConfigured.brownEvents,
+            },
+            lastSynced: brownEventsState.syncedAt,
+            description:
+              brownEventsState.error ||
+              brownEventsState.message ||
+              'Brown Events is not connected. No campus event cards are generated until a public source URL is configured.',
+            metrics,
+          })
+        }
+
+        if (source.name === 'Dining Menus') {
+          const metrics = [
+            { label: 'Halls loaded', value: brownDiningPreview.hallsLoaded },
+            { label: 'Meals loaded', value: brownDiningPreview.mealsLoaded },
+            { label: 'Best hall today', value: brownDiningPreview.bestHallToday || 'No clear fit' },
+            {
+              label: 'Best meal today',
+              value: brownDiningPreview.bestMealToday
+                ? `${brownDiningPreview.bestMealToday.diningHall} ${brownDiningPreview.bestMealToday.meal}`
+                : 'No clear fit',
+            },
+          ]
+
+          if (brownDiningState.status === 'live') {
+            return withStatus(source, 'live', {
+              displayName: 'Brown Dining',
+              health: {
+                configured: sourceConfigured.brownDining,
+                expected: sourceConfigured.brownDining,
+              },
+              lastSynced: brownDiningState.syncedAt,
+              usedForSuggestions: true,
+              description:
+                'A public Brown Dining menu source is live. Today menus can become deterministic source evidence.',
+              metrics,
+            })
+          }
+
+          return withStatus(source, brownDiningState.status, {
+            displayName: 'Brown Dining',
+            health: {
+              configured: sourceConfigured.brownDining,
+              expected: sourceConfigured.brownDining,
+            },
+            lastSynced: brownDiningState.syncedAt,
+            description:
+              brownDiningState.error ||
+              brownDiningState.message ||
+              'Brown Dining is not connected. No meal cards are generated until a supported menu source is configured.',
+            metrics,
+          })
+        }
+
+        if (source.name === 'WHOOP') {
+          const metrics = [
+            { label: 'Recovery', value: whoopPreview.recoveryLabel || 'No recovery loaded' },
+            {
+              label: 'Recovery score',
+              value:
+                whoopPreview.recoveryScore !== null && whoopPreview.recoveryScore !== undefined
+                  ? `${whoopPreview.recoveryScore}%`
+                  : 'No score',
+            },
+            {
+              label: 'Sleep',
+              value: whoopPreview.sleepLabel
+                ? `${whoopPreview.sleepLabel}${whoopPreview.sleepDurationHours ? `, ${whoopPreview.sleepDurationHours} hr` : ''}`
+                : 'No sleep loaded',
+            },
+            {
+              label: 'Strain',
+              value:
+                whoopPreview.strainLabel ||
+                (whoopPreview.yesterdayStrain ? `Yesterday ${whoopPreview.yesterdayStrain}` : 'No strain loaded'),
+            },
+            { label: 'Readiness', value: whoopPreview.readinessLabel || 'No readiness loaded' },
+            { label: 'Energy', value: whoopPreview.energyLabel },
+            {
+              label: 'Workout today',
+              value: whoopPreview.workoutLoggedToday
+                ? `${whoopPreview.workoutTodayCount} logged`
+                : 'No workout logged today',
+            },
+            {
+              label: 'Latest today',
+              value: whoopPreview.latestWorkoutToday?.sportName || 'None',
+            },
+            { label: 'Recent workouts', value: whoopPreview.recentWorkouts },
+          ]
+          const whoopExpected = Boolean(whoopPreview.connected || whoopPreview.status === 'error')
+
+          if (whoopState.status === 'live') {
+            return withStatus(source, 'live', {
+              health: {
+                configured: sourceConfigured.whoop,
+                expected: true,
+              },
+              lastSynced: whoopState.syncedAt,
+              usedForSuggestions: true,
+              description:
+                'Backend-only WHOOP OAuth is connected for recovery, sleep, strain, workout, and energy context.',
+              metrics,
+              whoopConfigured: sourceConfigured.whoop,
+              whoopConnected: true,
+            })
+          }
+
+          return withStatus(source, whoopState.status, {
+            health: {
+              configured: sourceConfigured.whoop,
+              expected: whoopExpected,
+            },
+            lastSynced: whoopState.lastSyncedAt ?? whoopState.syncedAt,
+            description:
+              whoopState.error ||
+              whoopState.message ||
+              (sourceConfigured.whoop
+                ? 'WHOOP is not connected. Connect WHOOP to add optional recovery-aware planning context.'
+                : 'WHOOP OAuth is not configured on the backend.'),
+            metrics,
+            whoopConfigured: sourceConfigured.whoop,
+            whoopConnected: whoopPreview.connected,
+          })
+        }
+
+        if (source.name === 'OpenAI') {
+          const metrics = [
+            {
+              label: 'Daily briefing',
+              value: `Cooldown only (${aiUsageSettings.briefingCooldownMinutes} min)`,
+            },
+            { label: 'Cards returned', value: briefingState.cards.length },
+            {
+              label: 'Week forecast',
+              value: `${todayAiUsage.weekForecastsToday} / ${aiUsageSettings.maxWeekForecastsPerDay} today`,
+            },
+            {
+              label: 'Week cooldown',
+              value: `${aiUsageSettings.weekForecastCooldownMinutes} min`,
+            },
+            { label: 'Week cards', value: weekForecastState.cards.length },
+            {
+              label: 'Last briefing',
+              value: formatStatusMetricTime(
+                todayAiUsage.lastBriefingRefreshAt ?? briefingState.refreshedAt,
+                'No briefing refresh recorded today',
+              ),
+            },
+            {
+              label: 'Direct questions',
+              value: `${todayAiUsage.directQuestionsToday} / ${aiUsageSettings.maxDirectQuestionsPerDay}`,
+            },
+            {
+              label: 'Briefings today',
+              value: `${todayAiUsage.briefingRefreshesToday} / no daily cap`,
+            },
+            {
+              label: 'Direct cooldown',
+              value: `${aiUsageSettings.directQuestionCooldownMinutes} min`,
+            },
+          ]
+
+          const aiOptions = {
+            displayName: 'OpenAI / AI',
+            health: {
+              configured: sourceConfigured.openAi,
+              expected: sourceConfigured.openAi,
+            },
+            lastSynced: weekForecastState.refreshedAt ?? briefingState.refreshedAt,
+            usedForSuggestions: backendStatus.status === 'connected',
+            metrics,
+          }
+
+          if (backendStatus.status !== 'connected') {
+            return withStatus(source, 'not_connected', {
+              ...aiOptions,
+              usedForSuggestions: false,
+              description:
+                'The local backend is offline, so AI requests are unavailable.',
+            })
+          }
+
+          if (briefingState.status === 'error' || weekForecastState.status === 'error') {
+            return withStatus(source, 'error', {
+              ...aiOptions,
+              usedForSuggestions: true,
+              description:
+                weekForecastState.message ||
+                weekForecastState.error ||
+                briefingState.message ||
+                briefingState.error ||
+                'AI planning fell back safely after an OpenAI request issue.',
+            })
+          }
+
+          if (briefingState.status === 'live' || weekForecastState.status === 'live' || aiStatus.mode === 'live') {
+            return withStatus(source, 'live', {
+              ...aiOptions,
+              usedForSuggestions: true,
+              description:
+                'Backend-only OpenAI calls are available.',
+            })
+          }
+
+          if (
+            briefingState.status === 'mock' ||
+            weekForecastState.status === 'mock' ||
+            aiStatus.mode === 'mock' ||
+            aiStatus.mode === 'local_fallback'
+          ) {
+            return withStatus(source, 'mock', {
+              ...aiOptions,
+              usedForSuggestions: true,
+              description:
+                briefingState.message ||
+                weekForecastState.message ||
+                'OpenAI is in fallback mode. AI cards stay labeled in Insights.',
+            })
+          }
+
+          return withStatus(source, 'backend_ready', {
+            ...aiOptions,
+            description:
+              'Backend AI routes are ready.',
+          })
+        }
+
+        if (source.name === 'Weather') {
+          const status = weatherState.isLive
+            ? 'live'
+            : weatherState.isLoading
+              ? 'loading'
+              : weatherState.error
+                ? 'unavailable'
+                : 'not_connected'
+
+          return withStatus(source, status, {
+            health: {
+              configured: true,
+              core: true,
+              expected: true,
+            },
+            lastSynced: weatherState.fetchedAt,
+            usedForSuggestions: weatherState.isLive,
+            description: weatherState.isLive
+              ? 'Live browser weather is available for planning context.'
+              : weatherState.error || 'Weather is unavailable; the widget can still show a safe local fallback.',
+            metrics: [
+              { label: 'Location', value: weatherState.isLive ? weather.location : 'Not connected' },
+              {
+                label: 'Condition',
+                value: weatherState.isLive
+                  ? `${weather.condition}, ${weather.temperature}\u00b0`
+                  : 'No live weather',
+              },
+              {
+                label: 'Updated',
+                value: formatStatusMetricTime(weatherState.fetchedAt, 'No live update'),
+              },
+            ],
+          })
+        }
+
+        return withStatus(source, 'not_connected', {
+          health: {
+            configured: false,
+            expected: false,
+          },
+          description: source.description,
+        })
+      })
+
+      return [
+        ...sources,
+        {
+          name: 'Focus',
+          status: 'live',
+          statusLabel: 'Live',
+          health: {
+            configured: true,
+            core: true,
+            expected: true,
+          },
+          lastSynced: focusDetails.recentHistory[0]?.completedAt ?? null,
+          lastSyncedLabel: focusDetails.recentHistory[0]?.completedAt ? null : 'Local only',
+          usedForSuggestions: true,
+          role: 'Local tracking',
+          description:
+            'Focus sessions are stored locally in this browser.',
+          metrics: [
+            { label: 'Today', value: `${focus.minutesComplete} / ${focus.goalMinutes} min` },
+            { label: 'Sessions today', value: focus.sessionsToday },
+            { label: 'Weekly total', value: `${weeklyMinutes} min` },
+            { label: 'Streak', value: `${focus.streakDays} day${focus.streakDays === 1 ? '' : 's'}` },
+          ],
+        },
+      ]
+    },
+    [
+      aiStatus.mode,
+      aiUsageSettings.briefingCooldownMinutes,
+      aiUsageSettings.directQuestionCooldownMinutes,
+      aiUsageSettings.maxWeekForecastsPerDay,
+      aiUsageSettings.maxDirectQuestionsPerDay,
+      aiUsageSettings.weekForecastCooldownMinutes,
+      backendStatus.health,
+      backendStatus.status,
+      briefingState.cards.length,
+      briefingState.error,
+      briefingState.message,
+      briefingState.refreshedAt,
+      briefingState.status,
+      brownDiningPreview.bestHallToday,
+      brownDiningPreview.bestMealToday,
+      brownDiningPreview.hallsLoaded,
+      brownDiningPreview.mealsLoaded,
+      brownDiningState.error,
+      brownDiningState.message,
+      brownDiningState.status,
+      brownDiningState.syncedAt,
+      brownEventsPreview.nextRelevantEvent,
+      brownEventsPreview.nonAthleticWindowEvents,
+      brownEventsPreview.relevantEvents,
+      brownEventsPreview.sourceIssue,
+      brownEventsPreview.topCategory,
+      brownEventsState.error,
+      brownEventsState.message,
+      brownEventsState.status,
+      brownEventsState.syncedAt,
+      focus.goalMinutes,
+      focus.minutesComplete,
+      focus.sessionsToday,
+      focus.streakDays,
+      focusDetails.recentHistory,
+      googleCalendarPreview.eventsNext7Days,
+      googleCalendarPreview.eventsToday,
+      googleCalendarPreview.freeBlocksToday,
+      googleCalendarPreview.nextEvent,
+      googleCalendarState.error,
+      googleCalendarState.message,
+      googleCalendarState.status,
+      googleCalendarState.syncedAt,
+      googleSheetsPreview.suggestionCount,
+      googleSheetsPreview.tabCounts.admin,
+      googleSheetsPreview.tabCounts.assignments,
+      googleSheetsPreview.tabCounts.projects,
+      googleSheetsPreview.tabCounts.topics,
+      googleSheetsPreview.totalRows,
+      googleSheetsState.error,
+      googleSheetsState.message,
+      googleSheetsState.status,
+      googleSheetsState.syncedAt,
+      todayAiUsage.briefingRefreshesToday,
+      todayAiUsage.directQuestionsToday,
+      todayAiUsage.lastBriefingRefreshAt,
+      todayAiUsage.weekForecastsToday,
+      todoistPreview.highestPriorityTask,
+      todoistPreview.overdueCount,
+      todoistPreview.taskCount,
+      todoistState.error,
+      todoistState.message,
+      todoistState.status,
+      todoistState.syncedAt,
+      weather.condition,
+      weather.location,
+      weather.temperature,
+      weatherState.error,
+      weatherState.fetchedAt,
+      weatherState.isLoading,
+      weatherState.isLive,
+      weekForecastState.cards.length,
+      weekForecastState.error,
+      weekForecastState.message,
+      weekForecastState.refreshedAt,
+      weekForecastState.status,
+      whoopPreview,
+      whoopState.error,
+      whoopState.lastSyncedAt,
+      whoopState.message,
+      whoopState.status,
+      whoopState.syncedAt,
+      weeklyMinutes,
+    ],
+  )
+  const integrationHealth = useMemo(
+    () => computeOverallIntegrationHealth({ backendStatus, sources: dataSources }),
+    [backendStatus, dataSources],
+  )
+  const integrationHealthLabel = getIntegrationHealthLabel(integrationHealth)
+  const integrationHealthIndicatorClasses = getIntegrationHealthIndicatorClasses(
+    integrationHealth.status,
+  )
+  const weatherPresentationState = {
+    ...weatherState,
+    lastUpdatedLabel: formatWeatherUpdateLabel(weatherState.fetchedAt),
+  }
+
+  useEffect(() => {
+    sourceAutoRefreshStateRef.current = sourceAutoRefreshState
+  }, [sourceAutoRefreshState])
+
+  useEffect(() => {
+    autoDailyBriefingStateRef.current = autoDailyBriefingState
+  }, [autoDailyBriefingState])
+
+  useEffect(() => {
+    backendStatusRef.current = backendStatus
+  }, [backendStatus])
+
+  useEffect(() => {
+    briefingStateRef.current = briefingState
+  }, [briefingState])
+
+  useEffect(() => {
+    todayAiUsageRef.current = todayAiUsage
+  }, [todayAiUsage])
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      setNow(new Date())
+    }, 60000)
+
+    return () => window.clearInterval(intervalId)
+  }, [])
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    document.documentElement.style.colorScheme = theme
+
+    try {
+      window.localStorage.setItem('signal-theme', theme)
+    } catch {
+      // Keep theme switching usable when localStorage is unavailable.
+    }
+  }, [theme])
+
+  useEffect(() => {
+    saveBackgroundPreferences(backgroundPreferences)
+  }, [backgroundPreferences])
+
+  useEffect(() => {
+    saveFocusGoal(focusGoalMinutes)
+  }, [focusGoalMinutes])
+
+  useEffect(() => {
+    let isCancelled = false
+
+    const loadBackendHealth = async () => {
+      try {
+        const health = await fetchBackendHealth()
+
+        if (isCancelled) {
+          return
+        }
+
+        setBackendStatus({
+          status: 'connected',
+          label: 'Connected',
+          error: '',
+          health,
+        })
+      } catch (error) {
+        if (isCancelled) {
+          return
+        }
+
+        setBackendStatus({
+          status: 'offline',
+          label: 'Offline',
+          error:
+            error instanceof Error ? error.message : 'Unable to reach the local backend.',
+          health: null,
+        })
+      }
+    }
+
+    void loadBackendHealth()
+
+    return () => {
+      isCancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    let isCancelled = false
+
+    const loadWeather = async () => {
+      const snapshot = await getWeatherSnapshot({
+        fallbackWeather: {
+          ...mockWeather,
+          location: formatWeatherLocationLabel(savedWeatherLocation || mockWeather.location),
+        },
+        locationName: savedWeatherLocation,
+      })
+
+      if (isCancelled) {
+        return
+      }
+
+      setWeatherState({
+        weather: snapshot.weather,
+        isLoading: false,
+        isLive: snapshot.isLive,
+        isCached: snapshot.isCached,
+        error: snapshot.error,
+        fetchedAt: snapshot.fetchedAt,
+      })
+    }
+
+    void loadWeather()
+
+    return () => {
+      isCancelled = true
+    }
+  }, [savedWeatherLocation])
+
+  useEffect(() => {
+    saveDismissedSuggestionState(dismissedState)
+  }, [dismissedState])
+
+  useEffect(() => {
+    saveCardActionState(cardActionState)
+  }, [cardActionState])
+
+  useEffect(() => {
+    saveInsightFeedbackState(insightFeedbackState, now)
+  }, [insightFeedbackState, now])
+
+  useEffect(() => {
+    setCardActionState((currentState) => normalizeCardActionState(currentState, now))
+  }, [now])
+
+  useEffect(() => {
+    setInsightFeedbackState((currentState) => normalizeInsightFeedbackState(currentState, now))
+  }, [now])
+
+  useEffect(() => {
+    if (!localActionNotice) {
+      return undefined
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      setLocalActionNotice('')
+    }, 3200)
+
+    return () => window.clearTimeout(timeoutId)
+  }, [localActionNotice])
+
+  useEffect(() => {
+    saveAiUsageCounters(aiUsageState)
+  }, [aiUsageState])
+
+  useEffect(() => {
+    saveFocusSessionsByDate(focusSessionsByDate)
+  }, [focusSessionsByDate])
+
+  useEffect(() => {
+    savePromptSuggestions(cleanupPromptResponses(promptSuggestions, now))
+  }, [now, promptSuggestions])
+
+  useEffect(() => {
+    saveAiBriefing({
+      promptResponses: cleanupPromptResponses(promptSuggestions, now),
+      dailyBriefingCards: briefingState.cards,
+      weekForecastCards: weekForecastState.cards,
+      cards: briefingState.cards,
+      mode: briefingState.mode,
+      status: briefingState.status,
+      summary: briefingState.summary,
+      message: briefingState.message,
+      refreshedAt: briefingState.refreshedAt,
+      syncedAt: briefingState.syncedAt ?? briefingState.refreshedAt,
+      lastBriefingRefreshedAt: briefingState.syncedAt ?? briefingState.refreshedAt,
+      lastPromptAskedAt: promptSuggestions[0]?.createdAt ?? null,
+      weekForecastMode: weekForecastState.mode,
+      weekForecastStatus: weekForecastState.status,
+      weekForecastSummary: weekForecastState.summary,
+      weekForecastMessage: weekForecastState.message,
+      weekForecastRefreshedAt: weekForecastState.refreshedAt,
+      weekForecastSyncedAt: weekForecastState.syncedAt ?? weekForecastState.refreshedAt,
+      lastWeekForecastAt: weekForecastState.syncedAt ?? weekForecastState.refreshedAt,
+      weekForecastDateKey: weekForecastState.forecastDateKey,
+      weekForecastWindow: weekForecastState.window,
+    })
+  }, [
+    briefingState.cards,
+    briefingState.message,
+    briefingState.mode,
+    briefingState.refreshedAt,
+    briefingState.status,
+    briefingState.summary,
+    briefingState.syncedAt,
+    now,
+    promptSuggestions,
+    weekForecastState.cards,
+    weekForecastState.forecastDateKey,
+    weekForecastState.message,
+    weekForecastState.mode,
+    weekForecastState.refreshedAt,
+    weekForecastState.status,
+    weekForecastState.summary,
+    weekForecastState.syncedAt,
+    weekForecastState.window,
+  ])
+
+  const sourceEvidenceSuggestions = useMemo(() => {
+    const liveSourceCards = [
+      ...todoistSuggestions,
+      ...googleCalendarSuggestions,
+      ...brownEventsSuggestions,
+      ...brownDiningSuggestions,
+      ...googleSheetsSuggestions,
+      ...weatherSuggestions,
+      ...whoopSuggestions,
+    ]
+    const liveSourceIds = new Set(liveSourceCards.map((suggestion) => suggestion.id))
+    const availableSuggestions = [
+      ...liveSourceCards,
+      ...restoredSourceCards.filter((card) => !liveSourceIds.has(card.id)),
+    ].filter((suggestion) => !dismissedSourceIds.includes(suggestion.id))
+
+    return sortAllSuggestions(availableSuggestions)
+  }, [
+    brownDiningSuggestions,
+    brownEventsSuggestions,
+    dismissedSourceIds,
+    googleCalendarSuggestions,
+    googleSheetsSuggestions,
+    restoredSourceCards,
+    todoistSuggestions,
+    weatherSuggestions,
+    whoopSuggestions,
+  ])
+  const allTabSuggestions = useMemo(
+    () =>
+      filterCardsForLocalActionState(
+        sourceEvidenceSuggestions,
+        'all',
+        cardActionState,
+        now,
+      ),
+    [cardActionState, now, sourceEvidenceSuggestions],
+  )
+  const searchedAllTabSuggestions = useMemo(() => {
+    const normalizedSearch = suggestionSearch.trim()
+
+    if (!normalizedSearch) {
+      return allTabSuggestions
+    }
+
+    return allTabSuggestions.filter((suggestion) =>
+      matchesSuggestionSearch(suggestion, normalizedSearch),
+    )
+  }, [allTabSuggestions, suggestionSearch])
+  const insightsSuggestions = useMemo(
+    () => {
+      const promptInsightCards = sortPromptInsightCards(
+        cleanupPromptResponses(promptSuggestions, now)
+          .map((card) =>
+            normalizeSuggestionCard({
+              ...card,
+              isUserGenerated: true,
+            }),
+          )
+          .filter(
+            (suggestion) =>
+              !dismissedInsightIds.includes(suggestion.id) &&
+              !dismissedInsightIssueKeysToday.has(getInsightIssueKey(suggestion, now)) &&
+              !isExpiredInsightCard(suggestion, now),
+          ),
+      )
+      const briefingInsightCards = sortBriefingInsightCards(
+        briefingState.cards.filter(
+          (card) =>
+            !dismissedInsightIds.includes(card.id) &&
+            !dismissedInsightIssueKeysToday.has(getInsightIssueKey(card, now)) &&
+            !isExpiredInsightCard(card, now),
+        ),
+      )
+          .map((card) =>
+            normalizeSuggestionCard({
+              ...card,
+              isUserGenerated: card.isUserGenerated ?? false,
+            }),
+          )
+      const weekForecastInsightCards = sortWeekForecastInsightCards(
+        weekForecastState.cards.filter(
+          (card) =>
+            !dismissedInsightIds.includes(card.id) &&
+            !dismissedInsightIssueKeysToday.has(getInsightIssueKey(card, now)) &&
+            !isExpiredInsightCard(card, now),
+        ),
+      )
+        .map((card) =>
+          normalizeSuggestionCard({
+            ...card,
+            source: 'Week Ahead Forecast',
+            isUserGenerated: false,
+          }),
+        )
+
+      return filterCardsForLocalActionState(
+        [...promptInsightCards, ...weekForecastInsightCards, ...briefingInsightCards],
+        'insights',
+        cardActionState,
+        now,
+      )
+    },
+    [
+      briefingState.cards,
+      cardActionState,
+      dismissedInsightIds,
+      dismissedInsightIssueKeysToday,
+      now,
+      promptSuggestions,
+      weekForecastState.cards,
+    ],
+  )
+  const visibleSuggestions =
+    activeSuggestionsTab === 'insights' ? insightsSuggestions : searchedAllTabSuggestions
+  const visibleRefreshState =
+    activeSuggestionsTab === 'insights' ? briefingState.isRefreshing : feedState.isRefreshing
+  const latestInsightRefreshAt = getLatestIsoTimestamp([
+    briefingState.refreshedAt,
+    weekForecastState.refreshedAt,
+  ])
+  const visibleRefreshTimestamp =
+    activeSuggestionsTab === 'insights' ? latestInsightRefreshAt : feedState.refreshedAt
+  const insightRefreshStatusDetail = [
+    briefingState.refreshedAt
+      ? `Daily returned ${briefingState.cards.length} card${briefingState.cards.length === 1 ? '' : 's'}`
+      : '',
+    weekForecastState.refreshedAt
+      ? `Week returned ${weekForecastState.cards.length} card${weekForecastState.cards.length === 1 ? '' : 's'}`
+      : '',
+  ].filter(Boolean).join(' · ')
+  const undoLabel =
+    activeSuggestionsTab === 'insights'
+      ? 'Undo last dismissed insight'
+      : 'Undo last dismissed source card'
+  const historyLabel =
+    activeSuggestionsTab === 'insights'
+      ? 'Insight card history'
+      : 'Source card history'
+  const emptyHistoryLabel =
+    activeSuggestionsTab === 'insights'
+      ? 'No dismissed insights from the last 5 days.'
+      : 'No dismissed source cards from the last 5 days.'
+  const activeHistoryTab = activeSuggestionsTab === 'insights' ? 'insights' : 'all'
+  const dismissedHistoryItems = (dismissedState.history ?? []).filter(
+    (item) => item.tab === activeHistoryTab,
+  )
+  const localActionItems = getActionItemsForTab(cardActionState, activeHistoryTab, now)
+  const canUndo = Boolean(getLatestUndoItem(dismissedState, activeHistoryTab))
+  const isWeekend = now.getDay() === 0 || now.getDay() === 6
+  const weekAheadButtonLabel = isWeekend ? 'Plan next week' : 'Week Ahead'
+  const briefingStatusMessage =
+    activeSuggestionsTab === 'insights'
+      ? weekForecastState.error ||
+        briefingState.error ||
+        [getAiStateStatusMessage(weekForecastState), getAiStateStatusMessage(briefingState)].filter(Boolean)[0] ||
+        ''
+      : ''
+
+  const toggleTheme = () => {
+    setTheme((currentTheme) => (currentTheme === 'dark' ? 'light' : 'dark'))
+  }
+
+  const handleBackgroundPreferenceChange = (updates) => {
+    setBackgroundPreferences((currentPreferences) =>
+      normalizeBackgroundPreferences({
+        ...currentPreferences,
+        ...(updates ?? {}),
+      }),
+    )
+  }
+
+  const toggleSuggestion = (suggestionId) => {
+    setExpandedIds((currentState) => ({
+      ...currentState,
+      [suggestionId]: !currentState[suggestionId],
+    }))
+  }
+
+  const dismissSuggestion = (suggestion) => {
+    const suggestionId = suggestion.id
+    const tab = activeSuggestionsTab === 'insights' ? 'insights' : 'all'
+    const historyItem = createDismissedHistoryItem(suggestion, tab)
+
+    setDismissedState((currentState) => ({
+      dateKey: todayKey,
+      sourceIds:
+        activeSuggestionsTab === 'all'
+          ? currentState.dateKey === todayKey && (currentState.sourceIds ?? []).includes(suggestionId)
+            ? currentState.sourceIds ?? []
+            : [...(currentState.dateKey === todayKey ? currentState.sourceIds ?? [] : []), suggestionId]
+          : currentState.dateKey === todayKey
+            ? currentState.sourceIds ?? []
+            : [],
+      insightIds:
+        activeSuggestionsTab === 'insights'
+          ? currentState.dateKey === todayKey && (currentState.insightIds ?? []).includes(suggestionId)
+            ? currentState.insightIds ?? []
+            : [...(currentState.dateKey === todayKey ? currentState.insightIds ?? [] : []), suggestionId]
+          : currentState.dateKey === todayKey
+            ? currentState.insightIds ?? []
+            : [],
+      sourceUndoStack:
+        tab === 'all'
+          ? [...(currentState.dateKey === todayKey ? currentState.sourceUndoStack ?? [] : []), historyItem.id]
+          : currentState.dateKey === todayKey
+            ? currentState.sourceUndoStack ?? []
+            : [],
+      insightUndoStack:
+        tab === 'insights'
+          ? [...(currentState.dateKey === todayKey ? currentState.insightUndoStack ?? [] : []), historyItem.id]
+          : currentState.dateKey === todayKey
+            ? currentState.insightUndoStack ?? []
+            : [],
+      history: [historyItem, ...(currentState.history ?? []).filter((item) => item.cardId !== suggestionId || item.tab !== tab)],
+    }))
+  }
+
+  const restoreHistoryItem = (historyItem) => {
+    if (!historyItem) {
+      return
+    }
+
+    if (historyItem.tab === 'all') {
+      const currentSourceIds = new Set([
+        ...todoistSuggestions,
+        ...googleCalendarSuggestions,
+        ...brownEventsSuggestions,
+        ...brownDiningSuggestions,
+        ...googleSheetsSuggestions,
+        ...weatherSuggestions,
+        ...whoopSuggestions,
+      ].map((card) => card.id))
+
+      if (!currentSourceIds.has(historyItem.cardId)) {
+        setRestoredSourceCards((currentCards) => [
+          normalizeSuggestionCard({
+            ...historyItem.card,
+            sourceStatus: historyItem.card.sourceStatus || 'Restored source card',
+            isUserGenerated: false,
+          }),
+          ...currentCards.filter((card) => card.id !== historyItem.cardId),
+        ])
+      }
+    } else {
+      const isWeekForecastCard =
+        historyItem.card?.source === 'Week Ahead Forecast' ||
+        historyItem.card?.cardGroup === 'weekly_forecast' ||
+        String(historyItem.card?.issueKey ?? '').startsWith('week-forecast:')
+      const existingInsightIds = new Set(
+        [...promptSuggestions, ...briefingState.cards, ...weekForecastState.cards].map((card) => card.id),
+      )
+
+      if (!existingInsightIds.has(historyItem.cardId)) {
+        if (isWeekForecastCard) {
+          setWeekForecastState((currentState) => ({
+            ...currentState,
+            cards: [
+              {
+                ...historyItem.card,
+                source: 'Week Ahead Forecast',
+                sourceStatus: historyItem.card.sourceStatus || 'Restored Week Ahead Forecast',
+                isUserGenerated: false,
+              },
+              ...currentState.cards,
+            ],
+          }))
+        } else {
+          setBriefingState((currentState) => ({
+            ...currentState,
+            cards: [
+              {
+                ...historyItem.card,
+                sourceStatus: historyItem.card.sourceStatus || 'Restored insight',
+                isUserGenerated: false,
+              },
+              ...currentState.cards,
+            ],
+          }))
+        }
+      }
+    }
+
+    setDismissedState((currentState) => ({
+      dateKey: todayKey,
+      sourceIds:
+        currentState.dateKey === todayKey
+          ? (currentState.sourceIds ?? []).filter((id) => id !== historyItem.cardId)
+          : [],
+      insightIds:
+        currentState.dateKey === todayKey
+          ? (currentState.insightIds ?? []).filter((id) => id !== historyItem.cardId)
+          : [],
+      sourceUndoStack: (currentState.sourceUndoStack ?? []).filter((id) => id !== historyItem.id),
+      insightUndoStack: (currentState.insightUndoStack ?? []).filter((id) => id !== historyItem.id),
+      history: (currentState.history ?? []).filter((item) => item.id !== historyItem.id),
+    }))
+  }
+
+  const undoLastDismissal = () => {
+    restoreHistoryItem(getLatestUndoItem(dismissedState, activeHistoryTab))
+  }
+
+  const snoozeSuggestion = (suggestion, until) => {
+    const tab = activeSuggestionsTab === 'insights' ? 'insights' : 'all'
+
+    setCardActionState((currentState) => snoozeCard(currentState, suggestion, tab, until, now))
+    setLocalActionNotice(`${suggestion.title} snoozed.`)
+  }
+
+  const markSuggestionHandled = (suggestion) => {
+    const tab = activeSuggestionsTab === 'insights' ? 'insights' : 'all'
+
+    setCardActionState((currentState) => markHandled(currentState, suggestion, tab, now))
+    setLocalActionNotice(`${suggestion.title} marked handled.`)
+  }
+
+  const saveInsightFeedback = (suggestion, value) => {
+    const feedbackLabel = INSIGHT_FEEDBACK_LABELS[value] || 'Feedback'
+
+    setInsightFeedbackState((currentState) =>
+      upsertInsightFeedback(currentState, suggestion, value, now),
+    )
+
+    if (value === 'already_done') {
+      setCardActionState((currentState) => markHandled(currentState, suggestion, 'insights', now))
+      setLocalActionNotice(`${suggestion.title} marked already done.`)
+      return
+    }
+
+    setLocalActionNotice(`Feedback saved: ${feedbackLabel}.`)
+  }
+
+  const clearSuggestionFeedback = (suggestion) => {
+    setInsightFeedbackState((currentState) =>
+      clearInsightFeedback(currentState, suggestion, now),
+    )
+    setLocalActionNotice(`Feedback cleared for ${suggestion.title}.`)
+  }
+
+  const handleAiPreferenceChange = (key, value) => {
+    const updatedAt = new Date()
+
+    setAiPreferenceProfile((currentProfile) => {
+      const nextProfile = updateAiPreferenceFlag(currentProfile, key, value, updatedAt)
+
+      return saveAiPreferenceProfile(nextProfile, updatedAt)
+    })
+    setLocalActionNotice('AI preference saved.')
+  }
+
+  const handleSourceAutoRefreshSettingChange = (value) => {
+    updateSourceAutoRefreshState((currentState) => ({
+      ...currentState,
+      autoRefreshEnabled: Boolean(value),
+    }))
+    setLocalActionNotice('Source refresh setting saved.')
+  }
+
+  const handleAutoDailyBriefingSettingChange = (value) => {
+    updateAutoDailyBriefingState((currentState) => ({
+      ...currentState,
+      autoDailyBriefingEnabled: Boolean(value),
+    }))
+    setLocalActionNotice('Daily Briefing setting saved.')
+  }
+
+  const restoreSnoozedItem = (item) => {
+    setCardActionState((currentState) => clearSnooze(currentState, item.cardActionId, now))
+    setLocalActionNotice(`${item.title} restored.`)
+  }
+
+  const clearSnoozedItem = (item) => {
+    setCardActionState((currentState) => clearSnooze(currentState, item.cardActionId, now))
+    setLocalActionNotice(`Snooze cleared for ${item.title}.`)
+  }
+
+  const restoreHandledItem = (item) => {
+    setCardActionState((currentState) => restoreHandled(currentState, item.cardActionId, now))
+    setLocalActionNotice(`${item.title} restored.`)
+  }
+
+  const startFocusFromSuggestion = (suggestion, options = {}) => {
+    if (activeFocusSession?.sessionId) {
+      setLocalActionNotice('A focus timer is already active.')
+      return
+    }
+
+    const status = focusWidgetRef.current?.startFromCard({
+      label: getFocusLabelForCard(suggestion),
+      category: getFocusCategoryForCard(suggestion),
+      minutes: getFocusMinutesForCard(suggestion),
+      indefinite: options.indefinite === true,
+    })
+
+    setLocalActionNotice(
+      status === 'started'
+        ? options.indefinite === true
+          ? 'Indefinite focus session started.'
+          : 'Focus timer started.'
+        : 'A focus timer is already active.',
+    )
+  }
+
+  const handleReadinessCheckinUpdate = (updates) => {
+    const checkedAt = new Date()
+
+    setNow(checkedAt)
+    setReadinessCheckinStore(saveReadinessCheckinUpdate(updates, checkedAt))
+  }
+
+  const handleReadinessCheckinClear = () => {
+    const clearedAt = new Date()
+
+    setNow(clearedAt)
+    setReadinessCheckinStore(clearCurrentReadinessCheckin(clearedAt))
+  }
+
+  const handleFocusSessionComplete = (minutes, targetMinutes, category, options = {}) => {
+    const completedAt = options.completedAt ?? new Date().toISOString()
+    const completedAtDate = new Date(completedAt)
+    const completedDateKey = Number.isNaN(completedAtDate.getTime())
+      ? todayKey
+      : getDateKey(completedAtDate)
+    const newSession = {
+      id: options.id ?? `focus-${Date.now()}`,
+      minutes,
+      targetMinutes,
+      category,
+      completedAt,
+      label: options.label ?? '',
+    }
+
+    setFocusSessionsByDate((currentSessions) => {
+      const hasExistingSession = Object.values(currentSessions)
+        .flat()
+        .some((session) => session.id === newSession.id)
+
+      if (hasExistingSession) {
+        return currentSessions
+      }
+
+      return {
+        ...currentSessions,
+        [completedDateKey]: [newSession, ...(currentSessions[completedDateKey] ?? [])],
+      }
+    })
+  }
+
+  const handlePromptSubmit = (event) => {
+    event.preventDefault()
+
+    if (aiStatus.isSubmitting) {
+      return
+    }
+
+    const normalizedPrompt = prompt.trim() || DEFAULT_PROMPT_TEXT
+
+    const createLocalFallbackCard = (errorMessage = '') => {
+      const fallbackCard = createPromptSuggestion(normalizedPrompt)
+
+      setPromptSuggestions((currentSuggestions) =>
+        upsertPromptResponse(currentSuggestions, fallbackCard),
+      )
+      setExpandedIds((currentState) => ({
+        ...currentState,
+        [fallbackCard.id]: true,
+      }))
+      setAiStatus({
+        mode: 'local_fallback',
+        isSubmitting: false,
+        submitError:
+          errorMessage ||
+          'Backend unavailable, so Northline kept a local Ask Northline fallback instead.',
+      })
+      setActiveSuggestionsTab('insights')
+      setPrompt('')
+    }
+
+    const submitPrompt = async () => {
+      const requestStartedAt = new Date()
+      const usageBlockMessage = getDirectQuestionUsageBlockMessage(
+        aiUsageSettings,
+        todayAiUsage,
+        requestStartedAt,
+      )
+
+      if (usageBlockMessage) {
+        logAiUsageCheck(
+          'direct_question',
+          false,
+          todayAiUsage,
+          getCooldownMinutesRemaining(
+            todayAiUsage.lastDirectQuestionAt,
+            aiUsageSettings.directQuestionCooldownMinutes,
+            requestStartedAt,
+          ),
+        )
+        setAiStatus((currentState) => ({
+          ...currentState,
+          isSubmitting: false,
+          submitError: usageBlockMessage,
+        }))
+        return
+      }
+
+      const nextUsageState = recordDirectQuestion(todayAiUsage, todayKey, requestStartedAt)
+
+      setAiStatus((currentState) => ({
+        ...currentState,
+        isSubmitting: true,
+        submitError: '',
+      }))
+      setAiUsageState(nextUsageState)
+      logAiUsageCheck('direct_question', true, nextUsageState)
+
+      try {
+        const manualReadiness = buildReadinessSummary(
+          readinessCheckinStore.current,
+          requestStartedAt,
+        )
+        const bestMealToday = brownDiningPreview.bestMealToday
+        const topicDigitizationSignal = compactTopicDigitizationSignal(
+          googleSheetsState.tabs.topics,
+          requestStartedAt,
+        )
+        const sourceContext = {
+          ...(manualReadiness ? { manualReadiness } : {}),
+          focus: {
+            todayMinutes: focus.minutesComplete,
+            weeklyMinutes,
+            dailyGoalMinutes: focus.goalMinutes,
+            sessionsToday: focus.sessionsToday,
+            weeklySessions: focusDetails.weeklySessions,
+            streakDays: focus.streakDays,
+          },
+          todoist: {
+            status: todoistPreview.status,
+            taskCount: todoistPreview.taskCount,
+            overdueCount: todoistPreview.overdueCount,
+            tasks: todoistState.tasks.slice(0, 12).map(compactPromptTask),
+            highestPriorityTask: todoistPreview.highestPriorityTask
+              ? {
+                  title: todoistPreview.highestPriorityTask.content,
+                  projectName: todoistPreview.highestPriorityTask.projectName,
+                  priority: todoistPreview.highestPriorityTask.priority,
+                  dueDate: todoistPreview.highestPriorityTask.dueDate,
+                }
+              : null,
+          },
+          googleSheets: {
+            status: googleSheetsPreview.status,
+            totalRows: googleSheetsPreview.totalRows,
+            tabCounts: googleSheetsPreview.tabCounts,
+            suggestionCount: googleSheetsPreview.suggestionCount,
+            undigitizedTopicCount: topicDigitizationSignal.undigitizedTopicCount,
+            highPriorityUndigitizedTopics: topicDigitizationSignal.highPriorityUndigitizedTopics,
+            reviewDueUndigitizedTopics: topicDigitizationSignal.reviewDueUndigitizedTopics,
+            tabs: {
+              assignments: compactPromptSheetRows(googleSheetsState.tabs.assignments, [
+                'assignment',
+                'status',
+                'dueDate',
+                'course',
+                'priority',
+                'type',
+                'estimatedTimeCommitment',
+                'notes',
+              ]),
+              topics: compactPromptSheetRows(googleSheetsState.tabs.topics, [
+                'topic',
+                'level',
+                'course',
+                'reviewDate',
+                'priority',
+                'obsidian',
+                'notes',
+              ]),
+              projects: compactPromptSheetRows(googleSheetsState.tabs.projects, [
+                'project',
+                'category',
+                'status',
+                'priority',
+                'hoursPerWeek',
+                'deadline',
+                'lastWork',
+                'nextStep',
+                'notes',
+              ]),
+              applications: compactPromptSheetRows(googleSheetsState.tabs.applications, [
+                'company',
+                'position',
+                'location',
+                'type',
+                'status',
+                'notes',
+              ]),
+              admin: compactPromptSheetRows(googleSheetsState.tabs.admin, [
+                'item',
+                'area',
+                'deadline',
+                'status',
+                'priority',
+                'notes',
+              ]),
+            },
+          },
+          googleCalendar: {
+            status: googleCalendarPreview.status,
+            eventsToday: googleCalendarPreview.eventsToday,
+            eventsNext7Days: googleCalendarPreview.eventsNext7Days,
+            freeBlocksToday: googleCalendarPreview.freeBlocksToday,
+            events: googleCalendarState.events.slice(0, 12).map(compactPromptCalendarEvent),
+            freeBlocks: googleCalendarState.freeBlocksToday.slice(0, 6).map(compactPromptFreeBlock),
+            nextEvent: googleCalendarPreview.nextEvent
+              ? {
+                  title: googleCalendarPreview.nextEvent.title,
+                  start: googleCalendarPreview.nextEvent.start,
+                }
+              : null,
+            bestFreeBlock: googleCalendarPreview.bestFreeBlock
+              ? {
+                  label: googleCalendarPreview.bestFreeBlock.label,
+                  start: googleCalendarPreview.bestFreeBlock.start,
+                  end: googleCalendarPreview.bestFreeBlock.end,
+                  durationMinutes: googleCalendarPreview.bestFreeBlock.durationMinutes,
+                }
+              : null,
+          },
+          brownEvents: {
+            status: brownEventsPreview.status,
+            relevantEvents: brownEventsPreview.relevantEvents,
+            athleticEventCount: brownEventsPreview.athleticEvents,
+            nonAthleticWindowEvents: brownEventsPreview.nonAthleticWindowEvents,
+            sourceScope: brownEventsPreview.sourceScope,
+            sourceIssue: brownEventsPreview.sourceIssue,
+            topCategory: brownEventsPreview.topCategory,
+            events: brownEventsState.events.slice(0, 12).map(compactPromptEvent),
+            athleticEvents: brownEventsState.athleticEvents.slice(0, 12).map(compactPromptEvent),
+            nextAthleticEvent: brownEventsPreview.nextAthleticEvent
+              ? {
+                  title: brownEventsPreview.nextAthleticEvent.title,
+                  start: brownEventsPreview.nextAthleticEvent.start,
+                }
+              : null,
+            nextRelevantEvent: brownEventsPreview.nextRelevantEvent
+              ? {
+                  title: brownEventsPreview.nextRelevantEvent.title,
+                  start: brownEventsPreview.nextRelevantEvent.start,
+                }
+              : null,
+          },
+          brownDining: {
+            status: brownDiningPreview.status,
+            hallsLoaded: brownDiningPreview.hallsLoaded,
+            mealsLoaded: brownDiningPreview.mealsLoaded,
+            bestHallToday: brownDiningPreview.bestHallToday,
+            meals: brownDiningState.meals.slice(0, 12).map(compactPromptMeal),
+            bestMealToday: bestMealToday
+              ? [
+                  bestMealToday.diningHall,
+                  bestMealToday.meal,
+                  ...(Array.isArray(bestMealToday.recommendedItems)
+                    ? bestMealToday.recommendedItems.slice(0, 3)
+                    : []),
+                ]
+                  .filter(Boolean)
+                  .join(': ')
+              : null,
+          },
+          whoop: compactPromptWhoop(whoopState),
+        }
+        const aiPreferenceSummary = buildAiPreferenceSummary({
+          localPreferences: aiPreferenceProfile,
+          settingsRows: googleSheetsState.tabs.settings,
+          feedbackState: insightFeedbackState,
+          now: requestStartedAt,
+        })
+
+        const responseCard = await fetchAiSuggestion({
+          currentDate: now.toISOString(),
+          weatherSummary: `${weather.location}: ${weather.condition}, ${weather.temperature} degrees`,
+          focusTotal: focus.minutesComplete,
+          visibleSuggestions: sourceEvidenceSuggestions
+            .filter((suggestion) => !suggestion.isUserGenerated)
+            .slice(0, 12)
+            .map((suggestion) => ({
+              category: suggestion.category,
+              title: suggestion.title,
+              short: suggestion.short ?? suggestion.summary,
+              recommendedAction: suggestion.recommendedAction ?? suggestion.actionLabel,
+              urgency: suggestion.urgency,
+              source: suggestion.source,
+            })),
+          sourceContext,
+          promptText: normalizedPrompt,
+          ...(manualReadiness ? { manualReadiness } : {}),
+          ...(aiPreferenceSummary ? { aiPreferenceSummary } : {}),
+        })
+
+        const normalizedCard = normalizeSuggestionCard({
+          ...responseCard,
+          source: 'Ask Northline',
+          promptText: normalizedPrompt,
+          isUserGenerated: true,
+        })
+
+        setPromptSuggestions((currentSuggestions) =>
+          upsertPromptResponse(currentSuggestions, normalizedCard),
+        )
+        setExpandedIds((currentState) => ({
+          ...currentState,
+          [normalizedCard.id]: true,
+        }))
+        setAiStatus({
+          mode: normalizedCard.integrationMode === 'live' ? 'live' : 'mock',
+          isSubmitting: false,
+          submitError: '',
+        })
+        setActiveSuggestionsTab('insights')
+        setPrompt('')
+      } catch (error) {
+        createLocalFallbackCard(
+          error instanceof Error
+            ? `${error.message}. Northline kept a local Ask Northline fallback instead.`
+            : 'Backend unavailable, so Northline kept a local Ask Northline fallback instead.',
+        )
+      }
+    }
+
+    void submitPrompt()
+  }
+
+  const handleWeatherRefresh = async () => {
+    setWeatherState((currentState) => ({
+      ...currentState,
+      isLoading: true,
+      error: '',
+    }))
+
+    const snapshot = await getWeatherSnapshot({
+      forceRefresh: true,
+      fallbackWeather: {
+        ...mockWeather,
+        location: formatWeatherLocationLabel(savedWeatherLocation || mockWeather.location),
+      },
+      locationName: savedWeatherLocation,
+    })
+
+    setWeatherState({
+      weather: snapshot.weather,
+      isLoading: false,
+      isLive: snapshot.isLive,
+      isCached: snapshot.isCached,
+      error: snapshot.error,
+      fetchedAt: snapshot.fetchedAt,
+    })
+  }
+
+  const handleWeatherLocationChange = async (locationName) => {
+    const normalizedLocation = String(locationName ?? '').replace(/\s+/g, ' ').trim()
+
+    if (!normalizedLocation) {
+      return
+    }
+
+    setWeatherState((currentState) => ({
+      ...currentState,
+      weather: {
+        ...currentState.weather,
+        location: formatWeatherLocationLabel(normalizedLocation),
+      },
+      isLoading: true,
+      error: '',
+    }))
+
+    const snapshot = await getWeatherSnapshot({
+      forceRefresh: true,
+      fallbackWeather: {
+        ...weatherState.weather,
+        location: formatWeatherLocationLabel(normalizedLocation),
+      },
+      locationName: normalizedLocation,
+    })
+
+    if (snapshot.error || !snapshot.isLive) {
+      setWeatherState((currentState) => ({
+        ...currentState,
+        isLoading: false,
+        isCached: false,
+        error: snapshot.error || 'Unable to fetch weather for that location.',
+      }))
+      return
+    }
+
+    saveWeatherLocation(normalizedLocation)
+    setSavedWeatherLocation(normalizedLocation)
+    setWeatherState({
+      weather: snapshot.weather,
+      isLoading: false,
+      isLive: snapshot.isLive,
+      isCached: snapshot.isCached,
+      error: '',
+      fetchedAt: snapshot.fetchedAt,
+    })
+  }
+
+  const updateSourceAutoRefreshState = (updater) => {
+    const currentState = sourceAutoRefreshStateRef.current
+    const nextState = saveSourceAutoRefreshState(
+      typeof updater === 'function'
+        ? updater(currentState)
+        : {
+            ...currentState,
+            ...(updater ?? {}),
+          },
+    )
+
+    sourceAutoRefreshStateRef.current = nextState
+    setSourceAutoRefreshState(nextState)
+    return nextState
+  }
+
+  const updateAutoDailyBriefingState = (updater) => {
+    const currentState = autoDailyBriefingStateRef.current
+    const nextState = saveAutoDailyBriefingState(
+      typeof updater === 'function'
+        ? updater(currentState)
+        : {
+            ...currentState,
+            ...(updater ?? {}),
+          },
+    )
+
+    autoDailyBriefingStateRef.current = nextState
+    setAutoDailyBriefingState(nextState)
+    return nextState
+  }
+
+  const applySourceRefreshSummary = (sourceRefreshSummary) => {
+    const results = sourceRefreshSummary?.results ?? {}
+    const cacheUpdates = {}
+
+    if (results.todoist?.status === 'fulfilled') {
+      cacheUpdates[SOURCE_CACHE_KEYS.todoist] = results.todoist.value
+      setTodoistState(getTodoistStateFromSnapshot(results.todoist.value))
+    } else if (results.todoist?.status === 'rejected') {
+      setTodoistState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        error: buildSourceRefreshErrorMessage(
+          results.todoist.reason,
+          'Unable to load Todoist tasks.',
+        ),
+        message: '',
+      }))
+    }
+
+    if (results.googleSheets?.status === 'fulfilled') {
+      cacheUpdates[SOURCE_CACHE_KEYS.googleSheets] = results.googleSheets.value
+      setGoogleSheetsState(getGoogleSheetsStateFromSnapshot(results.googleSheets.value))
+    } else if (results.googleSheets?.status === 'rejected') {
+      setGoogleSheetsState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        error: buildSourceRefreshErrorMessage(
+          results.googleSheets.reason,
+          'Unable to load Google Sheets data.',
+        ),
+        message: '',
+      }))
+    }
+
+    if (results.googleCalendar?.status === 'fulfilled') {
+      cacheUpdates[SOURCE_CACHE_KEYS.googleCalendar] = results.googleCalendar.value
+      setGoogleCalendarState(getGoogleCalendarStateFromSnapshot(results.googleCalendar.value))
+    } else if (results.googleCalendar?.status === 'rejected') {
+      setGoogleCalendarState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        error: buildSourceRefreshErrorMessage(
+          results.googleCalendar.reason,
+          'Unable to load Google Calendar data.',
+        ),
+        message: '',
+      }))
+    }
+
+    if (results.brownEvents?.status === 'fulfilled') {
+      cacheUpdates[SOURCE_CACHE_KEYS.brownEvents] = results.brownEvents.value
+      setBrownEventsState(getBrownEventsStateFromSnapshot(results.brownEvents.value))
+    } else if (results.brownEvents?.status === 'rejected') {
+      setBrownEventsState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        error: buildSourceRefreshErrorMessage(
+          results.brownEvents.reason,
+          'Unable to load Brown Events.',
+        ),
+        message: '',
+      }))
+    }
+
+    if (results.brownDining?.status === 'fulfilled') {
+      cacheUpdates[SOURCE_CACHE_KEYS.brownDining] = results.brownDining.value
+      setBrownDiningState(getBrownDiningStateFromSnapshot(results.brownDining.value))
+    } else if (results.brownDining?.status === 'rejected') {
+      setBrownDiningState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        error: buildSourceRefreshErrorMessage(
+          results.brownDining.reason,
+          'Unable to load Brown Dining.',
+        ),
+        message: '',
+      }))
+    }
+
+    if (results.whoop?.status === 'fulfilled') {
+      cacheUpdates[SOURCE_CACHE_KEYS.whoop] = results.whoop.value
+      setWhoopState(getWhoopStateFromSnapshot(results.whoop.value))
+    } else if (results.whoop?.status === 'rejected') {
+      setWhoopState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        connected: currentState.connected || currentState.status === 'live',
+        error: buildSourceRefreshErrorMessage(
+          results.whoop.reason,
+          'Unable to load WHOOP snapshot.',
+        ),
+        message: '',
+      }))
+    }
+
+    if (results.weather?.status === 'fulfilled') {
+      const snapshot = results.weather.value
+
+      setWeatherState({
+        weather: snapshot.weather,
+        isLoading: false,
+        isLive: snapshot.isLive,
+        isCached: snapshot.isCached,
+        error: snapshot.error,
+        fetchedAt: snapshot.fetchedAt,
+      })
+    } else if (results.weather?.status === 'rejected') {
+      setWeatherState((currentState) => ({
+        ...currentState,
+        isLoading: false,
+        error: buildSourceRefreshErrorMessage(
+          results.weather.reason,
+          'Unable to load live weather right now.',
+        ),
+      }))
+    }
+
+    if (Object.keys(cacheUpdates).length) {
+      setSourceSnapshotCache((currentCache) =>
+        saveSourceSnapshotCache({
+          ...currentCache,
+          cachedAt: new Date().toISOString(),
+          snapshots: {
+            ...(currentCache.snapshots ?? {}),
+            ...cacheUpdates,
+          },
+        }),
+      )
+    }
+  }
+
+  const handleRefreshInsights = async (options = {}) => {
+    const { sourceRefreshSummary: providedSourceRefreshSummary = null } = options
+
+    if (briefingStateRef.current.isRefreshing) {
+      return { status: 'skipped', reason: 'in_progress' }
+    }
+
+    if (backendStatus.status !== 'connected') {
+      setBriefingState((currentState) => ({
+        ...currentState,
+        isRefreshing: false,
+        error: backendStatus.error || 'Daily AI Briefing needs the local backend to be running.',
+      }))
+      return { status: 'skipped', reason: 'backend_offline' }
+    }
+
+    setBriefingState((currentState) => ({
+      ...currentState,
+      isRefreshing: true,
+      error: '',
+      message: providedSourceRefreshSummary
+        ? 'Generating Daily AI Briefing...'
+        : 'Refreshing sources before Daily AI Briefing...',
+    }))
+
+    const sourceRefreshSummary = providedSourceRefreshSummary ?? (await handleRefreshFeed({
+      preserveTab: true,
+      preserveRestoredCards: true,
+      silent: true,
+    }))
+    const weatherForBriefing = sourceRefreshSummary.weatherSnapshot?.weather ?? weather
+
+    console.log('Northline source refresh before briefing', {
+      failedSources: sourceRefreshSummary.failedSources,
+      usedCachedWeather: !sourceRefreshSummary.weatherSnapshot,
+    })
+
+    const requestStartedAt = new Date()
+    const usageBlockMessage = getBriefingUsageBlockMessage(
+      aiUsageSettings,
+      todayAiUsage,
+      requestStartedAt,
+    )
+
+    if (usageBlockMessage) {
+      logAiUsageCheck(
+        'briefing',
+        false,
+        todayAiUsage,
+        getCooldownMinutesRemaining(
+          todayAiUsage.lastBriefingRefreshAt,
+          aiUsageSettings.briefingCooldownMinutes,
+          requestStartedAt,
+        ),
+      )
+      setBriefingState((currentState) => ({
+        ...currentState,
+        isRefreshing: false,
+        error: usageBlockMessage,
+        message: '',
+      }))
+      return { status: 'skipped', reason: 'cooldown' }
+    }
+
+    const nextUsageState = recordBriefingRefresh(todayAiUsage, todayKey, requestStartedAt)
+
+    setBriefingState((currentState) => ({
+      ...currentState,
+      isRefreshing: true,
+      error: '',
+      message: 'Generating Daily AI Briefing...',
+    }))
+    setAiUsageState(nextUsageState)
+    logAiUsageCheck('briefing', true, nextUsageState)
+
+    try {
+      const manualReadiness = buildReadinessSummary(
+        readinessCheckinStore.current,
+        requestStartedAt,
+      )
+      const activeInsights = cleanupPromptResponses(promptSuggestions, requestStartedAt).map((card) =>
+        compactActiveInsight(card, requestStartedAt),
+      )
+      const aiPreferenceSummary = buildAiPreferenceSummary({
+        localPreferences: aiPreferenceProfile,
+        settingsRows: getSettingsRowsForAiPreferences(
+          sourceRefreshSummary.googleSheetsSnapshot,
+          googleSheetsState.tabs.settings,
+        ),
+        feedbackState: insightFeedbackState,
+        now: requestStartedAt,
+      })
+      const briefing = await fetchDailyBriefing({
+        currentDate: requestStartedAt.toISOString(),
+        weather: weatherForBriefing,
+        focus: {
+          todayMinutes: focus.minutesComplete,
+          weeklyMinutes,
+          dailyGoalMinutes: focus.goalMinutes,
+          sessionsToday: focus.sessionsToday,
+          weeklySessions: focusDetails.weeklySessions,
+          streakDays: focus.streakDays,
+        },
+        activeInsights,
+        settings: aiUsageSettings,
+        ...(manualReadiness ? { manualReadiness } : {}),
+        ...(aiPreferenceSummary ? { aiPreferenceSummary } : {}),
+      })
+      const cards = Array.isArray(briefing.cards)
+        ? briefing.cards
+        : briefing.cards
+          ? [briefing.cards]
+          : []
+      const dismissedInsightIssueKeys = getCurrentDayDismissedIssueKeys(
+        dismissedState,
+        'insights',
+        todayKey,
+        requestStartedAt,
+      )
+      const mergeResult = mergeBriefingCards({
+        currentCards: briefingState.cards,
+        returnedCards: cards,
+        dismissedInsightIds,
+        dismissedInsightIssueKeys,
+        now: requestStartedAt,
+      })
+      const mergedCards = mergeResult.cards
+      const nextRefreshedAt = briefing.syncedAt ?? briefing.refreshedAt ?? new Date().toISOString()
+      const noApiKey =
+        briefing.mode === 'mock' ||
+        briefing.status === 'mock' ||
+        String(briefing.message ?? '').toLowerCase().includes('api key')
+
+      console.log('Northline insight refresh replace', {
+        ...mergeResult.debug,
+        noApiKey,
+      })
+
+      setBriefingState({
+        cards: mergedCards,
+        mode: briefing.mode || (cards.length ? 'mock' : briefingState.mode),
+        status: briefing.status || briefing.mode || (cards.length ? 'mock' : briefingState.status),
+        isRefreshing: false,
+        refreshedAt: nextRefreshedAt,
+        error: briefing.status === 'error' ? briefing.message || 'Daily AI Briefing used a safe fallback.' : '',
+        message:
+          briefing.status === 'error'
+            ? ''
+            : noApiKey
+              ? briefing.message || 'OPENAI_API_KEY is not configured, so the backend returned a mock Daily AI Briefing.'
+              : '',
+        summary: briefing.summary || '',
+        syncedAt: briefing.syncedAt ?? nextRefreshedAt,
+      })
+      setExpandedIds((currentState) =>
+        mergedCards.slice(0, 2).reduce(
+          (nextState, card) => ({
+            ...nextState,
+            [card.id]: true,
+          }),
+          currentState,
+        ),
+      )
+      return { status: briefing.status === 'error' ? 'error' : 'success' }
+    } catch (error) {
+      setBriefingState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        mode: 'error',
+        isRefreshing: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Unable to refresh Daily AI Briefing.',
+      }))
+      return { status: 'error', reason: 'request_failed' }
+    }
+  }
+
+  const handleGenerateWeekAheadForecast = async () => {
+    if (weekForecastState.isRefreshing) {
+      return
+    }
+
+    if (backendStatus.status !== 'connected') {
+      setWeekForecastState((currentState) => ({
+        ...currentState,
+        isRefreshing: false,
+        error: backendStatus.error || 'Week Ahead Forecast needs the local backend to be running.',
+      }))
+      setActiveSuggestionsTab('insights')
+      return
+    }
+
+    const requestStartedAt = new Date()
+    const usageBlockMessage = getWeekForecastUsageBlockMessage(
+      aiUsageSettings,
+      todayAiUsage,
+      requestStartedAt,
+    )
+
+    if (usageBlockMessage) {
+      logAiUsageCheck(
+        'week_forecast',
+        false,
+        todayAiUsage,
+        getCooldownMinutesRemaining(
+          todayAiUsage.lastWeekForecastAt,
+          aiUsageSettings.weekForecastCooldownMinutes,
+          requestStartedAt,
+        ),
+      )
+      setWeekForecastState((currentState) => ({
+        ...currentState,
+        isRefreshing: false,
+        error: usageBlockMessage,
+        message: '',
+      }))
+      setActiveSuggestionsTab('insights')
+      return
+    }
+
+    setWeekForecastState((currentState) => ({
+      ...currentState,
+      isRefreshing: true,
+      error: '',
+      message: 'Refreshing sources before Week Ahead Forecast...',
+    }))
+    setActiveSuggestionsTab('insights')
+
+    const sourceRefreshSummary = await handleRefreshFeed({
+      preserveTab: true,
+      preserveRestoredCards: true,
+      silent: true,
+    })
+    const weatherForForecast = sourceRefreshSummary.weatherSnapshot?.weather ?? weather
+    const nextUsageState = recordWeekForecast(todayAiUsage, todayKey, requestStartedAt)
+
+    setWeekForecastState((currentState) => ({
+      ...currentState,
+      isRefreshing: true,
+      error: '',
+      message: 'Generating Week Ahead Forecast...',
+    }))
+    setAiUsageState(nextUsageState)
+    logAiUsageCheck('week_forecast', true, nextUsageState)
+
+    try {
+      const manualReadiness = buildReadinessSummary(
+        readinessCheckinStore.current,
+        requestStartedAt,
+      )
+      const aiPreferenceSummary = buildAiPreferenceSummary({
+        localPreferences: aiPreferenceProfile,
+        settingsRows: getSettingsRowsForAiPreferences(
+          sourceRefreshSummary.googleSheetsSnapshot,
+          googleSheetsState.tabs.settings,
+        ),
+        feedbackState: insightFeedbackState,
+        now: requestStartedAt,
+      })
+      const forecast = await fetchWeekAheadForecast({
+        currentDate: requestStartedAt.toISOString(),
+        weather: weatherForForecast,
+        focus: {
+          todayMinutes: focus.minutesComplete,
+          weeklyMinutes,
+          dailyGoalMinutes: focus.goalMinutes,
+          sessionsToday: focus.sessionsToday,
+          weeklySessions: focusDetails.weeklySessions,
+          streakDays: focus.streakDays,
+        },
+        settings: aiUsageSettings,
+        sourceRefreshFailures: sourceRefreshSummary.failedSources,
+        ...(manualReadiness ? { manualReadiness } : {}),
+        ...(aiPreferenceSummary ? { aiPreferenceSummary } : {}),
+      })
+      const cards = Array.isArray(forecast.cards)
+        ? forecast.cards
+        : forecast.cards
+          ? [forecast.cards]
+          : []
+      const normalizedCards = sortWeekForecastInsightCards(
+        cards.map((card) =>
+          normalizeSuggestionCard({
+            ...card,
+            source: 'Week Ahead Forecast',
+            isUserGenerated: false,
+          }),
+        ),
+      )
+      const nextRefreshedAt = forecast.syncedAt ?? forecast.refreshedAt ?? new Date().toISOString()
+      const noApiKey =
+        forecast.mode === 'mock' ||
+        forecast.status === 'mock' ||
+        String(forecast.message ?? '').toLowerCase().includes('api key')
+
+      setWeekForecastState({
+        cards: normalizedCards,
+        mode: forecast.mode || (normalizedCards.length ? 'mock' : weekForecastState.mode),
+        status: forecast.status || forecast.mode || (normalizedCards.length ? 'mock' : weekForecastState.status),
+        isRefreshing: false,
+        refreshedAt: nextRefreshedAt,
+        error:
+          forecast.status === 'error'
+            ? forecast.message || 'Week Ahead Forecast used a safe fallback.'
+            : '',
+        message:
+          forecast.status === 'error'
+            ? ''
+            : noApiKey
+              ? forecast.message || 'OPENAI_API_KEY is not configured, so the backend returned a mock Week Ahead Forecast.'
+              : '',
+        summary: forecast.summary || '',
+        syncedAt: forecast.syncedAt ?? nextRefreshedAt,
+        forecastDateKey: forecast.forecastDateKey ?? todayKey,
+        window: forecast.window ?? null,
+      })
+      setExpandedIds((currentState) =>
+        normalizedCards.slice(0, 2).reduce(
+          (nextState, card) => ({
+            ...nextState,
+            [card.id]: true,
+          }),
+          currentState,
+        ),
+      )
+    } catch (error) {
+      setWeekForecastState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        mode: 'error',
+        isRefreshing: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Unable to generate Week Ahead Forecast.',
+      }))
+    }
+  }
+
+  const handleRefreshFeed = async (options = {}) => {
+    const {
+      preserveTab = false,
+      preserveRestoredCards = false,
+      silent = false,
+    } = options
+    const isJoiningExistingRefresh = Boolean(sharedSourceRefreshPromise)
+    const startedAt = new Date()
+
+    if (!silent) {
+      setFeedState((currentState) => ({
+        ...currentState,
+        isRefreshing: true,
+      }))
+    }
+
+    if (!preserveTab) {
+      setActiveSuggestionsTab('all')
+    }
+
+    if (!preserveRestoredCards) {
+      setRestoredSourceCards([])
+    }
+
+    sourceRefreshAttemptedThisLoadRef.current = true
+
+    if (!isJoiningExistingRefresh) {
+      updateSourceAutoRefreshState((currentState) => ({
+        ...currentState,
+        lastSourceRefreshStartedAt: startedAt.toISOString(),
+        lastSourceRefreshStatus: 'running',
+      }))
+    }
+
+    if (backendStatus.status !== 'connected') {
+      const offlineSummary = {
+        results: {},
+        weatherSnapshot: null,
+        googleSheetsSnapshot: null,
+        failedSources: ['Local backend'],
+      }
+
+      if (!isJoiningExistingRefresh) {
+        updateSourceAutoRefreshState((currentState) => ({
+          ...currentState,
+          lastSourceRefreshCompletedAt: new Date().toISOString(),
+          lastSourceRefreshStatus: 'error',
+        }))
+      }
+
+      if (!silent) {
+        setFeedState({
+          isRefreshing: false,
+          refreshedAt: new Date(),
+        })
+      }
+
+      latestSourceRefreshSummaryRef.current = offlineSummary
+      return offlineSummary
+    }
+
+    const sourceRefreshSummary = await runSharedSourceRefresh({
+      fallbackWeather: {
+        ...mockWeather,
+        location: formatWeatherLocationLabel(savedWeatherLocation || mockWeather.location),
+      },
+      savedWeatherLocation,
+    })
+    const completedAt = new Date()
+    const refreshStatus = sourceRefreshSummary.failedSources.length
+      ? sourceRefreshSummary.failedSources.length >= 7
+        ? 'error'
+        : 'partial'
+      : 'success'
+
+    applySourceRefreshSummary(sourceRefreshSummary)
+    latestSourceRefreshSummaryRef.current = sourceRefreshSummary
+
+    if (!isJoiningExistingRefresh) {
+      updateSourceAutoRefreshState((currentState) => ({
+        ...currentState,
+        lastSourceRefreshCompletedAt: completedAt.toISOString(),
+        lastSourceRefreshStatus: refreshStatus,
+      }))
+    }
+
+    if (!silent) {
+      setFeedState({
+        isRefreshing: false,
+        refreshedAt: completedAt,
+      })
+    } else {
+      setFeedState((currentState) => ({
+        ...currentState,
+        refreshedAt: completedAt,
+      }))
+    }
+
+    return sourceRefreshSummary
+  }
+
+  const maybeAutoRefreshSources = async () => {
+    if (sharedSourceRefreshPromise) {
+      return handleRefreshFeed({
+        preserveTab: true,
+        preserveRestoredCards: true,
+        silent: true,
+      })
+    }
+
+    const currentState = sourceAutoRefreshStateRef.current
+
+    if (!currentState.autoRefreshEnabled || !isSourceRefreshStale(currentState, new Date())) {
+      return null
+    }
+
+    return handleRefreshFeed({
+      preserveTab: true,
+      preserveRestoredCards: true,
+      silent: true,
+    })
+  }
+
+  const ensureSourcesAttemptedForAutoDaily = async () => {
+    if (sharedSourceRefreshPromise) {
+      return handleRefreshFeed({
+        preserveTab: true,
+        preserveRestoredCards: true,
+        silent: true,
+      })
+    }
+
+    if (
+      !sourceRefreshAttemptedThisLoadRef.current ||
+      isSourceRefreshStale(sourceAutoRefreshStateRef.current, new Date())
+    ) {
+      return handleRefreshFeed({
+        preserveTab: true,
+        preserveRestoredCards: true,
+        silent: true,
+      })
+    }
+
+    return latestSourceRefreshSummaryRef.current ?? {
+      results: {},
+      weatherSnapshot: null,
+      googleSheetsSnapshot: null,
+      failedSources: [],
+    }
+  }
+
+  const markAutoDailyBriefingAttempt = (dateKey, status, attemptedAt = new Date()) => {
+    updateAutoDailyBriefingState((currentState) => ({
+      ...currentState,
+      lastAutoDailyBriefingDate: dateKey,
+      lastAutoDailyBriefingAttemptAt: attemptedAt.toISOString(),
+      lastAutoDailyBriefingStatus: status,
+    }))
+  }
+
+  const maybeRunAutoDailyBriefing = async () => {
+    const startedAt = new Date()
+    const autoDateKey = getDateKey(startedAt)
+    const autoState = autoDailyBriefingStateRef.current
+
+    if (
+      !autoState.autoDailyBriefingEnabled ||
+      autoState.lastAutoDailyBriefingDate === autoDateKey ||
+      autoDailyBriefingInProgressRef.current ||
+      briefingStateRef.current.isRefreshing
+    ) {
+      return
+    }
+
+    if (!getOpenAiConfigured(backendStatusRef.current)) {
+      markAutoDailyBriefingAttempt(autoDateKey, 'skipped', startedAt)
+      return
+    }
+
+    const usageCounters =
+      todayAiUsageRef.current.dateKey === autoDateKey
+        ? todayAiUsageRef.current
+        : loadAiUsageCounters(autoDateKey)
+
+    if (hasBriefingGeneratedToday(briefingStateRef.current, usageCounters, autoDateKey)) {
+      markAutoDailyBriefingAttempt(autoDateKey, 'skipped', startedAt)
+      return
+    }
+
+    if (getBriefingUsageBlockMessage(aiUsageSettings, usageCounters, startedAt)) {
+      markAutoDailyBriefingAttempt(autoDateKey, 'skipped', startedAt)
+      return
+    }
+
+    autoDailyBriefingInProgressRef.current = true
+
+    try {
+      const sourceRefreshSummary = await ensureSourcesAttemptedForAutoDaily()
+      const requestStartedAt = new Date()
+      const requestDateKey = getDateKey(requestStartedAt)
+      const refreshedUsageCounters =
+        todayAiUsageRef.current.dateKey === requestDateKey
+          ? todayAiUsageRef.current
+          : loadAiUsageCounters(requestDateKey)
+
+      if (
+        autoDailyBriefingStateRef.current.lastAutoDailyBriefingDate === requestDateKey ||
+        briefingStateRef.current.isRefreshing ||
+        !getOpenAiConfigured(backendStatusRef.current)
+      ) {
+        return
+      }
+
+      if (
+        hasBriefingGeneratedToday(
+          briefingStateRef.current,
+          refreshedUsageCounters,
+          requestDateKey,
+        ) ||
+        getBriefingUsageBlockMessage(aiUsageSettings, refreshedUsageCounters, requestStartedAt)
+      ) {
+        markAutoDailyBriefingAttempt(requestDateKey, 'skipped', requestStartedAt)
+        return
+      }
+
+      markAutoDailyBriefingAttempt(requestDateKey, 'skipped', requestStartedAt)
+
+      const result = await handleRefreshInsights({
+        sourceRefreshSummary,
+      })
+
+      markAutoDailyBriefingAttempt(
+        requestDateKey,
+        result.status === 'success'
+          ? 'success'
+          : result.status === 'skipped'
+            ? 'skipped'
+            : 'error',
+        requestStartedAt,
+      )
+    } catch {
+      markAutoDailyBriefingAttempt(getDateKey(new Date()), 'error', new Date())
+    } finally {
+      autoDailyBriefingInProgressRef.current = false
+    }
+  }
+
+  maybeAutoRefreshSourcesRef.current = maybeAutoRefreshSources
+  maybeRunAutoDailyBriefingRef.current = maybeRunAutoDailyBriefing
+
+  const handleRefreshSuggestions = () => {
+    if (activeSuggestionsTab === 'insights') {
+      void handleRefreshInsights()
+      return
+    }
+
+    void handleRefreshFeed()
+  }
+
+  const handleResetAiUsage = () => {
+    setAiUsageState(resetAiUsageCounters(todayKey))
+    setAiStatus((currentState) => ({
+      ...currentState,
+      submitError: '',
+    }))
+  }
+
+  const handleConnectWhoop = () => {
+    window.open(apiUrl('/api/whoop/auth/start'), '_blank', 'noopener,noreferrer')
+  }
+
+  const handleDisconnectWhoop = async () => {
+    try {
+      const snapshot = await disconnectWhoop()
+      setWhoopState(getWhoopStateFromSnapshot(snapshot))
+    } catch (error) {
+      setWhoopState((currentState) => ({
+        ...currentState,
+        status: 'error',
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Unable to disconnect WHOOP.',
+        message: '',
+      }))
+    }
+  }
+
+  useEffect(() => {
+    if (backendStatus.status !== 'connected') {
+      return undefined
+    }
+
+    let openCheckTimeoutId = null
+
+    if (!sourceAutoRefreshOpenCheckScheduledRef.current) {
+      sourceAutoRefreshOpenCheckScheduledRef.current = true
+      openCheckTimeoutId = window.setTimeout(() => {
+        void maybeAutoRefreshSourcesRef.current?.()
+      }, 0)
+    }
+
+    const intervalId = window.setInterval(() => {
+      void maybeAutoRefreshSourcesRef.current?.()
+    }, SOURCE_AUTO_REFRESH_INTERVAL_MS)
+
+    return () => {
+      if (openCheckTimeoutId !== null) {
+        window.clearTimeout(openCheckTimeoutId)
+      }
+
+      window.clearInterval(intervalId)
+    }
+  }, [backendStatus.status, savedWeatherLocation])
+
+  useEffect(() => {
+    if (
+      backendStatus.status !== 'connected' ||
+      autoDailyBriefingOpenCheckScheduledRef.current
+    ) {
+      return undefined
+    }
+
+    autoDailyBriefingOpenCheckScheduledRef.current = true
+    const timeoutId = window.setTimeout(() => {
+      void maybeRunAutoDailyBriefingRef.current?.()
+    }, 0)
+
+    return () => window.clearTimeout(timeoutId)
+  }, [backendStatus.status])
+
+  const dailyBackground = dailyBackgroundState.background
+  const isDailyBackgroundVisible =
+    backgroundPreferences.mode === 'daily' &&
+    dailyBackground?.provider === 'pexels' &&
+    dailyBackgroundState.isImageReady
+  const staticBackgroundImage =
+    theme === 'dark'
+      ? 'url(/backgrounds/signal-dark.jpg)'
+      : 'url(/backgrounds/signal-light.jpg)'
+  const fallbackBackgroundImage =
+    backgroundPreferences.mode === 'static' ? staticBackgroundImage : 'none'
+  const backgroundBlurStrength = Math.min(
+    12,
+    Math.max(0, Number(backgroundPreferences.blurStrength) || 0),
+  )
+
+  return (
+    <main
+      className={`signal-shell h-screen w-screen overflow-hidden text-[color:var(--text-primary)] signal-background-mode-${backgroundPreferences.mode}`}
+      style={{
+        '--signal-background-image': fallbackBackgroundImage,
+        '--signal-background-gradient': getBackgroundGradient(theme),
+        '--signal-background-overlay': getBackgroundOverlay(
+          theme,
+          backgroundPreferences.overlayStrength,
+        ),
+        '--signal-background-blur': `${backgroundBlurStrength}px`,
+        '--signal-background-blur-scale': backgroundBlurStrength > 0 ? '1.035' : '1',
+        '--signal-daily-background-image': isDailyBackgroundVisible
+          ? getCssBackgroundUrl(dailyBackground.desktopImageUrl || dailyBackground.imageUrl)
+          : 'none',
+        '--signal-daily-background-opacity': isDailyBackgroundVisible ? 1 : 0,
+      }}
+    >
+      <div className="signal-background-base" aria-hidden="true" />
+      <div className="signal-background-image-layer" aria-hidden="true" />
+      <div className="signal-background-overlay" aria-hidden="true" />
+
+      <div className="relative z-10 h-full px-6 py-6 sm:px-8 sm:py-8 lg:px-10 lg:py-10">
+        <div className="mx-auto grid h-full max-w-[1760px] gap-6 xl:grid-cols-[minmax(0,1.62fr)_minmax(26.25rem,33.5vw)]">
+          <section className="flex min-h-0 flex-col overflow-hidden px-1 py-1">
+            <div className="flex items-center justify-between gap-3">
+              <NorthlineWordmark />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className="relative inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/7 text-[color:var(--icon-primary)] backdrop-blur-xl transition duration-200 hover:-translate-y-0.5 hover:bg-white/10"
+                  onClick={() => setIsSourcesPanelOpen(true)}
+                  aria-label={`Open settings and source status. ${integrationHealthLabel}`}
+                  title={integrationHealthLabel}
+                >
+                  <SettingsIcon className="h-4 w-4" strokeWidth={1.8} />
+                  <span
+                    className={`absolute right-1.5 top-1.5 h-2.5 w-2.5 rounded-full ring-2 ring-[color:var(--panel-bg-strong)] ${integrationHealthIndicatorClasses}`}
+                  />
+                </button>
+                <ThemeToggle onToggle={toggleTheme} theme={theme} />
+              </div>
+            </div>
+
+            <div className="mt-9 flex min-h-0 flex-1 flex-col">
+              <div className="grid w-full max-w-[42.75rem] gap-3 md:grid-cols-[220px_220px_220px]">
+                <WeatherWidget
+                  onLocationChange={handleWeatherLocationChange}
+                  onRefresh={handleWeatherRefresh}
+                  weather={weather}
+                  weatherState={weatherPresentationState}
+                />
+                <ReadinessCheckinWidget
+                  checkin={readinessCheckinStore.current}
+                  now={now}
+                  onClear={handleReadinessCheckinClear}
+                  onUpdate={handleReadinessCheckinUpdate}
+                />
+                <FocusWidget
+                  ref={focusWidgetRef}
+                  focus={focus}
+                  focusDetails={focusDetails}
+                  onActiveSessionChange={setActiveFocusSession}
+                  onCompleteSession={handleFocusSessionComplete}
+                  onGoalChange={setFocusGoalMinutes}
+                />
+              </div>
+
+              <div className="flex min-h-0 flex-1 flex-col justify-center pt-[9vh] pb-16">
+                <GreetingPanel now={now} quote={dailyQuote} />
+                <PromptComposer
+                  isSubmitting={aiStatus.isSubmitting}
+                  onPromptChange={setPrompt}
+                  onPromptSubmit={handlePromptSubmit}
+                  placeholderText={DEFAULT_PROMPT_TEXT}
+                  prompt={prompt}
+                  submitError={aiStatus.submitError}
+                />
+              </div>
+            </div>
+          </section>
+
+          <aside className="flex min-h-0 flex-col py-1 xl:ml-auto xl:w-full xl:max-w-[540px]">
+            <div className="min-h-0 flex-1">
+              <SuggestionFeed
+                activeSuggestionsTab={activeSuggestionsTab}
+                actionNotice={localActionNotice}
+                canUndo={canUndo}
+                dismissedHistoryItems={dismissedHistoryItems}
+                emptyHistoryLabel={emptyHistoryLabel}
+                expandedIds={expandedIds}
+                feedbackState={insightFeedbackState}
+                handledItems={localActionItems.handled}
+                historyLabel={historyLabel}
+                isFocusActive={Boolean(activeFocusSession?.sessionId)}
+                isRefreshing={visibleRefreshState}
+                isWeekAheadRefreshing={weekForecastState.isRefreshing}
+                lastRefreshedAt={visibleRefreshTimestamp}
+                refreshStatusDetail={insightRefreshStatusDetail}
+                onSuggestionsTabChange={setActiveSuggestionsTab}
+                onClearSnooze={clearSnoozedItem}
+                onDismiss={dismissSuggestion}
+                onFeedbackChange={saveInsightFeedback}
+                onFeedbackClear={clearSuggestionFeedback}
+                onHandledRestore={restoreHandledItem}
+                onHistoryRestore={restoreHistoryItem}
+                onWeekAhead={handleGenerateWeekAheadForecast}
+                onRefresh={handleRefreshSuggestions}
+                onSnooze={snoozeSuggestion}
+                onSnoozeRestore={restoreSnoozedItem}
+                onStartFocus={startFocusFromSuggestion}
+                onMarkHandled={markSuggestionHandled}
+                onUndo={undoLastDismissal}
+                undoLabel={undoLabel}
+                onSearchChange={setSuggestionSearch}
+                onToggle={toggleSuggestion}
+                searchValue={suggestionSearch}
+                snoozedItems={localActionItems.snoozed}
+                statusMessage={briefingStatusMessage}
+                suggestions={visibleSuggestions}
+                weekAheadButtonLabel={weekAheadButtonLabel}
+              />
+            </div>
+            <BackgroundAttribution
+              background={dailyBackground}
+              className="mt-2 shrink-0 px-3"
+              isVisible={isDailyBackgroundVisible}
+            />
+          </aside>
+        </div>
+      </div>
+
+      <DataSourcesPanel
+        aiPreferenceProfile={aiPreferenceProfile}
+        autoDailyBriefingState={autoDailyBriefingState}
+        background={dailyBackground}
+        backgroundPreferences={backgroundPreferences}
+        backgroundRefreshState={{
+          cooldownSeconds: dailyBackgroundState.refreshCooldownSeconds,
+          error: dailyBackgroundState.refreshError,
+          isRefreshing: dailyBackgroundState.isRefreshing,
+          message: dailyBackgroundState.refreshMessage,
+        }}
+        backendStatus={backendStatus}
+        isOpen={isSourcesPanelOpen}
+        onAiPreferenceChange={handleAiPreferenceChange}
+        onAutoDailyBriefingChange={handleAutoDailyBriefingSettingChange}
+        onBackgroundPreferenceChange={handleBackgroundPreferenceChange}
+        onBackgroundRefresh={dailyBackgroundState.refreshBackground}
+        onClose={() => setIsSourcesPanelOpen(false)}
+        onConnectWhoop={handleConnectWhoop}
+        onDisconnectWhoop={handleDisconnectWhoop}
+        onResetAiUsage={handleResetAiUsage}
+        onSourceAutoRefreshChange={handleSourceAutoRefreshSettingChange}
+        sources={dataSources}
+        sourceAutoRefreshState={sourceAutoRefreshState}
+      />
+    </main>
+  )
+}
+
+export default App
