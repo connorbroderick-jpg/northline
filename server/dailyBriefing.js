@@ -20,11 +20,11 @@ const DEFAULT_AI_BRIEFING_DECISION_LABEL = 'Insight'
 const DEFAULT_AI_BRIEFING_SOURCE = 'AI Briefing'
 const MAX_MANUAL_READINESS_CHARS = 500
 const REQUIRED_CARD_TYPES = [
-  'daily_schedule',
-  'next_best_action',
-  'risk_radar',
-  'lunch',
-  'dinner',
+  'todays_move',
+  'best_block',
+  'constraint',
+  'cleanup',
+  'ignore_today',
 ]
 const CARD_GROUPS = ['required', 'optional']
 const DECISION_LABELS = [
@@ -41,6 +41,11 @@ const DECISION_LABELS = [
   'One-off signal',
   'Weekly load',
   'Focus check',
+  "Today's Move",
+  'Best Block',
+  'Constraint',
+  'Cleanup',
+  'Ignore Today',
 ]
 
 function startOfLocalDay(date = new Date()) {
@@ -144,6 +149,34 @@ function compactAiPreferenceSummary(value) {
 
 function compactManualReadiness(value) {
   return normalizeOptionalText(value, MAX_MANUAL_READINESS_CHARS)
+}
+
+function compactSourceFailures(body = {}, sourceSnapshots = {}) {
+  const frontendFailures = Array.isArray(body.sourceRefreshFailures)
+    ? body.sourceRefreshFailures
+    : Array.isArray(body.failedSources)
+      ? body.failedSources
+      : []
+  const backendFailures = Object.entries(sourceSnapshots)
+    .filter(([, result]) => result?.mode === 'error')
+    .map(([name, result]) => ({
+      source: name,
+      message: result?.error || result?.snapshot?.message || 'Source failed to load.',
+    }))
+
+  return [...frontendFailures, ...backendFailures]
+    .map((failure) => {
+      if (typeof failure === 'string') {
+        return { source: normalizeOptionalText(failure, 64), message: 'Source refresh failed.' }
+      }
+
+      return {
+        source: normalizeOptionalText(failure?.source || failure?.name || failure?.label, 64),
+        message: normalizeOptionalText(failure?.message || failure?.reason || failure?.error, 160) || 'Source refresh failed.',
+      }
+    })
+    .filter((failure) => failure.source || failure.message)
+    .slice(0, 5)
 }
 
 function getEnvString(name, fallbackValue) {
@@ -1650,6 +1683,7 @@ export function buildCompactBriefingContext({ body = {}, sourceSnapshots = {}, n
     sourceModes: Object.fromEntries(
       Object.entries(sourceSnapshots).map(([name, result]) => [name, result.mode]),
     ),
+    sourceFailures: compactSourceFailures(body, sourceSnapshots),
     todoist: compactTodoist(todoist.tasks, now),
     googleSheets: compactSheets(googleSheets.tabs, now),
     googleCalendar: compactCalendar(googleCalendar, now, { whoop: compactWhoopSnapshot }),
@@ -1908,6 +1942,26 @@ function normalizeCardType(value, decisionLabel = '', title = '') {
   const label = String(decisionLabel).toLowerCase()
   const titleText = String(title).toLowerCase()
 
+  if (label === "today's move" || titleText.includes("today's move")) {
+    return 'todays_move'
+  }
+
+  if (label === 'best block' || titleText.includes('best block')) {
+    return 'best_block'
+  }
+
+  if (label === 'constraint' || titleText.includes('constraint')) {
+    return 'constraint'
+  }
+
+  if (label === 'cleanup' || titleText.includes('cleanup')) {
+    return 'cleanup'
+  }
+
+  if (label === 'ignore today' || titleText.includes('ignore today')) {
+    return 'ignore_today'
+  }
+
   if (titleText.includes('daily schedule') || titleText.includes('daily plan')) {
     return 'daily_schedule'
   }
@@ -1959,42 +2013,12 @@ function getCardOrder(card) {
   return REQUIRED_CARD_TYPES.length + (card.cardGroup === 'required' ? 0 : 20)
 }
 
-function getRequiredCardTypesForContext(context) {
-  return [
-    'daily_schedule',
-    'next_best_action',
-    'risk_radar',
-    context.brownDining.lunch.length > 0 ? 'lunch' : null,
-    context.brownDining.dinner.length > 0 ? 'dinner' : null,
-  ].filter(Boolean)
+function getRequiredCardTypesForContext() {
+  return REQUIRED_CARD_TYPES
 }
 
-function isRequiredSourceAvailable(context, cardType) {
-  if (cardType === 'lunch') {
-    return context.brownDining.lunch.length > 0
-  }
-
-  if (cardType === 'dinner') {
-    return context.brownDining.dinner.length > 0
-  }
-
-  if (cardType === 'next_best_action') {
-    return true
-  }
-
-  if (cardType === 'daily_schedule') {
-    return Boolean(
-      context.googleCalendar.todayTimedEvents.length ||
-        context.googleCalendar.usableWindowsToday.length ||
-        context.googleSheets.assignments.length ||
-        context.todoist.overdue.length ||
-        context.todoist.highPriority.length ||
-        context.brownDining.lunch.length ||
-        context.brownDining.dinner.length,
-    )
-  }
-
-  return true
+function isRequiredSourceAvailable(_context, cardType) {
+  return REQUIRED_CARD_TYPES.includes(cardType)
 }
 
 function normalizeDueDate(value) {
@@ -2698,6 +2722,160 @@ function buildFallbackRiskRadarCard(context, createdAt = new Date().toISOString(
   return buildRiskRadarCard(context, createdAt)
 }
 
+function getPlanSubject(item) {
+  return item?.assignment || item?.title || item?.project || item?.item || item?.company || null
+}
+
+function buildPlanSectionCard(context, cardType, createdAt = new Date().toISOString()) {
+  const sourceData = getFallbackCardSourceData(context)
+  const nextWork = sourceData.nextWork
+  const workWindow = sourceData.workWindow
+  const workoutLoggedToday = Boolean(context.whoop?.workouts?.loggedToday)
+  const waitingCount =
+    Number(context.todoist.waitingTasksFound ?? 0) +
+    Number(context.googleSheets.waitingApplications?.length ?? 0)
+  const optionalContext = [
+    context.brownDining.lunch.length || context.brownDining.dinner.length ? 'dining' : '',
+    context.weather ? 'mild weather' : '',
+    waitingCount ? 'waiting items with no overdue follow-up' : '',
+    context.brownEvents.relevantEvents.length ? 'low-priority events' : '',
+  ].filter(Boolean)
+
+  if (cardType === 'todays_move') {
+    const subject = getPlanSubject(nextWork)
+
+    return {
+      id: 'briefing-todays-move',
+      cardGroup: 'required',
+      cardType,
+      category: 'Plan',
+      decisionLabel: "Today's Move",
+      title: "Today's Move",
+      short: subject
+        ? `Use the best available block for ${subject}.`
+        : 'Choose one concrete work outcome before opening optional context.',
+      details: subject
+        ? `${subject} is the most useful action surfaced by tasks, sheets, and schedule context.`
+        : 'No single deadline dominates, so the move is to keep the day intentionally narrow.',
+      why: 'The brief should name the main move instead of repeating every card.',
+      recommendedAction: workWindow
+        ? `Use ${workWindow.label} for the first focused pass.`
+        : 'Start with a 25-minute concrete pass.',
+      urgency: nextWork ? 4 : 3,
+      source: 'Daily AI Briefing',
+      sourcesUsed: ['Todoist', 'Google Sheets', 'Google Calendar'],
+      dueDate: nextWork?.dueDate || nextWork?.deadline || workWindow?.start || null,
+      estimatedTime: workWindow?.estimatedMinutes ? `${Math.min(workWindow.estimatedMinutes, 120)} min` : '25 min',
+      createdAt,
+    }
+  }
+
+  if (cardType === 'best_block') {
+    return {
+      id: 'briefing-best-block',
+      cardGroup: 'required',
+      cardType,
+      category: 'Schedule',
+      decisionLabel: 'Best Block',
+      title: 'Best Block',
+      short: workWindow ? `${workWindow.label} is the cleanest block to protect.` : 'Use the first clean 25-minute opening.',
+      details: workWindow
+        ? `Treat it as ${String(workWindow.suggestedUse || 'focused work').toLowerCase()}.`
+        : 'The calendar does not show a stronger named block.',
+      why: 'A short brief needs one protected time decision.',
+      recommendedAction: workWindow ? 'Name the outcome before the block starts.' : 'Start a small block when the day opens.',
+      urgency: workWindow ? 3 : 2,
+      source: 'Daily AI Briefing',
+      sourcesUsed: ['Google Calendar'],
+      dueDate: workWindow?.start ?? null,
+      estimatedTime: workWindow?.estimatedMinutes ? `${Math.min(workWindow.estimatedMinutes, 120)} min` : '25 min',
+      createdAt,
+    }
+  }
+
+  if (cardType === 'constraint') {
+    return {
+      id: 'briefing-constraint',
+      cardGroup: 'required',
+      cardType,
+      category: workoutLoggedToday ? 'Health' : 'Plan',
+      decisionLabel: 'Constraint',
+      title: 'Constraint',
+      short: workoutLoggedToday
+        ? 'Workout already logged today. Keep movement recovery-only.'
+        : 'Do not let optional context compete with the main work block.',
+      details: workoutLoggedToday
+        ? 'Recovery, mobility, walking, stretching, or rest are the default movement options.'
+        : 'Dining, events, and mild context should stay behind the main move.',
+      why: 'Constraints prevent the brief from becoming a duplicate card feed.',
+      recommendedAction: workoutLoggedToday
+        ? 'Use recovery-only movement unless you explicitly choose otherwise.'
+        : 'Protect the main block before checking optional items.',
+      urgency: workoutLoggedToday ? 2 : 3,
+      source: 'Daily AI Briefing',
+      sourcesUsed: workoutLoggedToday ? ['WHOOP', 'Google Calendar'] : ['Google Calendar', 'Brown Events', 'Brown Dining'],
+      dueDate: null,
+      estimatedTime: '',
+      createdAt,
+    }
+  }
+
+  if (cardType === 'cleanup') {
+    const dataIssue = (context.sourceFailures ?? [])[0]
+    const cleanupText = dataIssue
+      ? `${dataIssue.source || 'A source'} failed to refresh; today's plan may be incomplete.`
+      : waitingCount
+        ? `${waitingCount} waiting item${waitingCount === 1 ? '' : 's'} can stay in review unless a follow-up is overdue.`
+        : 'No cleanup needs to outrank the main move.'
+
+    return {
+      id: 'briefing-cleanup',
+      cardGroup: 'required',
+      cardType,
+      category: dataIssue ? 'Data Issue' : 'Admin',
+      decisionLabel: 'Cleanup',
+      title: 'Cleanup',
+      short: cleanupText,
+      details: cleanupText,
+      why: dataIssue ? 'Planning depends on complete source data.' : 'Cleanup is useful only if it reduces drift.',
+      recommendedAction: dataIssue ? 'Refresh or fix the source before trusting the plan completely.' : 'Review waiting items only after the main block.',
+      urgency: dataIssue ? 5 : waitingCount ? 2 : 1,
+      source: 'Daily AI Briefing',
+      sourcesUsed: dataIssue ? ['Source status'] : ['Todoist', 'Google Sheets'],
+      dueDate: null,
+      estimatedTime: dataIssue ? 'Source check' : '5 min',
+      createdAt,
+    }
+  }
+
+  if (cardType === 'ignore_today') {
+    return {
+      id: 'briefing-ignore-today',
+      cardGroup: 'required',
+      cardType,
+      category: 'Plan',
+      decisionLabel: 'Ignore Today',
+      title: 'Ignore Today',
+      short: optionalContext.length
+        ? `${optionalContext.join(', ')} can stay out of the main plan.`
+        : 'Do not hunt for extra work if the main move is clear.',
+      details: optionalContext.length
+        ? `Ignore ${optionalContext.join(', ')} unless one becomes pinned, due today, or clearly high relevance.`
+        : 'The brief is intentionally short; source cards remain available in Context.',
+      why: 'This keeps weather, dining, events, and waiting noise from crowding real work.',
+      recommendedAction: 'Leave optional context in the source feed until the main move is protected.',
+      urgency: 1,
+      source: 'Daily AI Briefing',
+      sourcesUsed: ['Brown Dining', 'Brown Events', 'Weather', 'Todoist', 'Google Sheets'],
+      dueDate: null,
+      estimatedTime: '',
+      createdAt,
+    }
+  }
+
+  return null
+}
+
 function buildFallbackDiningCard(context, mealPeriod, createdAt = new Date().toISOString()) {
   const meal = pickMealOption(context.brownDining[String(mealPeriod).toLowerCase()])
 
@@ -3182,17 +3360,19 @@ function isRepairableRequiredCard(card, requiredType) {
 function buildFallbackRequiredCard(context, cardType, mode = 'live') {
   const createdAt = new Date().toISOString()
   const fallbackCard =
-    cardType === 'daily_schedule'
-      ? buildFallbackDailyScheduleCard(context, createdAt)
-      : cardType === 'next_best_action'
-        ? buildFallbackNextBestActionCard(context, createdAt)
-        : cardType === 'risk_radar'
-          ? buildFallbackRiskRadarCard(context, createdAt)
-          : cardType === 'lunch'
-            ? buildFallbackDiningCard(context, 'lunch', createdAt)
-            : cardType === 'dinner'
-              ? buildFallbackDiningCard(context, 'dinner', createdAt)
-              : null
+    REQUIRED_CARD_TYPES.includes(cardType)
+      ? buildPlanSectionCard(context, cardType, createdAt)
+      : cardType === 'daily_schedule'
+        ? buildFallbackDailyScheduleCard(context, createdAt)
+        : cardType === 'next_best_action'
+          ? buildFallbackNextBestActionCard(context, createdAt)
+          : cardType === 'risk_radar'
+            ? buildFallbackRiskRadarCard(context, createdAt)
+            : cardType === 'lunch'
+              ? buildFallbackDiningCard(context, 'lunch', createdAt)
+              : cardType === 'dinner'
+                ? buildFallbackDiningCard(context, 'dinner', createdAt)
+                : null
 
   return fallbackCard ? normalizeBriefingCard(fallbackCard, 0, mode) : null
 }
@@ -3310,7 +3490,9 @@ function normalizeFinalBriefingCards(context, cards) {
     urgencyDistribution,
   })
 
-  return normalizedCards
+  const planCards = normalizedCards.filter((card) => REQUIRED_CARD_TYPES.includes(card.cardType))
+
+  return planCards.length >= 3 ? planCards.slice(0, REQUIRED_CARD_TYPES.length) : normalizedCards.slice(0, 6)
 }
 
 function readTextCandidate(value) {
@@ -3511,7 +3693,7 @@ function getBriefingInstructions() {
   return [
     'You are Northline, a private productivity decision layer.',
     'You are not a chatbot in this response.',
-    'Produce decision cards, not a general summary.',
+    'Produce a short synthesized plan, not a duplicate dump of source cards.',
     'Use the provided context only.',
     'Return valid JSON only.',
     'No markdown.',
@@ -3519,23 +3701,18 @@ function getBriefingInstructions() {
     'Prefer returning a top-level JSON object with requiredCards, optionalCards, and missingRequiredReasons arrays.',
     'If you use a cards array instead, the backend will still normalize it, but requiredCards/optionalCards is preferred.',
     'Every card must use these fields: id, cardGroup, cardType, category, decisionLabel, title, short, details, why, recommendedAction, urgency, source, sourcesUsed, dueDate, estimatedTime, createdAt.',
-    'You may also include summaryBullets, detailsBullets, whyBullets, and actionBullets arrays for scan-friendly rendering.',
+    'You may also include detailsBullets, whyBullets, and actionBullets arrays only when they stay terse.',
     'Use short for the compact summary. Do not use alternate field names like summary, description, action, reason, or label.',
     'Use bullet arrays for multi-part recommendations instead of long paragraphs. Keep each bullet short, concrete, and non-nested.',
-    'Prefer this shape when useful: Summary 1-2 bullets, Why 1-2 bullets, Action 1-3 bullets.',
+    'Prefer one decisive sentence per section. Use bullets only when a section needs two short fragments.',
     'When using bullet arrays, keep details, why, and recommendedAction as concise fallback text; do not duplicate full bullets.',
     'Do not repeat source context inside bullets; use bullets for conclusions, tradeoffs, and next actions.',
     `Example card shape: ${JSON.stringify(exampleCard)}.`,
     `Urgency calibration examples: ${JSON.stringify(calibrationExamples)}.`,
-    'Do not use a hard card limit.',
-    'Return as many cards as are genuinely useful, and never create filler.',
-    'Most days will likely have 5 to 9 useful cards; quiet days may have fewer and unusually busy days may have more.',
-    'Generate required daily cards first, then optional high-value cards.',
-    'Required daily card types are daily_schedule, next_best_action, lunch when lunch dining context exists, dinner when dinner dining context exists, and risk_radar every time.',
-    'Do not return only optional cards.',
-    'If you omit a required card, include a brief entry in missingRequiredReasons explaining why source data was unavailable.',
-    'Set cardGroup to "required" for required daily cards and "optional" for optional high-value cards.',
-    'Set cardType to a specific snake_case type such as daily_schedule, next_best_action, lunch, dinner, risk_radar, protect_this_block, tradeoff_decision, small_task_batch, follow_up_queue, workout_placement, weather_timing, worth_attending, skip_this, data_quality_issue, or one_off_signal.',
+    'Return exactly five cards total.',
+    'Required daily card types are todays_move, best_block, constraint, cleanup, and ignore_today.',
+    'Set cardGroup to "required" for all five cards.',
+    'Set cardType to one of todays_move, best_block, constraint, cleanup, ignore_today.',
     'Never create filler.',
     'Do not summarize source by source.',
     'Do not say obvious things like checking the calendar or that tasks exist.',
@@ -3564,8 +3741,9 @@ function getBriefingInstructions() {
     'If a deadline is urgent, lower-priority projects or events should be framed as after it or can wait.',
     'It is okay and encouraged to say something can wait.',
     'Urgency scale: 1 = background, optional, or nice to know; 2 = useful but not time-sensitive; 3 = should consider soon; 4 = important, due soon, or real planning risk; 5 = urgent, overdue, due today/tomorrow, or same-day hard risk.',
-    'Dining cards: urgency 1-2 normally, 3 only if timing matters, never 4-5 unless there is an unusual hard constraint.',
-    'Campus opportunity cards: urgency 2-3 normally, 4 only if happening soon and highly relevant, never 5 unless the user explicitly marked it critical.',
+    'Dining belongs in Ignore Today unless timing creates a real constraint.',
+    'Campus events belong in Ignore Today unless pinned, today, or clearly high relevance.',
+    'Weather belongs in Ignore Today or Constraint only if it changes logistics.',
     'Waiting items: urgency 2 if merely waiting, 3 if waiting more than 7 days, 4 if waiting more than 14 days or dated within 7 days, 5 only for explicit hard deadlines or same-day follow-up risk.',
     'Projects: urgency 2-3 if deadline is more than 7 days away, 4 if deadline is within 7 days or project is stale/high priority, 5 only if due today/tomorrow or severe risk.',
     'Assignments/admin: urgency 5 if overdue or due today/tomorrow, 4 if due within 3-5 days or high priority, 3 if due within a week but manageable.',
@@ -3598,9 +3776,11 @@ function getBriefingInstructions() {
     'Be specific with times, deadlines, course names, project names, dining hall names, and event names when available.',
     'If a name, time, date, menu item, or deadline is unknown, omit it or use null.',
     'Do not say raw giant free-block lengths like "551 minutes free"; use phrases like large open afternoon/evening or the usable windows provided in context.',
-    'daily_schedule: title "Daily Schedule", decisionLabel "Daily plan"; combine calendar events, realistic usable blocks, workout placement if available, meal timing, major work priorities, and optional event tradeoffs. It should tell how to use the day, not list events.',
-    'next_best_action: decisionLabel "Next best action"; answer what should be done first with a specific task, project, or action. Avoid vague actions like review your tasks.',
-    'risk_radar: decisionLabel "At risk"; required every time. List the most important real risks from riskCandidates and source context. If no major risks, say no major risks clearly and suggest how to use open time.',
+    'todays_move: title "Today\'s Move", decisionLabel "Today\'s Move"; name the one highest-leverage action.',
+    'best_block: title "Best Block", decisionLabel "Best Block"; name the specific time window or first clean 25-minute opening.',
+    'constraint: title "Constraint", decisionLabel "Constraint"; name the main limiting condition, especially workout already logged today or schedule pressure.',
+    'cleanup: title "Cleanup", decisionLabel "Cleanup"; name one source/data/waiting cleanup item only if useful; otherwise say no cleanup outranks the main move.',
+    'ignore_today: title "Ignore Today", decisionLabel "Ignore Today"; demote dining, mild weather, waiting items with no overdue follow-up, and low-priority events when appropriate.',
     'Google Sheets may include compact topic digitization fields: undigitizedTopicCount, highPriorityUndigitizedTopics, and reviewDueUndigitizedTopics. Use them only if Obsidian digitization affects review or study planning; do not create a card solely because unchecked topics exist.',
     'Waiting Todoist items or waiting sheet applications are blocked or pending someone/something else; they are not active work and should not be scheduled for deep work.',
     'Ordinary waiting Todoist items have already been excluded from the AI context because the All tab groups them as source evidence.',
@@ -3609,24 +3789,13 @@ function getBriefingInstructions() {
     'Recommend follow-up on included waiting Todoist items only when reasonIncluded shows past dated, dated today/tomorrow, dated within 3 days, or follow-up needed.',
     'For waiting items, recommend actions like follow up, check status, send one message, decide whether to archive, or move out of waiting if no longer relevant.',
     'Do not say complete this for waiting items unless context clearly says the user can complete it.',
-    'Dining should favor primary main dining halls for lunch and dinner; do not let cafes or grab-and-go dominate unless quick food is clearly the right decision.',
-    'For Food pick cards, prioritize practical meal information over abstract reasoning.',
-    'Food pick title should be "Dinner: [Dining Hall]" or "Lunch: [Dining Hall]".',
-    'Food pick short should name the concrete recommended items in one concise sentence.',
-    'Food pick details or detailsBullets should list the recommended hall and meal options, such as "Ratty: grilled chicken, rice, vegetables".',
-    'Lunch cards must use cardType "lunch"; dinner cards must use cardType "dinner".',
-    'Lunch recommendations are required if lunch dining context exists. Dinner recommendations are required if dinner dining context exists.',
-    'Lunch and dinner cards must name a recommended dining hall, specific recommended items, and a backup if useful.',
-    'Food pick why should be short or empty unless timing/conflict context matters.',
-    'Food pick recommendedAction should be concrete, such as "Go to Ratty for grilled chicken, rice, and vegetables".',
-    'Food pick urgency should usually be 2 or 3, not urgent, unless food timing conflicts with another event.',
-    'Food pick cards may say wording like "Since WHOOP shows a workout already logged today, choose the more substantial protein-forward dinner option." Never say the user needs a specific calorie amount.',
+    'Do not create Food pick cards in Daily AI Briefing. Dining can be mentioned briefly only as context.',
     'Food and events are usually secondary unless they affect immediate planning.',
     'Lunch dining priority is Ratty, V-Dub, Ivy, Andrews; dinner dining priority is Ratty, V-Dub, Andrews, Jo\'s.',
-    'Optional high-value card types you may use when genuinely useful: protect_this_block, tradeoff_decision, small_task_batch, stale_because_vague, follow_up_queue, low_energy_version, high_energy_opportunity, cut_scope, clarify_this, data_quality_issue, review_before_new_work, exam_runway, assignment_load_warning, course_balance, project_pacing, next_step_too_broad, momentum_protection, stop_point, use_the_gap, do_not_split_focus, move_this_earlier, recovery_buffer, eat_before_this, quick_meal, avoid_decision_fatigue, worth_attending, skip_this, networking_opportunity, focus_goal_met, behind_focus_goal, workout_placement, avoid_late_spiral, weather_timing, bring_this, outdoor_window, too_many_signals, no_major_risks, update_your_data, one_off_signal.',
+    'Do not add optional Daily Briefing card types in this pass.',
     'Include Can wait when a tempting lower-priority activity should not compete with the top priority.',
     'Include Daily plan when calendar usable-window context is strong enough.',
-    'Use these decision labels when appropriate, but do not force only these: Next best action, At risk, Use this block, Review before it fades, Plan around this, Food pick, Campus opportunity, Can wait, Waiting on, Daily plan, Focus check, One-off signal.',
+    'Use only these decision labels for Daily AI Briefing: Today\'s Move, Best Block, Constraint, Cleanup, Ignore Today.',
     'The top card should be the highest-leverage action, not necessarily the soonest optional event.',
     'If a project is due in 9 days, recommend scheduling it, but do not call it urgent unless there is clear risk.',
     'If a waiting item is old, recommend a small follow-up, not a deep work block.',

@@ -69,6 +69,7 @@ import { normalizeSuggestionCard } from './utils/suggestionCard.js'
 import {
   buildBrownDiningSuggestionCards,
   buildBrownEventsSuggestionCards,
+  buildDataIssueSuggestionCards,
   buildGoogleCalendarSuggestionCards,
   buildGoogleSheetsSuggestionCards,
   buildTodoistSuggestionCards,
@@ -1931,6 +1932,32 @@ function App() {
     ),
     [googleSheetsState.tabs.settings, now, whoopState],
   )
+  const dataIssueSuggestions = useMemo(() => {
+    const failures = [
+      googleSheetsState.status === 'error'
+        ? { source: 'Google Sheets', message: googleSheetsState.message || googleSheetsState.error || 'Assignments failed to load.' }
+        : null,
+      googleCalendarState.status === 'error'
+        ? { source: 'Google Calendar', message: googleCalendarState.message || googleCalendarState.error || 'Calendar failed to load.' }
+        : null,
+      todoistState.status === 'error'
+        ? { source: 'Todoist', message: todoistState.message || todoistState.error || 'Todoist failed to load.' }
+        : null,
+    ].filter(Boolean)
+
+    return buildDataIssueSuggestionCards(failures, now)
+  }, [
+    googleCalendarState.error,
+    googleCalendarState.message,
+    googleCalendarState.status,
+    googleSheetsState.error,
+    googleSheetsState.message,
+    googleSheetsState.status,
+    now,
+    todoistState.error,
+    todoistState.message,
+    todoistState.status,
+  ])
   const todoistPreview = useMemo(() => {
     const overdueTasks = todoistState.tasks.filter((task) => task.isOverdue)
     const highestPriorityTask = [...todoistState.tasks].sort((left, right) => {
@@ -2884,6 +2911,7 @@ function App() {
       ...brownEventsSuggestions,
       ...brownDiningSuggestions,
       ...googleSheetsSuggestions,
+      ...dataIssueSuggestions,
       ...weatherSuggestions,
       ...whoopSuggestions,
     ]
@@ -2898,6 +2926,7 @@ function App() {
     brownDiningSuggestions,
     brownEventsSuggestions,
     dismissedSourceIds,
+    dataIssueSuggestions,
     googleCalendarSuggestions,
     googleSheetsSuggestions,
     restoredSourceCards,

@@ -18,31 +18,14 @@ const suggestionTabs = [
 ]
 
 const GROUP_COLLAPSE_STORAGE_KEY = 'northline-all-source-group-collapse-v1'
-const defaultCollapsedGroups = new Set([
-  'Dining',
-  'Health and Readiness',
-  'Events',
-  'Other',
-])
-const sourceGroupOrder = [
-  "Today's Schedule",
-  'Tasks',
-  'Assignments',
-  'Topics',
-  'Projects',
-  'Admin',
-  'Applications',
-  'Dining',
-  'Health and Readiness',
-  'Events',
-  'Other',
-]
+const defaultCollapsedGroups = new Set(['Context'])
+const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
 
 function getUrgencyLabel(urgency) {
   const safeUrgency = getSafeUrgency(urgency)
 
   if (safeUrgency >= 5) {
-    return 'Urgent'
+    return 'Critical'
   }
 
   if (safeUrgency === 4) {
@@ -92,6 +75,161 @@ function getSafeUrgency(urgency) {
   return Math.min(5, Math.max(1, Math.round(numericUrgency)))
 }
 
+function getUrgencyTag(suggestion) {
+  const searchText = getSuggestionSearchText(suggestion)
+
+  if (searchText.includes('blocked')) {
+    return 'Blocked'
+  }
+
+  if (searchText.includes('done') || searchText.includes('completed')) {
+    return 'Done'
+  }
+
+  return getUrgencyLabel(suggestion.urgency)
+}
+
+const allowedCategories = new Set([
+  'Schedule',
+  'Assignment',
+  'Exam',
+  'Project',
+  'Admin',
+  'Health',
+  'Weather',
+  'Event',
+  'Dining',
+  'Data Issue',
+  'Application',
+  'Task',
+])
+
+function getCategoryTag(suggestion) {
+  const searchText = getSuggestionSearchText(suggestion)
+  const title = String(suggestion.title ?? '')
+  const category = String(suggestion.category ?? '')
+  const metadataGroup = String(suggestion.sourceMetadata?.groupName ?? '')
+  const source = String(suggestion.source ?? '').toLowerCase()
+
+  if (searchText.includes('sync failed') || searchText.includes('failed to load') || searchText.includes('assignments did not load')) {
+    return 'Data Issue'
+  }
+
+  if (/\b(exam|quiz|midterm|final)\b/i.test(searchText)) {
+    return 'Exam'
+  }
+
+  if (metadataGroup === 'Assignments' || category === 'School' || title.startsWith('Due Soon:') || title.startsWith('Overdue:')) {
+    return 'Assignment'
+  }
+
+  if (metadataGroup === 'Projects' || category === 'Projects' || title.startsWith('Project:')) {
+    return 'Project'
+  }
+
+  if (metadataGroup === 'Admin' || category === 'Admin') {
+    return 'Admin'
+  }
+
+  if (metadataGroup === 'Applications' || searchText.includes('application')) {
+    return 'Application'
+  }
+
+  if (metadataGroup === "Today's Schedule" || category === 'Calendar' || source.includes('calendar')) {
+    return 'Schedule'
+  }
+
+  if (metadataGroup === 'Dining' || category === 'Food' || title.startsWith('Dining')) {
+    return 'Dining'
+  }
+
+  if (metadataGroup === 'Events' || category === 'Campus' || title.startsWith('Event:')) {
+    return 'Event'
+  }
+
+  if (metadataGroup === 'Weather' || category === 'Weather' || title.startsWith('Weather:')) {
+    return 'Weather'
+  }
+
+  if (category === 'Health' || source.includes('whoop')) {
+    return 'Health'
+  }
+
+  if (category === 'Todoist' || source.includes('todoist')) {
+    return 'Task'
+  }
+
+  return allowedCategories.has(category) ? category : 'Task'
+}
+
+function getStateTag(suggestion) {
+  const searchText = getSuggestionSearchText(suggestion)
+  const dueDateLabel = formatDueDate(suggestion.dueDate)
+
+  if (searchText.includes('sync failed') || searchText.includes('failed to load') || searchText.includes('unavailable')) {
+    return 'Sync Failed'
+  }
+
+  if (searchText.includes('workout logged') || searchText.includes('workout already logged')) {
+    return 'Workout Logged'
+  }
+
+  if (searchText.includes('submitted')) {
+    return 'Submitted'
+  }
+
+  if (searchText.includes('waiting')) {
+    return 'Waiting'
+  }
+
+  if (searchText.includes('stale') || searchText.includes('last worked')) {
+    return 'Stale'
+  }
+
+  if (searchText.includes('pinned')) {
+    return 'Pinned'
+  }
+
+  if (searchText.includes('overdue')) {
+    return 'Overdue'
+  }
+
+  if (searchText.includes('due today') || (dueDateLabel && isSameDay(suggestion.dueDate, new Date()))) {
+    return 'Due Today'
+  }
+
+  if (searchText.includes('due tomorrow') || (dueDateLabel && isTomorrow(suggestion.dueDate))) {
+    return 'Due Tomorrow'
+  }
+
+  return ''
+}
+
+function getSuggestionTags(suggestion) {
+  return [getUrgencyTag(suggestion), getCategoryTag(suggestion), getStateTag(suggestion)]
+    .filter(Boolean)
+    .filter((tag, index, tags) => tags.indexOf(tag) === index)
+    .slice(0, 3)
+}
+
+function isSameDay(value, date) {
+  const parsedDate = value ? new Date(value) : null
+
+  return Boolean(
+    parsedDate &&
+      !Number.isNaN(parsedDate.getTime()) &&
+      parsedDate.getFullYear() === date.getFullYear() &&
+      parsedDate.getMonth() === date.getMonth() &&
+      parsedDate.getDate() === date.getDate(),
+  )
+}
+
+function isTomorrow(value) {
+  const tomorrow = new Date()
+  tomorrow.setDate(tomorrow.getDate() + 1)
+  return isSameDay(value, tomorrow)
+}
+
 function formatDueDate(dueDate) {
   if (!dueDate) {
     return null
@@ -111,6 +249,155 @@ function formatDueDate(dueDate) {
     month: 'short',
     day: 'numeric',
   }).format(date)
+}
+
+function getSuggestionSearchText(suggestion) {
+  return [
+    suggestion.category,
+    suggestion.decisionLabel,
+    suggestion.title,
+    suggestion.summary,
+    suggestion.short,
+    suggestion.detail,
+    suggestion.details,
+    suggestion.why,
+    suggestion.recommendedAction,
+    suggestion.sourceMetadata?.groupName,
+    suggestion.sourceMetadata?.sourceHealth,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+}
+
+function cleanDisplayTitle(title) {
+  return String(title ?? 'Suggestion')
+    .replace(/^\s*(?:Admin|Project|Weather|WHOOP|Event|Schedule|Due Soon|Overdue|Review|Dining(?:\s+(?:Lunch|Dinner))?)\s*:\s*/i, '')
+    .replace(/^Waiting On:\s*/i, 'Waiting on')
+    .replace(/\s+/g, ' ')
+    .trim() || 'Suggestion'
+}
+
+function stripSentencePunctuation(value) {
+  return String(value ?? '').replace(/[.!?]\s*$/g, '').trim()
+}
+
+function formatRelativeDue(value, source) {
+  if (!value) {
+    return ''
+  }
+
+  const date = new Date(value)
+
+  if (Number.isNaN(date.getTime())) {
+    return ''
+  }
+
+  const today = new Date()
+  const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()
+  const startTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+  const days = Math.round((startTarget - startToday) / (24 * 60 * 60 * 1000))
+  const prefix = String(source ?? '').toLowerCase().includes('todoist') ? 'Dated' : 'Due'
+
+  if (days < 0) {
+    return `${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'} overdue`
+  }
+
+  if (days === 0) {
+    return `${prefix} today`
+  }
+
+  if (days === 1) {
+    const timeLabel = new Intl.DateTimeFormat('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(date)
+    const hasTime = date.getHours() || date.getMinutes()
+    return hasTime ? `Tomorrow ${timeLabel}` : `${prefix} tomorrow`
+  }
+
+  return `${prefix} ${formatDueDate(value)}`
+}
+
+function getCompactSubtitle(suggestion) {
+  const tags = getSuggestionTags(suggestion)
+  const searchText = getSuggestionSearchText(suggestion)
+  const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
+  const parts = []
+
+  if (dueLabel) {
+    parts.push(dueLabel)
+  }
+
+  if (tags.includes('Waiting')) {
+    parts.push('waiting on reply')
+  } else if (tags.includes('Submitted')) {
+    parts.push('submitted')
+  } else if (tags.includes('Sync Failed')) {
+    parts.push('plan may be incomplete')
+  } else if (tags.includes('Workout Logged')) {
+    parts.push('recovery only')
+  } else if (suggestion.estimatedTime && !['Today', 'Readiness'].includes(suggestion.estimatedTime)) {
+    parts.push(suggestion.estimatedTime)
+  }
+
+  if (!parts.length) {
+    const summary = stripSentencePunctuation(suggestion.summary || suggestion.short)
+      .replace(/^.+?\s+is flagged for\s+/i, '')
+      .replace(/^.+?:\s*/, '')
+
+    if (summary && !/(why included|included because|evidence)/i.test(summary)) {
+      parts.push(summary)
+    }
+  }
+
+  if (searchText.includes('assignments failed to load')) {
+    return 'Today\'s plan may be missing deadlines'
+  }
+
+  return parts.filter(Boolean).slice(0, 2).join(' · ')
+}
+
+function getSourceFreshness(suggestion, fallbackTimestamp = null) {
+  const sourceName = getShortSourceName(suggestion) || getDisplaySource(suggestion.source)
+  const freshness = formatFreshnessLabel(suggestion.sourceMetadata?.lastRefreshedAt || fallbackTimestamp)
+  const health = getCompactHealthLabel(suggestion.sourceMetadata?.sourceHealth)
+
+  return [sourceName, health, freshness].filter(Boolean).join(' · ')
+}
+
+function getExpandedSections(suggestion, fallbackTimestamp = null) {
+  const visibleDetailSections = Array.isArray(suggestion.detailSections)
+    ? suggestion.detailSections.filter((section) => !isSourceDetailSection(section))
+    : []
+  const statusSection = visibleDetailSections.find((section) => /^(status|state)$/i.test(String(section.title ?? '').trim()))
+  const nextSection = visibleDetailSections.find((section) => /^(next step|suggested action|action)$/i.test(String(section.title ?? '').trim()))
+  const lastSection = visibleDetailSections.find((section) => /^(last step|key details|details)$/i.test(String(section.title ?? '').trim()))
+  const whySection = visibleDetailSections.find((section) => /^(why shown|why flagged|why)$/i.test(String(section.title ?? '').trim()))
+  const sourceFreshness = getSourceFreshness(suggestion, fallbackTimestamp)
+
+  return [
+    {
+      title: 'Status',
+      items: statusSection?.items || [suggestion.summary || suggestion.short || suggestion.detail],
+    },
+    {
+      title: 'Last step',
+      items: lastSection?.items?.slice(0, 2) || ['Not started.'],
+    },
+    {
+      title: 'Next step',
+      items: nextSection?.items || [suggestion.recommendedAction || suggestion.actionLabel || 'Review the source and choose the next step.'],
+    },
+    {
+      title: 'Why shown',
+      items: whySection?.items || [getInclusionReason(suggestion) || suggestion.why || 'This card changes what should get attention.'],
+    },
+    {
+      title: 'Source',
+      items: [sourceFreshness || getSourceSubtext(suggestion) || getDisplaySource(suggestion.source)],
+    },
+  ].filter((section) => section.items?.filter(Boolean).length)
 }
 
 function formatRefreshTimestamp(refreshedAt) {
@@ -209,84 +496,42 @@ function isGroupCollapsed(groupName, collapseState) {
   return collapseState[groupKey] ?? getDefaultGroupCollapsed(groupName)
 }
 
-function formatEvidenceField(field) {
-  if (!field) {
-    return ''
-  }
-
-  if (typeof field === 'string') {
-    return field
-  }
-
-  return [field.label, field.value].filter(Boolean).join(': ')
-}
-
-function getSourceEvidenceFields(suggestion) {
-  if (Array.isArray(suggestion.evidenceFields) && suggestion.evidenceFields.length) {
-    return suggestion.evidenceFields
-  }
-
-  if (Array.isArray(suggestion.sourceMetadata?.evidenceFields)) {
-    return suggestion.sourceMetadata.evidenceFields
-  }
-
-  return []
-}
-
 function getInclusionReason(suggestion) {
   return suggestion.inclusionReason || suggestion.sourceMetadata?.inclusionReason || ''
 }
 
 function getSuggestionGroupName(suggestion) {
-  const metadataGroup = suggestion.sourceMetadata?.groupName
-  const title = String(suggestion.title ?? '')
-  const source = String(suggestion.source ?? '').toLowerCase()
+  const searchText = getSuggestionSearchText(suggestion)
+  const categoryTag = getCategoryTag(suggestion)
+  const stateTag = getStateTag(suggestion)
+  const urgency = getSafeUrgency(suggestion.urgency)
+  const isContext =
+    ['Weather', 'Dining', 'Event', 'Health'].includes(categoryTag) &&
+    !['Pinned', 'Due Today', 'Overdue', 'Sync Failed'].includes(stateTag) &&
+    urgency < 4
+  const needsReview =
+    ['Waiting', 'Stale', 'Blocked', 'Submitted', 'Sync Failed'].includes(stateTag) ||
+    searchText.includes('questionable') ||
+    searchText.includes('source looks') ||
+    searchText.includes('no project is marked')
 
-  if (metadataGroup === 'Weather' || title.startsWith('Weather:') || suggestion.category === 'Weather') {
-    return 'Health and Readiness'
+  if (needsReview) {
+    return 'Needs Review'
   }
 
-  if (metadataGroup && sourceGroupOrder.includes(metadataGroup)) {
-    return metadataGroup
+  if (isContext) {
+    return 'Context'
   }
 
-  if (title.startsWith('Schedule:') || source.includes('calendar')) {
-    return "Today's Schedule"
+  if (
+    urgency >= 4 ||
+    ['Schedule', 'Assignment', 'Exam', 'Project', 'Admin', 'Data Issue', 'Task'].includes(categoryTag) ||
+    ['Due Today', 'Due Tomorrow', 'Overdue', 'Pinned'].includes(stateTag)
+  ) {
+    return 'Active'
   }
 
-  if (source.includes('todoist')) {
-    return 'Tasks'
-  }
-
-  if (title.startsWith('Due Soon:') || title.startsWith('Overdue:')) {
-    return 'Assignments'
-  }
-
-  if (title.startsWith('Review:') || title.startsWith('Topics to Digitize:')) {
-    return 'Topics'
-  }
-
-  if (title.startsWith('Project:') || title === 'Project Choice Needed') {
-    return 'Projects'
-  }
-
-  if (title.startsWith('Dining')) {
-    return 'Dining'
-  }
-
-  if (title.startsWith('WHOOP:') || suggestion.category === 'Health') {
-    return 'Health and Readiness'
-  }
-
-  if (title.startsWith('Event:')) {
-    return 'Events'
-  }
-
-  if (suggestion.category === 'Admin') {
-    return 'Admin'
-  }
-
-  return 'Other'
+  return 'Context'
 }
 
 function groupSourceSuggestions(suggestions) {
@@ -454,6 +699,8 @@ function SourceFooterText({ value }) {
     </span>
   )
 }
+
+SourceFooterText.displayName = 'SourceFooterText'
 
 function getGroupSourceNames(group) {
   const sourceNames = [
@@ -630,77 +877,6 @@ function isSourceDetailSection(section) {
   return /^sources?$/i.test(String(section?.title ?? '').trim())
 }
 
-function stripInsightBulletPrefix(value) {
-  return String(value ?? '')
-    .replace(/^\s*(?:[-*]|\u2022|\d+[.)])\s+/, '')
-    .trim()
-}
-
-function splitInsightText(value, maxItems = 4) {
-  if (Array.isArray(value)) {
-    return value.flatMap((item) => splitInsightText(item, maxItems)).slice(0, maxItems)
-  }
-
-  const text = String(value ?? '')
-    .replace(/\r\n/g, '\n')
-    .trim()
-
-  if (!text) {
-    return []
-  }
-
-  const lines = text
-    .split('\n')
-    .map(stripInsightBulletPrefix)
-    .filter(Boolean)
-
-  if (lines.length > 1) {
-    return lines.slice(0, maxItems)
-  }
-
-  const semicolonParts = text
-    .split(/;\s+/)
-    .map(stripInsightBulletPrefix)
-    .filter(Boolean)
-
-  if (text.length > 120 && semicolonParts.length > 1 && semicolonParts.length <= maxItems + 2) {
-    return semicolonParts.slice(0, maxItems)
-  }
-
-  const sentences =
-    text.length > 180
-      ? text.match(/[^.!?]+(?:[.!?]+|$)/g)?.map((sentence) => sentence.trim()).filter(Boolean)
-      : null
-
-  if (sentences?.length > 1) {
-    return sentences.slice(0, maxItems)
-  }
-
-  return [stripInsightBulletPrefix(text)]
-}
-
-function collectInsightItems(values, maxItems = 4) {
-  const items = []
-  const seenItems = new Set()
-
-  for (const value of values) {
-    for (const item of splitInsightText(value, maxItems)) {
-      const key = item.toLowerCase()
-
-      if (!seenItems.has(key)) {
-        seenItems.add(key)
-        items.push(item)
-      }
-
-      if (items.length >= maxItems) {
-        return items
-      }
-    }
-  }
-
-  return items
-}
-
 function isAiInsightCard(suggestion) {
   return (
     suggestion.source === 'Ask Signal' ||
@@ -760,35 +936,6 @@ function groupInsightSuggestions(suggestions) {
   }
 
   return groups
-}
-
-function getAiInsightSections(suggestion) {
-  const summaryItems = collectInsightItems(
-    [
-      suggestion.summaryBullets,
-      suggestion.detailsBullets,
-      suggestion.detailBullets,
-      suggestion.details || suggestion.detail,
-      suggestion.short || suggestion.summary,
-    ],
-    4,
-  )
-  const whyItems = collectInsightItems([suggestion.whyBullets, suggestion.why], 2)
-  const actionItems = collectInsightItems(
-    [
-      suggestion.actionBullets,
-      suggestion.actions,
-      suggestion.recommendedActions,
-      suggestion.recommendedAction,
-    ],
-    3,
-  )
-
-  return [
-    summaryItems.length ? { title: 'Summary', items: summaryItems } : null,
-    whyItems.length ? { title: 'Why', items: whyItems } : null,
-    actionItems.length ? { title: 'Action', items: actionItems } : null,
-  ].filter(Boolean)
 }
 
 const cardToggleIgnoreSelector = [
@@ -952,12 +1099,10 @@ function SuggestionCard({
   onStartFocus,
   onToggle,
   showFeedbackControls,
-  showSourceEvidence,
   suggestion,
 }) {
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false)
   const cardRef = useRef(null)
-  const dueDateLabel = formatDueDate(suggestion.dueDate)
   const CategoryIcon = getSuggestionIcon(suggestion)
   const DismissIcon = commonIconMap.close
   const FocusIcon = commonIconMap.focus
@@ -974,29 +1119,11 @@ function SuggestionCard({
     typeof onFeedbackClear === 'function'
   const feedbackLabel = feedbackEntry ? INSIGHT_FEEDBACK_LABELS[feedbackEntry.value] : ''
   const FeedbackSelectedIcon = commonIconMap.handled
-  const detailSections = Array.isArray(suggestion.detailSections)
-    ? suggestion.detailSections
-    : []
-  const visibleDetailSections = detailSections.filter((section) => !isSourceDetailSection(section))
-  const expandedAiSections = isAiInsight ? getAiInsightSections(suggestion) : []
-  const sourceSubtext = getSourceSubtext(suggestion)
-  const inclusionReason = showSourceEvidence ? getInclusionReason(suggestion) : ''
-  const evidenceSummary = showSourceEvidence
-    ? getSourceEvidenceFields(suggestion)
-        .slice(0, 3)
-        .map(formatEvidenceField)
-        .filter(Boolean)
-        .join(' / ')
-    : ''
-  const collapsedSummaryStyle =
-    isAiInsight && !expanded
-      ? {
-          display: '-webkit-box',
-          overflow: 'hidden',
-          WebkitBoxOrient: 'vertical',
-          WebkitLineClamp: 2,
-        }
-      : undefined
+  const displayTitle = cleanDisplayTitle(suggestion.title)
+  const compactSubtitle = getCompactSubtitle(suggestion)
+  const sourceFreshness = getSourceFreshness(suggestion)
+  const tags = getSuggestionTags(suggestion)
+  const expandedSections = getExpandedSections(suggestion)
 
   const handleDismiss = () => {
     onDismiss()
@@ -1076,17 +1203,18 @@ function SuggestionCard({
           <div className="flex min-w-0 items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5 text-[10px] uppercase tracking-[0.16em]">
-                <span className={`rounded-full px-1.5 py-0.5 font-semibold ${getUrgencyClasses(suggestion.urgency)}`}>
-                  {getUrgencyLabel(suggestion.urgency)}
-                </span>
-                {suggestion.decisionLabel ? (
-                  <span className="rounded-full border border-white/8 px-1.5 py-0.5 text-[color:var(--text-primary)]">
-                    {suggestion.decisionLabel}
+                {tags.map((tag, index) => (
+                  <span
+                    key={`${suggestion.id}-tag-${tag}`}
+                    className={
+                      index === 0
+                        ? `rounded-full px-1.5 py-0.5 font-semibold ${getUrgencyClasses(suggestion.urgency)}`
+                        : 'rounded-full border border-white/8 bg-white/4 px-1.5 py-0.5 text-[color:var(--text-muted)]'
+                    }
+                  >
+                    {tag}
                   </span>
-                ) : null}
-                <span className="rounded-full border border-white/8 px-1.5 py-0.5 text-[color:var(--text-primary)]">
-                  {suggestion.category}
-                </span>
+                ))}
               </div>
 
               <h3
@@ -1094,40 +1222,15 @@ function SuggestionCard({
                   expanded ? 'whitespace-normal break-words' : 'truncate'
                 }`}
               >
-                {suggestion.title}
+                {displayTitle}
               </h3>
-              <p
-                className={`mt-0.5 min-w-0 max-w-full text-[12px] text-[color:var(--text-muted)] ${
-                  expanded
-                    ? 'whitespace-normal break-words leading-5'
-                    : isAiInsight
-                      ? 'break-words leading-5'
-                      : 'truncate'
-                }`}
-                style={collapsedSummaryStyle}
-              >
-                {suggestion.summary}
-              </p>
-              {inclusionReason ? (
-                <p className="mt-1 line-clamp-2 min-w-0 max-w-full break-words text-[11px] leading-4 text-[color:var(--text-soft)] [overflow-wrap:anywhere]">
-                  <span className="font-medium text-[color:var(--text-muted)]">Why included: </span>
-                  {inclusionReason}
-                </p>
-              ) : null}
-              {evidenceSummary ? (
-                <p className="mt-1 min-w-0 max-w-full truncate text-[11px] text-[color:var(--text-soft)]">
-                  <span className="font-medium text-[color:var(--text-muted)]">Evidence: </span>
-                  {evidenceSummary}
+              {compactSubtitle ? (
+                <p className="mt-0.5 min-w-0 max-w-full truncate text-[12px] text-[color:var(--text-muted)]">
+                  {compactSubtitle}
                 </p>
               ) : null}
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[color:var(--text-soft)]">
-                <span>{getDisplaySource(suggestion.source)}</span>
-                {suggestion.estimatedTime ? <span>/ {suggestion.estimatedTime}</span> : null}
-                {dueDateLabel ? (
-                  <span>
-                    / {String(suggestion.source ?? '').toLowerCase().includes('todoist') ? 'Dated' : 'Due'} {dueDateLabel}
-                  </span>
-                ) : null}
+                {sourceFreshness ? <span>{sourceFreshness}</span> : <span>{getDisplaySource(suggestion.source)}</span>}
                 {feedbackLabel ? (
                   <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200/18 bg-emerald-200/10 px-1.5 py-0.5 text-[10px] text-[color:var(--text-muted)]">
                     {createElement(FeedbackSelectedIcon, {
@@ -1186,67 +1289,29 @@ function SuggestionCard({
 
           {expanded ? (
             <div className="mt-2.5 min-w-0 max-w-full border-t border-white/8 pt-2.5">
-              {expandedAiSections.length ? (
-                expandedAiSections.map((section) => (
-                  <DetailSection
-                    key={`${suggestion.id}-ai-detail-${section.title}`}
-                    section={section}
-                  />
-                ))
-              ) : visibleDetailSections.length ? (
-                visibleDetailSections.map((section, index) => (
-                  <DetailSection
-                    key={`${suggestion.id}-detail-${section.title ?? index}`}
-                    section={section}
-                  />
-                ))
-              ) : (
-                <p className="min-w-0 max-w-full break-words text-sm leading-6 text-[color:var(--text-muted)] [overflow-wrap:anywhere]">
-                  <DetailItem item={suggestion.detail} sectionTitle="Details" />
-                </p>
-              )}
-              {!detailSections.length && suggestion.bullets?.length ? (
-                <ul className="mt-2 space-y-1 text-sm leading-5 text-[color:var(--text-muted)]">
-                  {suggestion.bullets.map((bullet, index) => (
-                    <li key={`${suggestion.id}-bullet-${index}`} className="flex min-w-0 gap-2">
-                      <span className="mt-[0.55rem] h-1 w-1 shrink-0 rounded-full bg-[color:var(--text-soft)]" />
-                      <span className="min-w-0 break-words [overflow-wrap:anywhere]">{bullet}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-              {!isAiInsight && suggestion.why ? (
-                <p className="mt-2 min-w-0 max-w-full break-words text-sm leading-6 text-[color:var(--text-muted)] [overflow-wrap:anywhere]">
-                  <span className="font-medium text-[color:var(--text-primary)]">Why: </span>
-                  <DetailItem item={suggestion.why} sectionTitle="Why" />
-                </p>
-              ) : null}
-              {!isAiInsight && suggestion.recommendedAction ? (
-                <p className="mt-2 min-w-0 max-w-full break-words text-sm leading-6 text-[color:var(--text-muted)] [overflow-wrap:anywhere]">
-                  <span className="font-medium text-[color:var(--text-primary)]">Action: </span>
-                  <DetailItem item={suggestion.recommendedAction} sectionTitle="Action" />
-                </p>
-              ) : null}
-              {sourceSubtext || sourceUrl ? (
+              {expandedSections.map((section) => (
+                <DetailSection
+                  key={`${suggestion.id}-detail-${section.title}`}
+                  section={section}
+                />
+              ))}
+              {sourceUrl ? (
                 <div
                   className="mt-3 flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 border-t border-white/8 pt-2.5 text-[11px] leading-4 text-[color:var(--text-soft)] [overflow-wrap:anywhere]"
                   data-no-card-toggle={sourceUrl ? true : undefined}
                 >
-                  {sourceSubtext ? <SourceFooterText value={sourceSubtext} /> : null}
-                  {sourceUrl ? (
-                    <a
-                      href={sourceUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 text-[color:var(--icon-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--icon-primary)]"
-                      aria-label={`Open source for ${suggestion.title}`}
-                      title="Open source"
-                      data-no-card-toggle
-                    >
-                      {createElement(SourceIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
-                      <span className="sr-only">Open source</span>
-                    </a>
-                  ) : null}
+                  <a
+                    href={sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 text-[color:var(--icon-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--icon-primary)]"
+                    aria-label={`Open source for ${suggestion.title}`}
+                    title="Open source"
+                    data-no-card-toggle
+                  >
+                    {createElement(SourceIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
+                    <span className="sr-only">Open source</span>
+                  </a>
                 </div>
               ) : null}
               {showStartFocus ? (
@@ -1676,7 +1741,6 @@ export default function SuggestionFeed({
                         onStartFocus={onStartFocus}
                         onToggle={() => onToggle(suggestion.id)}
                         showFeedbackControls
-                        showSourceEvidence={false}
                         suggestion={suggestion}
                       />
                     )
@@ -1712,7 +1776,6 @@ export default function SuggestionFeed({
                             onStartFocus={onStartFocus}
                             onToggle={() => onToggle(suggestion.id)}
                             showFeedbackControls={false}
-                            showSourceEvidence
                             suggestion={suggestion}
                           />
                         ))

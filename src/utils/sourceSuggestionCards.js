@@ -891,6 +891,83 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
   return [waitingCard, ...signalCards].filter(Boolean)
 }
 
+export function buildDataIssueSuggestionCards(failures = [], now = new Date()) {
+  const normalizedFailures = (Array.isArray(failures) ? failures : [])
+    .map((failure) => {
+      if (!failure) {
+        return null
+      }
+
+      if (typeof failure === 'string') {
+        return { source: cleanText(failure, 64), message: 'Source failed to load.' }
+      }
+
+      return {
+        source: cleanText(failure.source || failure.name || failure.label, 64),
+        message: cleanText(failure.message || failure.error || failure.reason, 160) || 'Source failed to load.',
+      }
+    })
+    .filter((failure) => failure?.source || failure?.message)
+
+  if (!normalizedFailures.length) {
+    return []
+  }
+
+  const createdAt = new Date().toISOString()
+  const affectsAssignments = normalizedFailures.some((failure) =>
+    /google sheets|assignments|sheets/i.test(`${failure.source} ${failure.message}`),
+  )
+  const title = affectsAssignments ? 'Assignments did not load' : `${normalizedFailures[0].source || 'Source'} did not load`
+  const summary = affectsAssignments
+    ? "Today's plan may be missing deadlines"
+    : 'Source data failed to refresh'
+  const sourceNames = normalizedFailures.map((failure) => failure.source).filter(Boolean)
+
+  return [
+    buildCard({
+      id: `data-issue-${createdAt.slice(0, 10)}-${sourceNames.join('-').toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'source'}`,
+      category: 'Data Issue',
+      decisionLabel: 'Sync Failed',
+      tone: 'Data issue',
+      urgency: affectsAssignments ? 5 : 4,
+      title,
+      summary,
+      detailSections: [
+        { title: 'Status', items: [summary] },
+        { title: 'Last step', items: normalizedFailures.map((failure) => `${failure.source || 'Source'}: ${failure.message}`) },
+        { title: 'Next step', items: ['Refresh sources or fix the failing integration before trusting the plan completely.'] },
+        { title: 'Why shown', items: ['Planning can miss deadlines when source data fails to load.'] },
+        { title: 'Source', items: ['Source refresh status'] },
+      ],
+      actionLabel: 'Check source sync',
+      source: sourceNames[0] || 'Source status',
+      sourceStatus: 'Sync failed',
+      estimatedTime: 'Source check',
+      dueDate: now.toISOString(),
+      createdAt,
+      inclusionReason: 'Included because a planning source failed to refresh.',
+      evidenceFields: normalizedFailures.map((failure) => ({
+        label: failure.source || 'Source',
+        value: failure.message,
+      })),
+      sourceMetadata: buildSourceMetadata({
+        sourceType: 'data_issue',
+        sourceName: sourceNames[0] || 'Source status',
+        sourceDetail: 'Source refresh',
+        groupName: 'Data Issue',
+        lastRefreshedAt: createdAt,
+        mode: 'error',
+        sourceHealth: 'error',
+        inclusionReason: 'Included because a planning source failed to refresh.',
+        evidenceFields: normalizedFailures.map((failure) => ({
+          label: failure.source || 'Source',
+          value: failure.message,
+        })),
+      }, now),
+    }),
+  ]
+}
+
 export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) {
   if (mode !== 'live') {
     return []
@@ -1799,8 +1876,6 @@ function getWhoopCandidateCards(snapshot, createdAt) {
   const latestWorkout = snapshot.workouts?.latestWorkout ?? null
   const latestWorkoutToday = snapshot.workouts?.latestWorkoutToday ?? null
   const latestWorkoutStrain = Number(latestWorkout?.strain)
-  const latestWorkoutCalories = Number(latestWorkout?.estimatedCalories)
-  const todayWorkoutCalories = Number(snapshot.energy?.todayWorkoutEstimatedCalories)
   const energyLabels = Array.isArray(snapshot.energy?.planningLabels) ? snapshot.energy.planningLabels : []
 
   if (snapshot.workouts?.loggedToday) {
@@ -1816,9 +1891,6 @@ function getWhoopCandidateCards(snapshot, createdAt) {
       details: [
         latestWorkoutToday?.durationMinutes ? `${latestWorkoutToday.durationMinutes} min` : '',
         latestWorkoutToday?.strain ? `Strain: ${latestWorkoutToday.strain}` : '',
-        Number.isFinite(todayWorkoutCalories)
-          ? `About ${todayWorkoutCalories} WHOOP estimated calories burned from workouts today`
-          : '',
       ],
     })
   }
@@ -1884,12 +1956,10 @@ function getWhoopCandidateCards(snapshot, createdAt) {
   }
 
   if (
-    (Number.isFinite(latestWorkoutStrain) && latestWorkoutStrain >= 10) ||
-    (Number.isFinite(latestWorkoutCalories) && latestWorkoutCalories >= 450)
+    Number.isFinite(latestWorkoutStrain) && latestWorkoutStrain >= 10
   ) {
     const workoutLoadDetails = [
       Number.isFinite(latestWorkoutStrain) ? `${latestWorkoutStrain} strain` : '',
-      Number.isFinite(latestWorkoutCalories) ? `about ${latestWorkoutCalories} WHOOP estimated calories burned` : '',
     ].filter(Boolean).join(' and ') || 'a notable workout load'
 
     candidates.push({
@@ -1913,11 +1983,8 @@ function getWhoopCandidateCards(snapshot, createdAt) {
       urgency: 2,
       title: 'WHOOP: High output day',
       summary: 'WHOOP energy estimates point to a higher-output day.',
-      action: 'Use the energy estimate as planning context for workload and meals, not as an exact calorie target.',
+      action: 'Use the energy estimate as broad planning context for workload and meals.',
       details: [
-        Number.isFinite(Number(snapshot.energy?.estimatedCalories))
-          ? `Cycle estimate: ${snapshot.energy.estimatedCalories} WHOOP estimated calories burned`
-          : '',
         snapshot.energy?.outputLabel ? `Label: ${snapshot.energy.outputLabel}` : '',
       ],
     })
