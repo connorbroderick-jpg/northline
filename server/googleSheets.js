@@ -82,6 +82,27 @@ const SHEET_DEFINITIONS = [
   },
 ]
 
+const OPTIONAL_SHEET_DEFINITIONS = [
+  {
+    key: 'exams',
+    tabName: 'Exams',
+    range: 'Exams!A:I',
+    columns: [
+      'title',
+      'course',
+      'type',
+      'date',
+      'location',
+      'status',
+      'priority',
+      'topics',
+      'notes',
+    ],
+  },
+]
+
+const ALL_SHEET_DEFINITIONS = [...SHEET_DEFINITIONS, ...OPTIONAL_SHEET_DEFINITIONS]
+
 const COLUMN_ALIASES = {
   admin: ['admin', 'item'],
   application: ['application', 'company'],
@@ -110,7 +131,9 @@ const COLUMN_ALIASES = {
   setting: ['setting'],
   status: ['status'],
   timeLeft: ['time left', 'time left to review', 'time left review'],
+  title: ['title'],
   topic: ['topic'],
+  topics: ['topics'],
   type: ['type'],
   value: ['value'],
   waitingOn: ['waiting on', 'waiting-on', 'blocked by', 'blocker'],
@@ -240,7 +263,7 @@ function normalizeValueRange(valueRange, definition) {
 }
 
 function buildEmptyTabs() {
-  return SHEET_DEFINITIONS.reduce((tabs, definition) => {
+  return ALL_SHEET_DEFINITIONS.reduce((tabs, definition) => {
     tabs[definition.key] = []
     return tabs
   }, {})
@@ -371,6 +394,22 @@ function buildMockSheetsTabs() {
         notes: '',
       },
     ],
+    exams: [
+      {
+        id: 'mock-exam-1',
+        rowNumber: 2,
+        title: 'Data Structures Quiz',
+        course: 'CSCI 0200',
+        type: 'quiz',
+        date: '2026-05-01',
+        location: 'in-person',
+        status: 'studying',
+        priority: 'High',
+        priorityValue: 3,
+        topics: 'Trees, heaps',
+        notes: 'Review practice problems.',
+      },
+    ],
   }
 }
 
@@ -380,10 +419,33 @@ function isMockSourceFallbackEnabled() {
   )
 }
 
-async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
+async function fetchSpreadsheetTabNames(spreadsheetId, accessToken) {
+  const url = new URL(`${GOOGLE_SHEETS_VALUES_URL}/${spreadsheetId}`)
+  url.searchParams.set('fields', 'sheets.properties.title')
+
+  const response = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  })
+
+  if (!response.ok) {
+    throw new Error(`Google Sheets metadata request failed with ${response.status}`)
+  }
+
+  const payload = await response.json()
+
+  return new Set(
+    (Array.isArray(payload.sheets) ? payload.sheets : [])
+      .map((sheet) => normalizeCell(sheet?.properties?.title))
+      .filter(Boolean),
+  )
+}
+
+async function fetchValueRanges(spreadsheetId, accessToken, definitions) {
   const url = new URL(`${GOOGLE_SHEETS_VALUES_URL}/${spreadsheetId}/values:batchGet`)
 
-  for (const definition of SHEET_DEFINITIONS) {
+  for (const definition of definitions) {
     url.searchParams.append('ranges', definition.range)
   }
 
@@ -400,10 +462,35 @@ async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
   const payload = await response.json()
   const valueRanges = Array.isArray(payload.valueRanges) ? payload.valueRanges : []
 
-  return SHEET_DEFINITIONS.reduce((tabs, definition, index) => {
+  return definitions.reduce((tabs, definition, index) => {
     tabs[definition.key] = normalizeValueRange(valueRanges[index], definition)
     return tabs
   }, {})
+}
+
+async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
+  const tabNames = await fetchSpreadsheetTabNames(spreadsheetId, accessToken)
+  const tabs = {
+    ...buildEmptyTabs(),
+    ...(await fetchValueRanges(spreadsheetId, accessToken, SHEET_DEFINITIONS)),
+  }
+  const tabErrors = {}
+  const availableOptionalDefinitions = OPTIONAL_SHEET_DEFINITIONS.filter((definition) =>
+    tabNames.has(definition.tabName),
+  )
+
+  for (const definition of availableOptionalDefinitions) {
+    try {
+      const optionalTabs = await fetchValueRanges(spreadsheetId, accessToken, [definition])
+      tabs[definition.key] = optionalTabs[definition.key] ?? []
+    } catch (error) {
+      tabs[definition.key] = []
+      tabErrors[definition.key] =
+        error instanceof Error ? error.message : `Unable to load ${definition.tabName}.`
+    }
+  }
+
+  return { tabs, tabErrors }
 }
 
 export async function getGoogleSheetsSnapshot() {
@@ -429,11 +516,12 @@ export async function getGoogleSheetsSnapshot() {
 
   try {
     const accessToken = await getGoogleAccessToken(GOOGLE_SHEETS_SCOPE)
-    const tabs = await fetchLiveSheetsTabs(spreadsheetId, accessToken)
+    const { tabs, tabErrors } = await fetchLiveSheetsTabs(spreadsheetId, accessToken)
 
     return {
       mode: 'live',
       tabs,
+      tabErrors,
       syncedAt: new Date().toISOString(),
     }
   } catch (error) {

@@ -21,48 +21,28 @@ const GROUP_COLLAPSE_STORAGE_KEY = 'northline-all-source-group-collapse-v1'
 const defaultCollapsedGroups = new Set(['Context'])
 const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
 
-function getUrgencyLabel(urgency) {
-  const safeUrgency = getSafeUrgency(urgency)
-
-  if (safeUrgency >= 5) {
-    return 'Critical'
-  }
-
-  if (safeUrgency === 4) {
-    return 'Important'
-  }
-
-  if (safeUrgency === 3) {
-    return 'Active'
-  }
-
-  if (safeUrgency === 2) {
-    return 'Warm'
-  }
-
-  return 'Low'
-}
-
-function getUrgencyClasses(urgency) {
-  const safeUrgency = getSafeUrgency(urgency)
-
-  if (safeUrgency >= 5) {
+function getStatusTagClasses(tag) {
+  if (['Overdue', 'Issue'].includes(tag)) {
     return 'bg-rose-200/68 text-rose-950'
   }
 
-  if (safeUrgency === 4) {
-    return 'bg-amber-100/74 text-amber-950'
-  }
-
-  if (safeUrgency === 3) {
+  if (['Today', 'Focus Block'].includes(tag)) {
     return 'bg-sky-100/74 text-sky-950'
   }
 
-  if (safeUrgency === 2) {
+  if (['Tomorrow', 'Needs Review', 'Stale'].includes(tag)) {
+    return 'bg-amber-100/74 text-amber-950'
+  }
+
+  if (tag === 'Submitted') {
     return 'bg-emerald-100/70 text-emerald-950'
   }
 
-  return 'bg-sky-100/74 text-sky-950'
+  if (['Waiting', 'Blocked', 'Workout Logged'].includes(tag)) {
+    return 'bg-violet-100/70 text-violet-950'
+  }
+
+  return 'bg-white/10 text-[color:var(--text-primary)]'
 }
 
 function getSafeUrgency(urgency) {
@@ -75,20 +55,6 @@ function getSafeUrgency(urgency) {
   return Math.min(5, Math.max(1, Math.round(numericUrgency)))
 }
 
-function getUrgencyTag(suggestion) {
-  const searchText = getSuggestionSearchText(suggestion)
-
-  if (searchText.includes('blocked')) {
-    return 'Blocked'
-  }
-
-  if (searchText.includes('done') || searchText.includes('completed')) {
-    return 'Done'
-  }
-
-  return getUrgencyLabel(suggestion.urgency)
-}
-
 const allowedCategories = new Set([
   'Schedule',
   'Assignment',
@@ -99,7 +65,7 @@ const allowedCategories = new Set([
   'Weather',
   'Event',
   'Dining',
-  'Data Issue',
+  'Data',
   'Application',
   'Task',
 ])
@@ -112,7 +78,7 @@ function getCategoryTag(suggestion) {
   const source = String(suggestion.source ?? '').toLowerCase()
 
   if (searchText.includes('sync failed') || searchText.includes('failed to load') || searchText.includes('assignments did not load')) {
-    return 'Data Issue'
+    return 'Data'
   }
 
   if (/\b(exam|quiz|midterm|final)\b/i.test(searchText)) {
@@ -121,6 +87,10 @@ function getCategoryTag(suggestion) {
 
   if (metadataGroup === 'Assignments' || category === 'School' || title.startsWith('Due Soon:') || title.startsWith('Overdue:')) {
     return 'Assignment'
+  }
+
+  if (metadataGroup === 'Exams' || category === 'Exam') {
+    return 'Exam'
   }
 
   if (metadataGroup === 'Projects' || category === 'Projects' || title.startsWith('Project:')) {
@@ -162,12 +132,26 @@ function getCategoryTag(suggestion) {
   return allowedCategories.has(category) ? category : 'Task'
 }
 
-function getStateTag(suggestion) {
+function isTimeBoundSuggestion(suggestion) {
+  const categoryTag = getCategoryTag(suggestion)
+  const metadataGroup = String(suggestion.sourceMetadata?.groupName ?? '')
+
+  return ['Schedule', 'Assignment', 'Exam', 'Task', 'Event', 'Admin', 'Application'].includes(categoryTag) ||
+    ['Assignments', 'Exams', "Today's Schedule", 'Events', 'Admin', 'Applications'].includes(metadataGroup)
+}
+
+function getStatusTag(suggestion) {
   const searchText = getSuggestionSearchText(suggestion)
   const dueDateLabel = formatDueDate(suggestion.dueDate)
+  const categoryTag = getCategoryTag(suggestion)
+  const decisionLabel = String(suggestion.decisionLabel ?? '')
 
-  if (searchText.includes('sync failed') || searchText.includes('failed to load') || searchText.includes('unavailable')) {
-    return 'Sync Failed'
+  if (['Today', 'Tomorrow', 'Upcoming', 'Needs Review'].includes(decisionLabel)) {
+    return decisionLabel
+  }
+
+  if (searchText.includes('sync failed') || searchText.includes('failed to load') || searchText.includes('unavailable') || categoryTag === 'Data') {
+    return 'Issue'
   }
 
   if (searchText.includes('workout logged') || searchText.includes('workout already logged')) {
@@ -187,29 +171,37 @@ function getStateTag(suggestion) {
   }
 
   if (searchText.includes('pinned')) {
-    return 'Pinned'
+    return 'Info'
   }
 
-  if (searchText.includes('overdue')) {
+  if (isTimeBoundSuggestion(suggestion) && searchText.includes('overdue')) {
     return 'Overdue'
   }
 
-  if (searchText.includes('due today') || (dueDateLabel && isSameDay(suggestion.dueDate, new Date()))) {
-    return 'Due Today'
+  if (isTimeBoundSuggestion(suggestion) && (searchText.includes('due today') || (dueDateLabel && isSameDay(suggestion.dueDate, new Date())))) {
+    return 'Today'
   }
 
-  if (searchText.includes('due tomorrow') || (dueDateLabel && isTomorrow(suggestion.dueDate))) {
-    return 'Due Tomorrow'
+  if (isTimeBoundSuggestion(suggestion) && (searchText.includes('due tomorrow') || (dueDateLabel && isTomorrow(suggestion.dueDate)))) {
+    return 'Tomorrow'
   }
 
-  return ''
+  if (categoryTag === 'Schedule') {
+    return 'Focus Block'
+  }
+
+  if (categoryTag === 'Dining') {
+    return searchText.includes('dinner') ? 'Dinner' : 'Lunch'
+  }
+
+  return 'Info'
 }
 
 function getSuggestionTags(suggestion) {
-  return [getUrgencyTag(suggestion), getCategoryTag(suggestion), getStateTag(suggestion)]
+  return [getStatusTag(suggestion), getCategoryTag(suggestion)]
     .filter(Boolean)
     .filter((tag, index, tags) => tags.indexOf(tag) === index)
-    .slice(0, 3)
+    .slice(0, 2)
 }
 
 function isSameDay(value, date) {
@@ -270,10 +262,41 @@ function getSuggestionSearchText(suggestion) {
     .toLowerCase()
 }
 
-function cleanDisplayTitle(title) {
-  return String(title ?? 'Suggestion')
-    .replace(/^\s*(?:Admin|Project|Weather|WHOOP|Event|Schedule|Due Soon|Overdue|Review|Dining(?:\s+(?:Lunch|Dinner))?)\s*:\s*/i, '')
+function cleanDiningHallName(value) {
+  return String(value ?? '').replace(/-/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function cleanDisplayTitle(suggestion) {
+  const title = String(suggestion.title ?? 'Suggestion')
+  const searchText = getSuggestionSearchText(suggestion)
+  const categoryTag = getCategoryTag(suggestion)
+  const sourcePayload = suggestion.sourcePayload ?? {}
+
+  if (categoryTag === 'Schedule' && /^Schedule:\s*Today$/i.test(title)) {
+    return 'Open focus block'
+  }
+
+  if (categoryTag === 'Dining') {
+    const meal = sourcePayload.meal || (searchText.includes('dinner') ? 'dinner' : 'lunch')
+    const hall = cleanDiningHallName(
+      sourcePayload.halls?.[0]?.hall ||
+        title.replace(/^Dining\s*(?:Lunch|Dinner)?:?/i, '').replace(/Main options/i, ''),
+    )
+    return [hall || 'Dining', String(meal).toLowerCase()].join(' ').trim()
+  }
+
+  if (categoryTag === 'Health' && searchText.includes('workout logged')) {
+    return 'Training already covered today'
+  }
+
+  if (/^Waiting On:\s*\d+/i.test(title) || /^Waiting on\d+/i.test(title)) {
+    return 'Waiting items'
+  }
+
+  return title
+    .replace(/^\s*(?:Admin|Project|Weather|WHOOP|Event|Schedule|Due Soon|Overdue|Review|Stale Task|Dining(?:\s+(?:Lunch|Dinner))?)\s*:\s*/i, '')
     .replace(/^Waiting On:\s*/i, 'Waiting on')
+    .replace(/^Waiting on(\d+)/i, 'Waiting on $1')
     .replace(/\s+/g, ' ')
     .trim() || 'Suggestion'
 }
@@ -322,8 +345,30 @@ function formatRelativeDue(value, source) {
 function getCompactSubtitle(suggestion) {
   const tags = getSuggestionTags(suggestion)
   const searchText = getSuggestionSearchText(suggestion)
-  const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
+  const categoryTag = getCategoryTag(suggestion)
+  const dueLabel = isTimeBoundSuggestion(suggestion) ? formatRelativeDue(suggestion.dueDate, suggestion.source) : ''
+  const sourcePayload = suggestion.sourcePayload ?? {}
   const parts = []
+
+  if (categoryTag === 'Exam') {
+    const location = sourcePayload.location || (searchText.includes('online') ? 'online' : searchText.includes('in person') ? 'in person' : '')
+    const course = sourcePayload.course || suggestion.evidenceFields?.find((field) => field?.label === 'Course')?.value
+    const dateLabel = formatDueDate(suggestion.dueDate)
+    return [tags[0] === 'Upcoming' ? dateLabel : '', course, location].filter(Boolean).join(' · ')
+  }
+
+  if (categoryTag === 'Weather') {
+    return stripSentencePunctuation(suggestion.summary || suggestion.short)
+      .replace(/^.+?:\s*/, '') || 'no schedule impact'
+  }
+
+  if (categoryTag === 'Dining') {
+    return 'Main options available'
+  }
+
+  if (categoryTag === 'Health' && tags.includes('Workout Logged')) {
+    return 'Workout logged today · recovery only'
+  }
 
   if (dueLabel) {
     parts.push(dueLabel)
@@ -333,7 +378,7 @@ function getCompactSubtitle(suggestion) {
     parts.push('waiting on reply')
   } else if (tags.includes('Submitted')) {
     parts.push('submitted')
-  } else if (tags.includes('Sync Failed')) {
+  } else if (tags.includes('Issue')) {
     parts.push('plan may be incomplete')
   } else if (tags.includes('Workout Logged')) {
     parts.push('recovery only')
@@ -503,14 +548,14 @@ function getInclusionReason(suggestion) {
 function getSuggestionGroupName(suggestion) {
   const searchText = getSuggestionSearchText(suggestion)
   const categoryTag = getCategoryTag(suggestion)
-  const stateTag = getStateTag(suggestion)
+  const stateTag = getStatusTag(suggestion)
   const urgency = getSafeUrgency(suggestion.urgency)
   const isContext =
     ['Weather', 'Dining', 'Event', 'Health'].includes(categoryTag) &&
-    !['Pinned', 'Due Today', 'Overdue', 'Sync Failed'].includes(stateTag) &&
+    !['Today', 'Overdue', 'Issue'].includes(stateTag) &&
     urgency < 4
   const needsReview =
-    ['Waiting', 'Stale', 'Blocked', 'Submitted', 'Sync Failed'].includes(stateTag) ||
+    ['Waiting', 'Stale', 'Blocked', 'Submitted', 'Issue', 'Needs Review'].includes(stateTag) ||
     searchText.includes('questionable') ||
     searchText.includes('source looks') ||
     searchText.includes('no project is marked')
@@ -525,8 +570,8 @@ function getSuggestionGroupName(suggestion) {
 
   if (
     urgency >= 4 ||
-    ['Schedule', 'Assignment', 'Exam', 'Project', 'Admin', 'Data Issue', 'Task'].includes(categoryTag) ||
-    ['Due Today', 'Due Tomorrow', 'Overdue', 'Pinned'].includes(stateTag)
+    ['Schedule', 'Assignment', 'Exam', 'Project', 'Admin', 'Data', 'Task'].includes(categoryTag) ||
+    ['Today', 'Tomorrow', 'Overdue', 'Focus Block'].includes(stateTag)
   ) {
     return 'Active'
   }
@@ -702,56 +747,20 @@ function SourceFooterText({ value }) {
 
 SourceFooterText.displayName = 'SourceFooterText'
 
-function getGroupSourceNames(group) {
-  const sourceNames = [
-    ...new Set(
-      group.suggestions
-        .map(getShortSourceName)
-        .filter(Boolean),
-    ),
-  ]
-
-  if (sourceNames.includes('WHOOP') && sourceNames.includes('Weather')) {
-    return [
-      'WHOOP',
-      'Weather',
-      ...sourceNames.filter((sourceName) => !['WHOOP', 'Weather'].includes(sourceName)),
-    ]
-  }
-
-  return sourceNames
-}
-
-function getGroupFreshnessLabel(group, fallbackTimestamp) {
-  const timestamps = group.suggestions
-    .map((suggestion) => suggestion.sourceMetadata?.lastRefreshedAt)
-    .filter(Boolean)
-    .map((timestamp) => new Date(timestamp).getTime())
-    .filter((timestamp) => !Number.isNaN(timestamp))
-
-  if (timestamps.length) {
-    return formatFreshnessLabel(new Date(Math.max(...timestamps)).toISOString())
-  }
-
-  return formatFreshnessLabel(fallbackTimestamp)
-}
-
-function getGroupSubtitle(group, fallbackTimestamp) {
-  const sourceLabel = getGroupSourceNames(group).slice(0, 3).join(' + ')
-  const freshnessLabel = getGroupFreshnessLabel(group, fallbackTimestamp)
+function getGroupSubtitle(group) {
   const healthLabel = getCompactHealthLabel(getGroupHealth(group))
-  const metadataParts = [sourceLabel, healthLabel, freshnessLabel].filter(Boolean)
+  const cardCount = `${group.suggestions.length} card${group.suggestions.length === 1 ? '' : 's'}`
+  const metadataParts = [cardCount, healthLabel].filter(Boolean)
 
-  return metadataParts.join(' \u00b7 ')
+  return metadataParts.join(' · ')
 }
 
 function SourceGroupHeader({
-  fallbackTimestamp,
   group,
   isCollapsed,
   onToggleCollapsed,
 }) {
-  const subtitle = getGroupSubtitle(group, fallbackTimestamp)
+  const subtitle = getGroupSubtitle(group)
   const ChevronIcon = commonIconMap.expand
 
   return (
@@ -1119,7 +1128,7 @@ function SuggestionCard({
     typeof onFeedbackClear === 'function'
   const feedbackLabel = feedbackEntry ? INSIGHT_FEEDBACK_LABELS[feedbackEntry.value] : ''
   const FeedbackSelectedIcon = commonIconMap.handled
-  const displayTitle = cleanDisplayTitle(suggestion.title)
+  const displayTitle = cleanDisplayTitle(suggestion)
   const compactSubtitle = getCompactSubtitle(suggestion)
   const sourceFreshness = getSourceFreshness(suggestion)
   const tags = getSuggestionTags(suggestion)
@@ -1208,7 +1217,7 @@ function SuggestionCard({
                     key={`${suggestion.id}-tag-${tag}`}
                     className={
                       index === 0
-                        ? `rounded-full px-1.5 py-0.5 font-semibold ${getUrgencyClasses(suggestion.urgency)}`
+                        ? `rounded-full px-1.5 py-0.5 font-semibold ${getStatusTagClasses(tag)}`
                         : 'rounded-full border border-white/8 bg-white/4 px-1.5 py-0.5 text-[color:var(--text-muted)]'
                     }
                   >
@@ -1756,7 +1765,6 @@ export default function SuggestionFeed({
                 return (
                   <section key={group.name} className="min-w-0 space-y-2">
                     <SourceGroupHeader
-                      fallbackTimestamp={lastRefreshedAt}
                       group={group}
                       isCollapsed={isCollapsed}
                       onToggleCollapsed={() => toggleGroupCollapsed(group.name)}

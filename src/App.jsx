@@ -677,6 +677,7 @@ function getGoogleSheetsStateFromSnapshot(snapshot) {
   return {
     status,
     tabs: status === 'live' ? snapshot?.tabs ?? {} : {},
+    tabErrors: snapshot?.tabErrors && typeof snapshot.tabErrors === 'object' ? snapshot.tabErrors : {},
     syncedAt: snapshot?.syncedAt ?? new Date().toISOString(),
     error: status === 'error' ? snapshot?.message || 'Unable to load Google Sheets data.' : '',
     message: snapshot?.message ?? '',
@@ -1723,6 +1724,7 @@ function App() {
       : {
           status: 'idle',
           tabs: {},
+          tabErrors: {},
           syncedAt: null,
           error: '',
           message: '',
@@ -1937,6 +1939,9 @@ function App() {
       googleSheetsState.status === 'error'
         ? { source: 'Google Sheets', message: googleSheetsState.message || googleSheetsState.error || 'Assignments failed to load.' }
         : null,
+      googleSheetsState.tabErrors?.exams
+        ? { source: 'Google Sheets Exams', message: googleSheetsState.tabErrors.exams }
+        : null,
       googleCalendarState.status === 'error'
         ? { source: 'Google Calendar', message: googleCalendarState.message || googleCalendarState.error || 'Calendar failed to load.' }
         : null,
@@ -1953,6 +1958,7 @@ function App() {
     googleSheetsState.error,
     googleSheetsState.message,
     googleSheetsState.status,
+    googleSheetsState.tabErrors,
     now,
     todoistState.error,
     todoistState.message,
@@ -1979,6 +1985,7 @@ function App() {
     const tabs = googleSheetsState.tabs ?? {}
     const tabCounts = {
       assignments: tabs.assignments?.length ?? 0,
+      exams: tabs.exams?.length ?? 0,
       topics: tabs.topics?.length ?? 0,
       projects: tabs.projects?.length ?? 0,
       applications: tabs.applications?.length ?? 0,

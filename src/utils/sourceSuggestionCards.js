@@ -203,6 +203,32 @@ function parseSheetDate(value) {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
+function parseSheetDateOnly(value) {
+  if (!value) {
+    return null
+  }
+
+  const normalizedValue = String(value).trim()
+  const isoDateParts = normalizedValue.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+
+  if (isoDateParts) {
+    const date = new Date(Number(isoDateParts[1]), Number(isoDateParts[2]) - 1, Number(isoDateParts[3]))
+    return Number.isNaN(date.getTime()) ? null : date
+  }
+
+  const slashDateParts = normalizedValue.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/)
+
+  if (!slashDateParts) {
+    return null
+  }
+
+  const year =
+    slashDateParts[3].length === 2 ? Number(`20${slashDateParts[3]}`) : Number(slashDateParts[3])
+  const date = new Date(year, Number(slashDateParts[1]) - 1, Number(slashDateParts[2]))
+
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
 function getDaysUntil(date, now) {
   if (!date) {
     return null
@@ -514,6 +540,254 @@ function buildSheetMetadata({
   }, now)
 }
 
+function splitListLikeValue(value) {
+  if (Array.isArray(value)) {
+    return value.flatMap(splitListLikeValue)
+  }
+
+  const text = cleanText(value)
+
+  if (!text) {
+    return []
+  }
+
+  return [...new Set(
+    text
+      .replace(/^\[|\]$/g, '')
+      .split(/[,;\n|]+/)
+      .map((item) => cleanText(item.replace(/^["']|["']$/g, ''), 80))
+      .filter(Boolean),
+  )]
+}
+
+function normalizeExamStatus(status) {
+  const normalizedStatus = String(status ?? '').trim().toLowerCase()
+
+  if (['not started', 'not-started', 'todo', 'to do'].includes(normalizedStatus)) {
+    return 'not_started'
+  }
+
+  if (['studying', 'study', 'in progress', 'reviewing'].includes(normalizedStatus)) {
+    return 'studying'
+  }
+
+  if (['ready', 'prepared'].includes(normalizedStatus)) {
+    return 'ready'
+  }
+
+  if (['completed', 'complete', 'done'].includes(normalizedStatus)) {
+    return 'completed'
+  }
+
+  return ''
+}
+
+function getExamTimingLabel(daysUntilExam) {
+  if (daysUntilExam === null) {
+    return 'Needs Review'
+  }
+
+  if (daysUntilExam < 0) {
+    return 'Needs Review'
+  }
+
+  if (daysUntilExam === 0) {
+    return 'Today'
+  }
+
+  if (daysUntilExam === 1) {
+    return 'Tomorrow'
+  }
+
+  return 'Upcoming'
+}
+
+function getExamStatusText(exam) {
+  if (exam.daysUntilExam === 0) {
+    return 'Exam is today.'
+  }
+
+  if (exam.daysUntilExam === 1) {
+    return 'Exam is tomorrow.'
+  }
+
+  if (exam.daysUntilExam > 1 && exam.dateObject) {
+    return `Exam is on ${formatDate(exam.dateObject)}.`
+  }
+
+  if (exam.daysUntilExam < 0) {
+    return 'Exam date has passed but status is not completed.'
+  }
+
+  return 'Exam needs review.'
+}
+
+function getExamNextStep(status) {
+  if (status === 'not_started') {
+    return 'Schedule a review block.'
+  }
+
+  if (status === 'studying') {
+    return 'Continue review on the listed topics.'
+  }
+
+  if (status === 'ready') {
+    return 'Keep visible and do a short final check.'
+  }
+
+  return 'Fix the missing exam fields.'
+}
+
+function isHighPriorityExam(exam) {
+  return exam.priority >= 3 || String(exam.priorityRaw ?? '').toLowerCase() === 'high'
+}
+
+function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
+  return exams
+    .map((exam) => {
+      const dateObject = parseSheetDateOnly(exam.date)
+      const daysUntilExam = dateObject ? getDaysUntil(dateObject, now) : null
+      const status = normalizeExamStatus(exam.status)
+      const completed = status === 'completed'
+      const missingFields = [
+        exam.title ? '' : 'missing title',
+        exam.course ? '' : 'missing course',
+        exam.type ? '' : 'missing type',
+        exam.date ? '' : 'missing date',
+        exam.status ? '' : 'missing status',
+      ].filter(Boolean)
+      const invalidDate = Boolean(exam.date) && !dateObject
+      const unclearStatus = Boolean(exam.status) && !status
+      const needsReview =
+        missingFields.length > 0 ||
+        invalidDate ||
+        unclearStatus ||
+        (typeof daysUntilExam === 'number' && daysUntilExam < 0 && !completed)
+
+      return {
+        ...exam,
+        dateObject,
+        daysUntilExam,
+        statusKey: status,
+        completed,
+        needsReview,
+        reviewReasons: [
+          ...missingFields,
+          invalidDate ? 'invalid date' : '',
+          unclearStatus ? 'unclear status' : '',
+          typeof daysUntilExam === 'number' && daysUntilExam < 0 && !completed ? 'past exam not completed' : '',
+        ].filter(Boolean),
+        priority: getPriorityValue(exam),
+        priorityRaw: exam.priority,
+        topicsList: splitListLikeValue(exam.topics),
+      }
+    })
+    .filter((exam) => !exam.completed)
+    .filter((exam) => {
+      if (exam.needsReview) {
+        return true
+      }
+
+      if (exam.daysUntilExam === 0 || exam.daysUntilExam === 1) {
+        return true
+      }
+
+      if (isHighPriorityExam(exam) && exam.daysUntilExam !== null && exam.daysUntilExam >= 0 && exam.daysUntilExam <= 7) {
+        return true
+      }
+
+      return exam.daysUntilExam !== null && exam.daysUntilExam > 1
+    })
+    .sort((left, right) => {
+      if (Number(right.needsReview) !== Number(left.needsReview)) {
+        return Number(right.needsReview) - Number(left.needsReview)
+      }
+
+      return (left.daysUntilExam ?? 999) - (right.daysUntilExam ?? 999)
+    })
+    .slice(0, 4)
+    .map((exam) => {
+      const title = exam.title ? cleanText(exam.title, 64) : 'Untitled exam'
+      const timingLabel = getExamTimingLabel(exam.daysUntilExam)
+      const location = cleanText(exam.location).toLowerCase()
+      const locationLabel = location.includes('online')
+        ? 'online'
+        : location.includes('person') || location.includes('in-person')
+          ? 'in person'
+          : ''
+      const dateLabel = exam.dateObject ? formatDate(exam.dateObject) : ''
+      const subtitle = exam.needsReview
+        ? exam.reviewReasons.join(', ')
+        : [exam.daysUntilExam > 1 ? dateLabel : '', exam.course, locationLabel].filter(Boolean).join(' / ')
+      const whyShown = exam.needsReview
+        ? exam.reviewReasons.join(', ')
+        : [
+            exam.daysUntilExam === 0 ? 'exam today' : '',
+            exam.daysUntilExam === 1 ? 'exam tomorrow' : '',
+            isHighPriorityExam(exam) && exam.daysUntilExam <= 7 ? 'high priority within 7 days' : '',
+            exam.daysUntilExam > 1 ? 'future exam context' : '',
+          ].filter(Boolean).join(', ')
+      const evidenceFields = [
+        exam.course ? { label: 'Course', value: exam.course } : null,
+        exam.type ? { label: 'Type', value: exam.type } : null,
+        exam.dateObject ? { label: 'Date', value: formatDate(exam.dateObject) } : null,
+        locationLabel ? { label: 'Location', value: locationLabel } : null,
+        exam.status ? { label: 'Status', value: exam.status } : null,
+        exam.priority ? { label: 'Priority', value: exam.priority } : null,
+      ].filter(Boolean)
+
+      return buildCard({
+        id: `sheets-exam-${exam.id}`,
+        category: 'Exam',
+        decisionLabel: timingLabel,
+        tone: 'Exam',
+        urgency: exam.needsReview ? 2 : exam.daysUntilExam <= 1 ? 4 : isHighPriorityExam(exam) && exam.daysUntilExam <= 7 ? 3 : 1,
+        title,
+        summary: subtitle || 'Exam needs review.',
+        detailSections: [
+          { title: 'Status', items: [getExamStatusText(exam)] },
+          {
+            title: 'Last step',
+            items: [
+              exam.topicsList.length ? `Topics: ${exam.topicsList.join(', ')}` : '',
+              exam.notes ? `Notes: ${cleanText(exam.notes, 140)}` : '',
+            ].filter(Boolean).length
+              ? [
+                  exam.topicsList.length ? `Topics: ${exam.topicsList.join(', ')}` : '',
+                  exam.notes ? `Notes: ${cleanText(exam.notes, 140)}` : '',
+                ].filter(Boolean)
+              : ['No study detail recorded.'],
+          },
+          { title: 'Next step', items: [getExamNextStep(exam.statusKey)] },
+          { title: 'Why shown', items: [whyShown || 'Exam row needs review.'] },
+          { title: 'Source', items: ['Google Sheets Exams tab'] },
+        ],
+        actionLabel: exam.needsReview ? 'Review exam row' : 'Review exam plan',
+        source: 'Google Sheets',
+        sourceStatus,
+        estimatedTime: subtitle,
+        dueDate: exam.dateObject?.toISOString() ?? null,
+        createdAt,
+        inclusionReason: whyShown || 'Exam row needs review.',
+        evidenceFields,
+        sourceMetadata: buildSheetMetadata({
+          sourceDetail: 'Exams',
+          groupName: 'Exams',
+          inclusionReason: whyShown || 'Exam row needs review.',
+          evidenceFields,
+          options: metadataOptions,
+        }, now),
+        sourcePayload: {
+          dateOnly: exam.date,
+          course: exam.course,
+          location: locationLabel,
+          topics: exam.topicsList,
+          needsReview: exam.needsReview,
+        },
+      })
+    })
+}
+
 function buildDetailText(sections) {
   return sections
     .map((section) => {
@@ -740,7 +1014,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
         category: 'Todoist',
         tone: 'Waiting on',
         urgency: Math.max(...waitingTasks.map(getWaitingTaskUrgency)),
-        title: `Waiting On: ${waitingTasks.length} item${waitingTasks.length === 1 ? '' : 's'}`,
+        title: 'Waiting items',
         summary: `You are waiting on ${waitingTasks.length} blocked item${waitingTasks.length === 1 ? '' : 's'}. Follow up only if one has been waiting too long.`,
         detailSections: [
           {
@@ -838,7 +1112,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
       category: task.isOverdue ? 'Urgent' : inferTodoistCategory(task),
       tone: 'Todoist signal',
       urgency: task.isOverdue || task.isHighPriority ? 3 : task.isDueSoon ? 2 : 1,
-      title: `${titlePrefix}: ${task.content}`,
+      title: task.content,
       summary: `${cleanText(task.content, 80)} is flagged for ${whyFlagged}.`,
       detailSections: [
         { title: 'Why flagged', items: [whyFlagged] },
@@ -914,20 +1188,29 @@ export function buildDataIssueSuggestionCards(failures = [], now = new Date()) {
   }
 
   const createdAt = new Date().toISOString()
-  const affectsAssignments = normalizedFailures.some((failure) =>
-    /google sheets|assignments|sheets/i.test(`${failure.source} ${failure.message}`),
+  const affectsExams = normalizedFailures.some((failure) =>
+    /exams?/i.test(`${failure.source} ${failure.message}`),
   )
-  const title = affectsAssignments ? 'Assignments did not load' : `${normalizedFailures[0].source || 'Source'} did not load`
+  const affectsAssignments = normalizedFailures.some((failure) =>
+    !affectsExams && /google sheets|assignments|sheets/i.test(`${failure.source} ${failure.message}`),
+  )
+  const title = affectsExams
+    ? 'Exams did not load'
+    : affectsAssignments
+      ? 'Assignments did not load'
+      : `${normalizedFailures[0].source || 'Source'} did not load`
   const summary = affectsAssignments
     ? "Today's plan may be missing deadlines"
+    : affectsExams
+      ? 'Exam notifications may be incomplete'
     : 'Source data failed to refresh'
   const sourceNames = normalizedFailures.map((failure) => failure.source).filter(Boolean)
 
   return [
     buildCard({
       id: `data-issue-${createdAt.slice(0, 10)}-${sourceNames.join('-').toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'source'}`,
-      category: 'Data Issue',
-      decisionLabel: 'Sync Failed',
+      category: 'Data',
+      decisionLabel: 'Issue',
       tone: 'Data issue',
       urgency: affectsAssignments ? 5 : 4,
       title,
@@ -979,6 +1262,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
   const cards = []
   const assignments = Array.isArray(tabs.assignments) ? tabs.assignments : []
   const topics = Array.isArray(tabs.topics) ? tabs.topics : []
+  const exams = Array.isArray(tabs.exams) ? tabs.exams : []
   const projects = Array.isArray(tabs.projects) ? tabs.projects : []
   const adminItems = Array.isArray(tabs.admin) ? tabs.admin : []
   const applications = Array.isArray(tabs.applications) ? tabs.applications : []
@@ -1069,16 +1353,20 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     )
   }
 
-  const assignmentCandidates = assignments
+  cards.push(...buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt))
+
+  const openAssignments = assignments
     .filter((assignment) => assignment.assignment && isOpenSheetStatus(assignment.status))
     .map((assignment) => {
       const dueDate = parseSheetDate(assignment.dueDate)
       const daysUntilDue = getDaysUntil(dueDate, now)
       const priority = getPriorityValue(assignment)
       const estimatedText = `${assignment.estimatedTimeCommitment} ${assignment.timeLeft}`.toLowerCase()
+      const assignmentSearchText = `${assignment.assignment} ${assignment.type} ${assignment.notes}`.toLowerCase()
       const hasHighWorkload =
         /\b([4-9]|1\d)\s*(h|hr|hrs|hour|hours)\b/.test(estimatedText) ||
         estimatedText.includes('high')
+      const looksLikeExam = /\b(quiz|exam|test|midterm|final|assessment)\b/.test(assignmentSearchText)
 
       return {
         ...assignment,
@@ -1086,8 +1374,10 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         daysUntilDue,
         priority,
         hasHighWorkload,
+        looksLikeExam,
       }
     })
+  const signalAssignments = openAssignments
     .filter(
       (assignment) =>
         (assignment.daysUntilDue !== null && assignment.daysUntilDue <= 7) ||
@@ -1102,6 +1392,11 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       return right.priority - left.priority
     })
     .slice(0, 2)
+  const assignmentCandidates = signalAssignments.length
+    ? signalAssignments
+    : openAssignments
+        .sort((left, right) => (left.daysUntilDue ?? 99) - (right.daysUntilDue ?? 99))
+        .slice(0, 2)
 
   for (const assignment of assignmentCandidates) {
     const isOverdue = assignment.daysUntilDue !== null && assignment.daysUntilDue < 0
@@ -1127,15 +1422,15 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     cards.push(
       buildCard({
         id: `sheets-assignment-${assignment.id}`,
-        category: isOverdue ? 'Urgent' : 'School',
+        category: assignment.looksLikeExam ? 'Exam' : 'Assignment',
         tone: 'Sheets deadline',
         urgency: isOverdue || assignment.daysUntilDue <= 1 || assignment.priority >= 3 ? 3 : 2,
-        title: `${isOverdue ? 'Overdue' : 'Due Soon'}: ${assignment.assignment}`,
+        title: assignment.assignment,
         summary: `${cleanText(assignment.assignment, 72)} is ${whyFlagged}.`,
         detailSections: [
-          { title: 'Why flagged', items: [whyFlagged] },
+          { title: 'Status', items: [whyFlagged || 'Assignment row is open.'] },
           {
-            title: 'Key details',
+            title: 'Last step',
             items: [
               assignment.course ? `Course: ${assignment.course}` : '',
               assignment.type ? `Type: ${assignment.type}` : '',
@@ -1147,7 +1442,8 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
               `Priority: ${assignment.priority}`,
             ],
           },
-          { title: 'Suggested action', items: ['Plan the smallest useful work block.'] },
+          { title: 'Next step', items: ['Plan the smallest useful work block.'] },
+          { title: 'Why shown', items: [whyFlagged || 'Assignment row exists and is open.'] },
           { title: 'Source', items: ['Google Sheets Assignments tab'] },
         ],
         actionLabel: 'Plan the assignment',
@@ -1705,7 +2001,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       category: 'Calendar',
       tone: 'Schedule',
       urgency: timedEventsToday.length >= 4 ? 3 : 2,
-      title: 'Schedule: Today',
+      title: 'Open focus block',
       summary: summaryText,
       detailSections: [
         { title: 'Why flagged', items: ['Today schedule context shapes the useful source feed.'] },
@@ -1728,8 +2024,8 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       actionLabel: 'Review schedule',
       source: 'Google Calendar',
       sourceStatus,
-      estimatedTime: bestFreeBlock ? `${Math.min(bestFreeBlock.durationMinutes, 120)} min usable` : 'Today',
-      dueDate: now.toISOString(),
+      estimatedTime: bestFreeBlock ? `${Math.min(bestFreeBlock.durationMinutes, 120)} min available today` : 'Today',
+      dueDate: null,
       createdAt,
       sourceUrl: calendarSourceUrl,
       inclusionReason,
@@ -1785,8 +2081,8 @@ export function buildWeatherSuggestionCards(snapshot, now) {
       category: 'Weather',
       tone: 'Weather context',
       urgency: getWeatherUrgency(weather),
-      title: `Weather: ${weather.condition}`,
-      summary: `${weather.location}: ${weather.temperature} deg, high ${weather.high} deg / low ${weather.low} deg.`,
+      title: weather.location ? `${weather.condition} in ${weather.location}` : `${weather.condition}`,
+      summary: `${weather.temperature} deg · no schedule impact`,
       detailSections: [
         { title: 'Why flagged', items: [inclusionReason] },
         {
@@ -1805,8 +2101,8 @@ export function buildWeatherSuggestionCards(snapshot, now) {
       actionLabel: 'Review weather',
       source: 'Weather',
       sourceStatus: snapshot.isCached ? 'Cached live weather' : 'Live weather',
-      estimatedTime: 'Today',
-      dueDate: now.toISOString(),
+      estimatedTime: 'Weather',
+      dueDate: null,
       createdAt,
       inclusionReason,
       evidenceFields,
@@ -1879,14 +2175,12 @@ function getWhoopCandidateCards(snapshot, createdAt) {
   const energyLabels = Array.isArray(snapshot.energy?.planningLabels) ? snapshot.energy.planningLabels : []
 
   if (snapshot.workouts?.loggedToday) {
-    const workoutName = cleanText(latestWorkoutToday?.sportName || 'Workout', 60)
-
     candidates.push({
       id: `whoop-workout-today-${createdAt.slice(0, 10)}`,
       priority: 48,
       urgency: 2,
-      title: 'WHOOP: Workout logged today',
-      summary: `${workoutName} already logged today. Use training suggestions accordingly.`,
+      title: 'Training already covered today',
+      summary: 'Workout logged today · recovery only',
       action: 'Treat extra training as optional recovery, mobility, walking, or rest unless you explicitly want more training.',
       details: [
         latestWorkoutToday?.durationMinutes ? `${latestWorkoutToday.durationMinutes} min` : '',
@@ -2068,8 +2362,8 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
       actionLabel: 'Plan intensity',
       source: 'WHOOP',
       sourceStatus: getSourceStatus(snapshot.status, 'Live read-only sync'),
-      estimatedTime: snapshot.readiness?.label || 'Readiness',
-      dueDate: now.toISOString(),
+      estimatedTime: candidate.id.includes('workout-today') ? 'Workout logged today · recovery only' : snapshot.readiness?.label || 'Readiness',
+      dueDate: null,
       createdAt,
       inclusionReason,
       evidenceFields,
@@ -2726,8 +3020,8 @@ function buildDiningMealCard(targetMeal, todayMeals, sourceStatus, createdAt, op
     category: 'Food',
     tone: 'Dining menu',
     urgency: 1,
-    title: `Dining ${targetMeal}: Main options`,
-    summary: `${targetMeal} menus parsed for today across ${hallNames}.`,
+    title: `${hallSummaries[0].hall} ${targetMeal.toLowerCase()}`,
+    summary: 'Main options available.',
     detailSections: [
       { title: 'Why flagged', items: [inclusionReason] },
       ...hallSummaries.map((hall) => ({
@@ -2742,8 +3036,8 @@ function buildDiningMealCard(targetMeal, todayMeals, sourceStatus, createdAt, op
     actionLabel: 'Review menu',
     source: 'Brown Dining',
     sourceStatus,
-    estimatedTime: targetMeal,
-    dueDate: new Date(createdAt).toISOString(),
+    estimatedTime: 'Main options available',
+    dueDate: null,
     createdAt,
     inclusionReason,
     evidenceFields,
