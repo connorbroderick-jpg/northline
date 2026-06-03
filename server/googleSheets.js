@@ -209,6 +209,102 @@ function normalizePriority(value) {
   return null
 }
 
+function normalizePriorityLabel(value) {
+  const loweredValue = normalizeCell(value).toLowerCase()
+
+  if (['urgent', 'critical', 'high'].includes(loweredValue)) {
+    return 'high'
+  }
+
+  if (['medium', 'normal'].includes(loweredValue)) {
+    return 'medium'
+  }
+
+  if (['low'].includes(loweredValue)) {
+    return 'low'
+  }
+
+  return loweredValue
+}
+
+function normalizeExamStatus(value) {
+  const loweredValue = normalizeCell(value).toLowerCase().replace(/[_-]+/g, ' ')
+
+  if (['not started', 'todo', 'to do'].includes(loweredValue)) {
+    return 'not_started'
+  }
+
+  if (['studying', 'study', 'in progress', 'reviewing'].includes(loweredValue)) {
+    return 'studying'
+  }
+
+  if (['ready', 'prepared'].includes(loweredValue)) {
+    return 'ready'
+  }
+
+  if (['completed', 'complete', 'done'].includes(loweredValue)) {
+    return 'completed'
+  }
+
+  return loweredValue
+}
+
+function normalizeExamLocation(value) {
+  const loweredValue = normalizeCell(value).toLowerCase().replace(/[_-]+/g, ' ')
+
+  if (loweredValue.includes('online')) {
+    return 'online'
+  }
+
+  if (loweredValue.includes('in person') || loweredValue.includes('person')) {
+    return 'in person'
+  }
+
+  return loweredValue
+}
+
+function formatDateOnly(year, month, day) {
+  const date = new Date(year, month - 1, day)
+
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return ''
+  }
+
+  return [
+    String(year).padStart(4, '0'),
+    String(month).padStart(2, '0'),
+    String(day).padStart(2, '0'),
+  ].join('-')
+}
+
+function normalizeExamDateOnly(value) {
+  const normalizedValue = normalizeCell(value)
+
+  if (!normalizedValue) {
+    return ''
+  }
+
+  const isoParts = normalizedValue.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/)
+
+  if (isoParts) {
+    return formatDateOnly(Number(isoParts[1]), Number(isoParts[2]), Number(isoParts[3])) || normalizedValue
+  }
+
+  const slashParts = normalizedValue.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)?$/i)
+
+  if (slashParts) {
+    const year = slashParts[3].length === 2 ? Number(`20${slashParts[3]}`) : Number(slashParts[3])
+    return formatDateOnly(year, Number(slashParts[1]), Number(slashParts[2])) || normalizedValue
+  }
+
+  return normalizedValue
+}
+
 function buildHeaderIndexByColumn(headerRow, definition) {
   if (!Array.isArray(headerRow) || headerRow.length === 0) {
     return null
@@ -235,6 +331,36 @@ function getRowValue(row, columnName, fallbackIndex, headerIndexByColumn) {
   return row[headerIndex ?? fallbackIndex]
 }
 
+function normalizeRowCell(value, columnName, definition) {
+  const normalizedValue = normalizeCell(value)
+
+  if (definition.key !== 'exams') {
+    return columnName === 'obsidian' ? normalizeCheckbox(value) : normalizedValue
+  }
+
+  if (columnName === 'status') {
+    return normalizeExamStatus(value)
+  }
+
+  if (columnName === 'priority') {
+    return normalizePriorityLabel(value)
+  }
+
+  if (columnName === 'location') {
+    return normalizeExamLocation(value)
+  }
+
+  if (columnName === 'date') {
+    return normalizeExamDateOnly(value)
+  }
+
+  if (columnName === 'type') {
+    return normalizedValue.toLowerCase()
+  }
+
+  return normalizedValue
+}
+
 function normalizeRow(row, definition, rowIndex, headerIndexByColumn = null) {
   const priorityColumnIndex = definition.columns.findIndex((columnName) =>
     columnName.toLowerCase().includes('priority'),
@@ -244,8 +370,7 @@ function normalizeRow(row, definition, rowIndex, headerIndexByColumn = null) {
   return definition.columns.reduce(
     (normalizedRow, columnName, columnIndex) => {
       const value = getRowValue(row, columnName, columnIndex, headerIndexByColumn)
-      normalizedRow[columnName] =
-        columnName === 'obsidian' ? normalizeCheckbox(value) : normalizeCell(value)
+      normalizedRow[columnName] = normalizeRowCell(value, columnName, definition)
       return normalizedRow
     },
     {
@@ -469,7 +594,10 @@ async function fetchValueRanges(spreadsheetId, accessToken, definitions, options
   })
 
   if (!response.ok) {
-    throw new Error(`Google Sheets request failed with ${response.status}`)
+    const errorBody = await response.text().catch(() => '')
+    throw new Error(
+      `Google Sheets request failed with ${response.status}${errorBody ? `: ${errorBody}` : ''}`,
+    )
   }
 
   const payload = await response.json()
@@ -480,10 +608,36 @@ async function fetchValueRanges(spreadsheetId, accessToken, definitions, options
     const valueRange = valueRanges[index]
     normalizedTabs[definition.key] = normalizeValueRange(valueRange, definition)
     diagnostics[definition.key] = getValueRangeDiagnostics(valueRange)
+
+    if (definition.key === 'exams' && process.env.NODE_ENV !== 'production') {
+      console.debug('Northline Google Sheets Exams range loaded.', {
+        requested: true,
+        range: definition.range,
+        rawExamRowCount: diagnostics[definition.key].rawDataRowCount,
+        parsedExamCount: normalizedTabs[definition.key].length,
+      })
+    }
+
     return normalizedTabs
   }, {})
 
   return options.includeDiagnostics ? { tabs, diagnostics } : tabs
+}
+
+function isMissingOptionalSheetError(error, definition) {
+  if (!(error instanceof Error)) {
+    return false
+  }
+
+  const message = error.message.toLowerCase()
+  const range = String(definition.range ?? '').toLowerCase()
+  const tabName = String(definition.tabName ?? '').toLowerCase()
+
+  return (
+    message.includes('unable to parse range') ||
+    message.includes(range) ||
+    (message.includes(tabName) && (message.includes('not found') || message.includes('cannot find')))
+  )
 }
 
 async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
@@ -493,11 +647,10 @@ async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
     ...(await fetchValueRanges(spreadsheetId, accessToken, SHEET_DEFINITIONS)),
   }
   const tabErrors = {}
-  const availableOptionalDefinitions = OPTIONAL_SHEET_DEFINITIONS.filter((definition) =>
-    tabNames.has(normalizeTabName(definition.tabName)),
-  )
 
-  for (const definition of availableOptionalDefinitions) {
+  for (const definition of OPTIONAL_SHEET_DEFINITIONS) {
+    const tabExists = tabNames.has(normalizeTabName(definition.tabName))
+
     try {
       const { tabs: optionalTabs, diagnostics } = await fetchValueRanges(
         spreadsheetId,
@@ -512,15 +665,33 @@ async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
         !tabs[definition.key].length
       ) {
         tabErrors[definition.key] = `${definition.tabName} tab returned rows, but no exam rows could be parsed.`
+        if (process.env.NODE_ENV !== 'production') {
+          console.warn('Northline Google Sheets Exams rows were returned but none parsed.', {
+            rawExamRowCount: diagnostics[definition.key].rawDataRowCount,
+            parsedExamCount: tabs[definition.key].length,
+            range: definition.range,
+          })
+        }
       }
     } catch (error) {
       tabs[definition.key] = []
+      if (!tabExists && isMissingOptionalSheetError(error, definition)) {
+        continue
+      }
+
       tabErrors[definition.key] =
         error instanceof Error ? error.message : `Unable to load ${definition.tabName}.`
     }
   }
 
   return { tabs, tabErrors }
+}
+
+function ensureKnownTabs(tabs) {
+  return {
+    ...buildEmptyTabs(),
+    ...(tabs && typeof tabs === 'object' ? tabs : {}),
+  }
 }
 
 export async function getGoogleSheetsSnapshot() {
@@ -550,7 +721,7 @@ export async function getGoogleSheetsSnapshot() {
 
     return {
       mode: 'live',
-      tabs,
+      tabs: ensureKnownTabs(tabs),
       tabErrors,
       syncedAt: new Date().toISOString(),
     }

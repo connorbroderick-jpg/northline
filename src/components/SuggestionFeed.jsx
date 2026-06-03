@@ -913,13 +913,25 @@ function getExamTemplate(suggestion, base) {
   const course = cleanDisplayText(payload.course || getEvidenceValue(suggestion, 'Course'))
   const location = cleanDisplayText(payload.location || getEvidenceValue(suggestion, 'Location'))
   const dateLabel = formatDueDate(suggestion.dueDate)
+  const statusItem = getDetailItemsByTitle(suggestion, /^(status|state)$/i)[0]
+  const lastStepItem = getDetailItemsByTitle(suggestion, /^(last step|key details|details)$/i)[0]
+  const nextStepItem = getDetailItemsByTitle(suggestion, /^(next step|suggested action|action)$/i)[0]
+  const whyShownItem = getDetailItemsByTitle(suggestion, /^(why shown|why flagged|why)$/i)[0]
 
   return {
     ...base,
     visibleTags: [stateTag, 'Exam'],
     title: cleanDisplayTitle(suggestion),
     subtitle: joinDisplayParts([stateTag === 'Upcoming' ? dateLabel : '', course, location]),
-    section: stateTag === 'Needs Review' ? 'Needs Review' : ['Today', 'Tomorrow'].includes(stateTag) ? 'Active' : 'Context',
+    status: statusItem || base.status,
+    lastStep: lastStepItem || 'No study detail recorded.',
+    nextStep: nextStepItem || base.nextStep,
+    whyShown: whyShownItem || 'Exam timing, priority, or missing data.',
+    section: stateTag === 'Needs Review'
+      ? 'Needs Review'
+      : ['Today', 'Tomorrow'].includes(stateTag) || payload.highPriorityWithin7
+        ? 'Active'
+        : 'Context',
   }
 }
 
@@ -1657,8 +1669,8 @@ function SuggestionCard({
       tabIndex={0}
       aria-expanded={expanded}
     >
-      <div className={`flex min-w-0 gap-3 ${expanded ? 'items-start' : 'items-center'}`}>
-        <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-[16px] border border-white/8 bg-white/5 text-[color:var(--icon-primary)] ${expanded ? 'mt-0.5' : ''}`}>
+      <div className="flex min-w-0 items-center gap-3">
+        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[16px] border border-white/8 bg-white/5 text-[color:var(--icon-primary)]">
           {createElement(CategoryIcon, { className: 'h-5 w-5', strokeWidth: 1.8 })}
         </div>
 
@@ -1681,9 +1693,7 @@ function SuggestionCard({
               </div>
 
               <h3
-                className={`mt-1 text-[15px] font-semibold tracking-[-0.02em] text-[color:var(--text-primary)] ${
-                  expanded ? 'whitespace-normal break-words' : 'truncate'
-                }`}
+                className="mt-1 truncate text-[15px] font-semibold tracking-[-0.02em] text-[color:var(--text-primary)]"
               >
                 {displayTitle}
               </h3>
@@ -1737,68 +1747,70 @@ function SuggestionCard({
               </button>
             </div>
           </div>
+        </div>
+      </div>
 
-          {isActionMenuOpen ? (
-            <CardActionMenu
-              feedbackEntry={feedbackEntry}
-              onClose={() => setIsActionMenuOpen(false)}
-              onFeedbackChange={onFeedbackChange}
-              onFeedbackClear={onFeedbackClear}
-              onSnooze={onSnooze}
-              showFeedbackControls={canShowFeedbackControls}
-              suggestion={suggestion}
+      {isActionMenuOpen ? (
+        <div className="mt-2.5 ml-14 min-w-0 max-w-full">
+          <CardActionMenu
+            feedbackEntry={feedbackEntry}
+            onClose={() => setIsActionMenuOpen(false)}
+            onFeedbackChange={onFeedbackChange}
+            onFeedbackClear={onFeedbackClear}
+            onSnooze={onSnooze}
+            showFeedbackControls={canShowFeedbackControls}
+            suggestion={suggestion}
+          />
+        </div>
+      ) : null}
+
+      {expanded ? (
+        <div className="mt-2.5 ml-14 min-w-0 max-w-full border-t border-white/8 pt-2.5">
+          {expandedSections.map((section) => (
+            <DetailSection
+              key={`${suggestion.id}-detail-${section.title}`}
+              section={section}
             />
+          ))}
+          {sourceUrl ? (
+            <div
+              className="mt-3 flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 border-t border-white/8 pt-2.5 text-[11px] leading-4 text-[color:var(--text-soft)] [overflow-wrap:anywhere]"
+              data-no-card-toggle={sourceUrl ? true : undefined}
+            >
+              <a
+                href={sourceUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 text-[color:var(--icon-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--icon-primary)]"
+                aria-label={`Open source for ${suggestion.title}`}
+                title="Open source"
+                data-no-card-toggle
+              >
+                {createElement(SourceIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
+                <span className="sr-only">Open source</span>
+              </a>
+            </div>
           ) : null}
-
-          {expanded ? (
-            <div className="mt-2.5 min-w-0 max-w-full border-t border-white/8 pt-2.5">
-              {expandedSections.map((section) => (
-                <DetailSection
-                  key={`${suggestion.id}-detail-${section.title}`}
-                  section={section}
-                />
-              ))}
-              {sourceUrl ? (
-                <div
-                  className="mt-3 flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 border-t border-white/8 pt-2.5 text-[11px] leading-4 text-[color:var(--text-soft)] [overflow-wrap:anywhere]"
-                  data-no-card-toggle={sourceUrl ? true : undefined}
-                >
-                  <a
-                    href={sourceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 text-[color:var(--icon-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--icon-primary)]"
-                    aria-label={`Open source for ${suggestion.title}`}
-                    title="Open source"
-                    data-no-card-toggle
-                  >
-                    {createElement(SourceIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
-                    <span className="sr-only">Open source</span>
-                  </a>
-                </div>
-              ) : null}
-              {showStartFocus ? (
-                <div
-                  className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/8 pt-3"
-                  data-no-card-toggle
-                >
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/6 px-3 py-2 text-xs font-medium text-[color:var(--text-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
-                    onClick={() => handleStartFocus()}
-                    disabled={isFocusActive}
-                    aria-label="Start Focus"
-                    title={isFocusActive ? 'Focus timer already active' : 'Start Focus'}
-                  >
-                    {createElement(FocusIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
-                    Start Focus
-                  </button>
-                </div>
-              ) : null}
+          {showStartFocus ? (
+            <div
+              className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/8 pt-3"
+              data-no-card-toggle
+            >
+              <button
+                type="button"
+                className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/6 px-3 py-2 text-xs font-medium text-[color:var(--text-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                onClick={() => handleStartFocus()}
+                disabled={isFocusActive}
+                aria-label="Start Focus"
+                title={isFocusActive ? 'Focus timer already active' : 'Start Focus'}
+              >
+                {createElement(FocusIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
+                Start Focus
+              </button>
             </div>
           ) : null}
         </div>
-      </div>
+      ) : null}
     </article>
   )
 }

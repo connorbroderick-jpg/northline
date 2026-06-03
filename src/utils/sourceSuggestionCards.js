@@ -209,7 +209,7 @@ function parseSheetDateOnly(value) {
   }
 
   const normalizedValue = String(value).trim()
-  const isoDateParts = normalizedValue.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  const isoDateParts = normalizedValue.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/)
 
   if (isoDateParts) {
     const date = new Date(Number(isoDateParts[1]), Number(isoDateParts[2]) - 1, Number(isoDateParts[3]))
@@ -221,7 +221,7 @@ function parseSheetDateOnly(value) {
       : date
   }
 
-  const slashDateParts = normalizedValue.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/)
+  const slashDateParts = normalizedValue.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)?$/i)
 
   if (!slashDateParts) {
     return null
@@ -239,6 +239,18 @@ function parseSheetDateOnly(value) {
     date.getDate() !== day
     ? null
     : date
+}
+
+function formatLocalDateOnly(value) {
+  if (!value) {
+    return null
+  }
+
+  return [
+    String(value.getFullYear()).padStart(4, '0'),
+    String(value.getMonth() + 1).padStart(2, '0'),
+    String(value.getDate()).padStart(2, '0'),
+  ].join('-')
 }
 
 function getDaysUntil(date, now) {
@@ -575,7 +587,7 @@ function splitListLikeValue(value) {
 function normalizeExamStatus(status) {
   const normalizedStatus = String(status ?? '').trim().toLowerCase()
 
-  if (['not started', 'not-started', 'todo', 'to do'].includes(normalizedStatus)) {
+  if (['not started', 'not-started', 'not_started', 'todo', 'to do'].includes(normalizedStatus)) {
     return 'not_started'
   }
 
@@ -589,6 +601,39 @@ function normalizeExamStatus(status) {
 
   if (['completed', 'complete', 'done'].includes(normalizedStatus)) {
     return 'completed'
+  }
+
+  return ''
+}
+
+function normalizeExamPriorityLabel(row) {
+  const numericPriority = getPriorityValue(row)
+  const rawPriority = String(row?.priority ?? '').trim().toLowerCase()
+
+  if (numericPriority >= 3 || rawPriority === 'high') {
+    return 'high'
+  }
+
+  if (numericPriority === 2 || rawPriority === 'medium') {
+    return 'medium'
+  }
+
+  if (numericPriority === 1 || rawPriority === 'low') {
+    return 'low'
+  }
+
+  return ''
+}
+
+function normalizeExamLocation(value) {
+  const normalizedLocation = cleanText(value).toLowerCase().replace(/[-_]+/g, ' ')
+
+  if (normalizedLocation.includes('online')) {
+    return 'online'
+  }
+
+  if (normalizedLocation.includes('in person') || normalizedLocation.includes('person')) {
+    return 'in person'
   }
 
   return ''
@@ -651,25 +696,103 @@ function getExamNextStep(status) {
 }
 
 function isHighPriorityExam(exam) {
-  return exam.priority >= 3 || String(exam.priorityRaw ?? '').toLowerCase() === 'high'
+  return exam.priority >= 3 || exam.priorityKey === 'high' || String(exam.priorityRaw ?? '').toLowerCase() === 'high'
+}
+
+function getExamSortBucket(exam) {
+  if (exam.daysUntilExam === 0 || exam.daysUntilExam === 1) {
+    return 0
+  }
+
+  if (exam.needsReview) {
+    return 1
+  }
+
+  if (exam.highPriorityWithin7) {
+    return 2
+  }
+
+  return 3
+}
+
+function getExamDiagnostics(parsedExams, visibleExams, visibleCards) {
+  return {
+    rawExamRowCount: parsedExams.length,
+    parsedExamCount: parsedExams.length,
+    visibleExamNotificationCount: visibleCards.length,
+    visibleExamCandidateCount: visibleExams.length,
+    reasonCounts: parsedExams.reduce(
+      (counts, exam) => {
+        if (exam.completed) {
+          counts.completed += 1
+        }
+
+        if (exam.invalidDate || !exam.date) {
+          counts.invalidOrMissingDate += 1
+        }
+
+        if (!exam.title) {
+          counts.missingTitle += 1
+        }
+
+        if (exam.unclearStatus || !exam.status) {
+          counts.unclearOrMissingStatus += 1
+        }
+
+        if (typeof exam.daysUntilExam === 'number' && exam.daysUntilExam < 0 && !exam.completed) {
+          counts.pastStale += 1
+        }
+
+        return counts
+      },
+      {
+        completed: 0,
+        invalidOrMissingDate: 0,
+        missingTitle: 0,
+        unclearOrMissingStatus: 0,
+        pastStale: 0,
+      },
+    ),
+  }
+}
+
+function logExamNotificationDiagnostics(parsedExams, visibleExams, visibleCards) {
+  if (!import.meta.env?.DEV || !parsedExams.length) {
+    return
+  }
+
+  const diagnostics = getExamDiagnostics(parsedExams, visibleExams, visibleCards)
+  const filteredCount = parsedExams.length - visibleExams.length
+
+  if (!filteredCount && visibleCards.length === parsedExams.length) {
+    return
+  }
+
+  const logMethod = visibleCards.length ? console.debug : console.warn
+
+  logMethod('Northline Google Sheets Exams notification diagnostics.', diagnostics)
 }
 
 function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
-  return exams
-    .map((exam) => {
+  const parsedExams = exams.map((exam) => {
       const dateObject = parseSheetDateOnly(exam.date)
       const daysUntilExam = dateObject ? getDaysUntil(dateObject, now) : null
       const status = normalizeExamStatus(exam.status)
       const completed = status === 'completed'
       const missingFields = [
         exam.title ? '' : 'missing title',
-        exam.course ? '' : 'missing course',
-        exam.type ? '' : 'missing type',
         exam.date ? '' : 'missing date',
         exam.status ? '' : 'missing status',
       ].filter(Boolean)
       const invalidDate = Boolean(exam.date) && !dateObject
       const unclearStatus = Boolean(exam.status) && !status
+      const priority = getPriorityValue(exam)
+      const priorityKey = normalizeExamPriorityLabel(exam)
+      const highPriorityWithin7 =
+        (priority >= 3 || priorityKey === 'high') &&
+        daysUntilExam !== null &&
+        daysUntilExam >= 0 &&
+        daysUntilExam <= 7
       const needsReview =
         missingFields.length > 0 ||
         invalidDate ||
@@ -682,6 +805,8 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
         daysUntilExam,
         statusKey: status,
         completed,
+        invalidDate,
+        unclearStatus,
         needsReview,
         reviewReasons: [
           ...missingFields,
@@ -689,11 +814,16 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
           unclearStatus ? 'unclear status' : '',
           typeof daysUntilExam === 'number' && daysUntilExam < 0 && !completed ? 'past exam not completed' : '',
         ].filter(Boolean),
-        priority: getPriorityValue(exam),
+        priority,
+        priorityKey,
         priorityRaw: exam.priority,
+        highPriorityWithin7,
+        locationLabel: normalizeExamLocation(exam.location),
         topicsList: splitListLikeValue(exam.topics),
       }
     })
+
+  const visibleExams = parsedExams
     .filter((exam) => !exam.completed)
     .filter((exam) => {
       if (exam.needsReview) {
@@ -711,21 +841,6 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
       return exam.daysUntilExam !== null && exam.daysUntilExam > 1
     })
     .sort((left, right) => {
-      const getExamSortBucket = (exam) => {
-        if (exam.daysUntilExam === 0 || exam.daysUntilExam === 1) {
-          return 0
-        }
-
-        if (exam.needsReview) {
-          return 1
-        }
-
-        if (isHighPriorityExam(exam) && exam.daysUntilExam !== null && exam.daysUntilExam >= 0 && exam.daysUntilExam <= 7) {
-          return 2
-        }
-
-        return 3
-      }
       const leftBucket = getExamSortBucket(left)
       const rightBucket = getExamSortBucket(right)
 
@@ -735,33 +850,30 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
 
       return (left.daysUntilExam ?? 999) - (right.daysUntilExam ?? 999)
     })
+
+  const visibleCards = visibleExams
     .slice(0, 4)
     .map((exam) => {
       const title = exam.title ? cleanText(exam.title, 64) : 'Untitled exam'
-      const timingLabel = getExamTimingLabel(exam.daysUntilExam)
-      const location = cleanText(exam.location).toLowerCase()
-      const locationLabel = location.includes('online')
-        ? 'online'
-        : location.includes('person') || location.includes('in-person')
-          ? 'in person'
-          : ''
+      const timingLabel = exam.needsReview ? 'Needs Review' : getExamTimingLabel(exam.daysUntilExam)
+      const highPriorityWithin7 = isHighPriorityExam(exam) && exam.daysUntilExam !== null && exam.daysUntilExam >= 0 && exam.daysUntilExam <= 7
       const dateLabel = exam.dateObject ? formatDate(exam.dateObject) : ''
       const subtitle = exam.needsReview
         ? exam.reviewReasons.join(', ')
-        : [exam.daysUntilExam > 1 ? dateLabel : '', exam.course, locationLabel].filter(Boolean).join(' / ')
+        : [exam.daysUntilExam > 1 ? dateLabel : '', exam.course, exam.locationLabel].filter(Boolean).join(' / ')
       const whyShown = exam.needsReview
         ? exam.reviewReasons.join(', ')
         : [
             exam.daysUntilExam === 0 ? 'exam today' : '',
             exam.daysUntilExam === 1 ? 'exam tomorrow' : '',
-            isHighPriorityExam(exam) && exam.daysUntilExam <= 7 ? 'high priority within 7 days' : '',
+            highPriorityWithin7 ? 'high priority within 7 days' : '',
             exam.daysUntilExam > 1 ? 'future exam context' : '',
           ].filter(Boolean).join(', ')
       const evidenceFields = [
         exam.course ? { label: 'Course', value: exam.course } : null,
         exam.type ? { label: 'Type', value: exam.type } : null,
         exam.dateObject ? { label: 'Date', value: formatDate(exam.dateObject) } : null,
-        locationLabel ? { label: 'Location', value: locationLabel } : null,
+        exam.locationLabel ? { label: 'Location', value: exam.locationLabel } : null,
         exam.status ? { label: 'Status', value: exam.status } : null,
         exam.priority ? { label: 'Priority', value: exam.priority } : null,
       ].filter(Boolean)
@@ -796,7 +908,7 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
         source: 'Google Sheets',
         sourceStatus,
         estimatedTime: subtitle,
-        dueDate: exam.dateObject?.toISOString() ?? null,
+        dueDate: formatLocalDateOnly(exam.dateObject),
         createdAt,
         inclusionReason: whyShown || 'Exam row needs review.',
         evidenceFields,
@@ -810,12 +922,20 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
         sourcePayload: {
           dateOnly: exam.date,
           course: exam.course,
-          location: locationLabel,
+          location: exam.locationLabel,
+          daysUntilExam: exam.daysUntilExam,
+          highPriorityWithin7,
+          priority: exam.priorityKey,
+          status: exam.statusKey,
           topics: exam.topicsList,
           needsReview: exam.needsReview,
         },
       })
     })
+
+  logExamNotificationDiagnostics(parsedExams, visibleExams, visibleCards)
+
+  return visibleCards
 }
 
 function buildDetailText(sections) {
