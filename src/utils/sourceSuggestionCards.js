@@ -1662,6 +1662,16 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
             evidenceFields,
             options: metadataOptions,
           }, now),
+          sourcePayload: {
+            project: project.project,
+            status: project.status,
+            weeklyMinimum,
+            deadline: project.deadlineObject?.toISOString() ?? null,
+            daysUntilDeadline: project.daysUntilDeadline,
+            lastWork: project.lastWork,
+            nextStep: project.nextStep,
+            priority: project.priority,
+          },
         }),
       )
     }

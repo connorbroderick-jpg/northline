@@ -26,11 +26,11 @@ function getStatusTagClasses(tag) {
     return 'bg-rose-200/68 text-rose-950'
   }
 
-  if (['Today', 'Focus Block'].includes(tag)) {
+  if (['Today', 'Focus Block', 'Current'].includes(tag)) {
     return 'bg-sky-100/74 text-sky-950'
   }
 
-  if (['Tomorrow', 'Needs Review', 'Stale'].includes(tag)) {
+  if (['Tomorrow', 'Needs Review', 'Stale', 'Priority'].includes(tag)) {
     return 'bg-amber-100/74 text-amber-950'
   }
 
@@ -40,6 +40,10 @@ function getStatusTagClasses(tag) {
 
   if (['Waiting', 'Blocked', 'Workout Logged'].includes(tag)) {
     return 'bg-violet-100/70 text-violet-950'
+  }
+
+  if (['Maintenance', 'Info', 'Lunch', 'Dinner', 'Upcoming'].includes(tag)) {
+    return 'bg-white/10 text-[color:var(--text-primary)]'
   }
 
   return 'bg-white/10 text-[color:var(--text-primary)]'
@@ -545,7 +549,456 @@ function getInclusionReason(suggestion) {
   return suggestion.inclusionReason || suggestion.sourceMetadata?.inclusionReason || ''
 }
 
+function cleanDisplayText(value) {
+  return String(value ?? '')
+    .replace(/Ã‚Â·|Â·/g, '·')
+    .replace(/\s*·\s*/g, ' · ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function joinDisplayParts(parts) {
+  return parts
+    .map((part) => cleanDisplayText(part))
+    .filter(Boolean)
+    .join(' · ')
+}
+
+function getEvidenceValue(suggestion, label) {
+  const field = suggestion.evidenceFields?.find(
+    (candidate) => String(candidate?.label ?? '').toLowerCase() === String(label).toLowerCase(),
+  )
+
+  return cleanDisplayText(field?.value)
+}
+
+function getDetailItemsByTitle(suggestion, pattern) {
+  const section = suggestion.detailSections?.find((candidate) =>
+    pattern.test(String(candidate?.title ?? '').trim()),
+  )
+
+  return Array.isArray(section?.items)
+    ? section.items.map((item) => cleanDisplayText(item)).filter(Boolean)
+    : []
+}
+
+function getTemplateSource(suggestion, fallbackTimestamp = null) {
+  return cleanDisplayText(
+    getSourceFreshness(suggestion, fallbackTimestamp) ||
+      getSourceSubtext(suggestion) ||
+      getDisplaySource(suggestion.source),
+  )
+}
+
+function makeExpandedSections(template) {
+  return [
+    { title: 'Status', items: [template.status] },
+    { title: 'Last step', items: [template.lastStep] },
+    { title: 'Next step', items: [template.nextStep] },
+    { title: 'Why shown', items: [template.whyShown] },
+    { title: 'Source', items: [template.source] },
+  ].filter((section) => section.items.some(Boolean))
+}
+
+function formatEventDate(value) {
+  if (!value) {
+    return ''
+  }
+
+  const date = new Date(value)
+
+  if (Number.isNaN(date.getTime())) {
+    return ''
+  }
+
+  if (isSameDay(value, new Date())) {
+    return 'Today'
+  }
+
+  if (isTomorrow(value)) {
+    return 'Tomorrow'
+  }
+
+  return formatDueDate(value)
+}
+
+function formatEventTime(value) {
+  if (!value) {
+    return ''
+  }
+
+  const date = new Date(value)
+
+  if (Number.isNaN(date.getTime())) {
+    return ''
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: date.getMinutes() ? '2-digit' : undefined,
+  }).format(date)
+}
+
+function getDaysFromToday(value) {
+  if (!value) {
+    return null
+  }
+
+  const date = new Date(value)
+
+  if (Number.isNaN(date.getTime())) {
+    return null
+  }
+
+  const today = new Date()
+  const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()
+  const startTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+
+  return Math.round((startTarget - startToday) / (24 * 60 * 60 * 1000))
+}
+
+function getSourceTemplateBase(suggestion) {
+  return {
+    visibleTags: getSuggestionTags(suggestion),
+    icon: getSuggestionIcon(suggestion),
+    title: cleanDisplayTitle(suggestion),
+    subtitle: cleanDisplayText(getCompactSubtitle(suggestion)),
+    status: cleanDisplayText(suggestion.summary || suggestion.short || suggestion.detail),
+    lastStep: getDetailItemsByTitle(suggestion, /^(last step|key details|details)$/i)[0] || 'Not started.',
+    nextStep:
+      getDetailItemsByTitle(suggestion, /^(next step|suggested action|action)$/i)[0] ||
+      suggestion.recommendedAction ||
+      suggestion.actionLabel ||
+      'Review the source and choose the next step.',
+    whyShown: getInclusionReason(suggestion) || suggestion.why || 'This card changes what should get attention.',
+    source: getTemplateSource(suggestion),
+    section: null,
+  }
+}
+
+function getProjectTemplate(suggestion, base) {
+  const payload = suggestion.sourcePayload ?? {}
+  const searchText = getSuggestionSearchText(suggestion)
+  const weeklyMinimum = cleanDisplayText(payload.weeklyMinimum || getEvidenceValue(suggestion, 'Weekly minimum'))
+    .replace(/\s+min$/i, ' minimum')
+    .replace(/\s+weekly min$/i, ' weekly goal')
+  const normalizedWeeklyMinimum = weeklyMinimum
+    ? weeklyMinimum.replace(/\s+weekly minimum$/i, ' weekly goal').replace(/\s+weekly min$/i, ' weekly goal')
+    : ''
+  const priority = Number(payload.priority ?? getEvidenceValue(suggestion, 'Priority'))
+  const nextStep =
+    cleanDisplayText(payload.nextStep || getEvidenceValue(suggestion, 'Next step')) ||
+    getDetailItemsByTitle(suggestion, /^(next step|suggested action|action)$/i)[0]
+  const daysUntilDeadline =
+    typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDaysFromToday(suggestion.dueDate)
+  const isOverdue = daysUntilDeadline !== null && daysUntilDeadline < 0
+  const isStale = searchText.includes('stale')
+  const isPriority = Number.isFinite(priority) && priority >= 3
+  const stateTag = isOverdue ? 'Overdue' : isStale ? 'Stale' : isPriority ? 'Priority' : normalizedWeeklyMinimum || nextStep ? 'Current' : 'Maintenance'
+  const overdueLabel = isOverdue ? `${Math.abs(daysUntilDeadline)} day${Math.abs(daysUntilDeadline) === 1 ? '' : 's'} overdue` : ''
+  const subtitle = isOverdue && nextStep
+    ? joinDisplayParts([overdueLabel, `Next: ${nextStep}`])
+    : nextStep
+      ? joinDisplayParts([normalizedWeeklyMinimum || 'Active project', `Next: ${nextStep}`])
+      : normalizedWeeklyMinimum || 'Active project'
+
+  return {
+    ...base,
+    visibleTags: [stateTag, 'Project'],
+    title: cleanDisplayTitle(suggestion),
+    subtitle,
+    status: 'In progress.',
+    lastStep: cleanDisplayText(payload.lastWork || getEvidenceValue(suggestion, 'Last work') || payload.status || getEvidenceValue(suggestion, 'Status')) || 'No recent work recorded.',
+    nextStep: nextStep || 'Choose the next concrete task.',
+    whyShown: 'Active project with priority, overdue status, weekly goal, or clear next step.',
+    section: stateTag === 'Stale' ? 'Needs Review' : stateTag === 'Maintenance' ? 'Context' : 'Active',
+  }
+}
+
+function getDiningTemplate(suggestion, base) {
+  const payload = suggestion.sourcePayload ?? {}
+  const meal = cleanDisplayText(payload.meal || (getSuggestionSearchText(suggestion).includes('dinner') ? 'Dinner' : 'Lunch'))
+  const hall = cleanDiningHallName(payload.halls?.[0]?.hall || base.title.replace(/\b(lunch|dinner)\b/gi, '')) || 'V Dub'
+  const items = (payload.halls?.[0]?.mainOptions ?? [])
+    .map((item) => cleanDisplayText(item))
+    .filter((item) => item && !/^no clear main option/i.test(item))
+    .slice(0, 3)
+  const mealLower = meal.toLowerCase()
+
+  return {
+    ...base,
+    visibleTags: [mealLower === 'dinner' ? 'Dinner' : 'Lunch', 'Dining'],
+    title: `${hall} ${mealLower}`.replace('V-Dub', 'V Dub'),
+    subtitle: items.length ? items.join(', ') : 'Menu available',
+    status: `Menu found for ${mealLower}.`,
+    lastStep: 'Updated from Brown Dining.',
+    nextStep: 'Pick a meal option or ignore if not eating on campus.',
+    whyShown: 'Dining info is available for today.',
+    section: 'Context',
+  }
+}
+
+function getWhoopTemplate(suggestion, base) {
+  const payload = suggestion.sourcePayload ?? {}
+  const searchText = getSuggestionSearchText(suggestion)
+  const loggedToday = Boolean(payload.workouts?.loggedToday || searchText.includes('workout logged') || searchText.includes('workout already logged'))
+  const latestWorkout = payload.workouts?.latestWorkoutToday ?? payload.workouts?.latestToday ?? {}
+  const workoutType = cleanDisplayText(latestWorkout.sportName || latestWorkout.type || latestWorkout.name)
+
+  if (loggedToday) {
+    return {
+      ...base,
+      visibleTags: ['Workout Logged', 'Health'],
+      title: 'Good workout today',
+      subtitle: 'Recovery only from here',
+      status: 'Workout already logged today.',
+      lastStep: workoutType ? `${workoutType} was logged today.` : 'Workout was logged today.',
+      nextStep: 'Keep movement to mobility, stretching, walking, or rest.',
+      whyShown: "Workout status changes today's schedule.",
+      section: 'Context',
+    }
+  }
+
+  const recoveryText = cleanDisplayText(payload.recovery?.statusLabel || payload.readiness?.label)
+  const isLowRecovery = /low|red|poor/i.test(recoveryText)
+
+  return {
+    ...base,
+    visibleTags: ['Info', 'Health'],
+    title: isLowRecovery ? 'Keep training light today' : 'Movement check',
+    subtitle: isLowRecovery ? 'Recovery first' : 'Use recovery and schedule to choose intensity',
+    status: recoveryText ? `WHOOP shows ${recoveryText}.` : 'WHOOP context is available.',
+    lastStep: 'WHOOP snapshot updated.',
+    nextStep: isLowRecovery ? 'Prioritize light movement or rest.' : 'Use schedule and recovery before adding a workout.',
+    whyShown: "Health context may affect today's schedule.",
+    section: 'Context',
+  }
+}
+
+function getWeatherTemplate(suggestion, base) {
+  const condition = cleanDisplayText(getEvidenceValue(suggestion, 'Condition') || base.title)
+  const location = cleanDisplayText(getEvidenceValue(suggestion, 'Location'))
+  const current = cleanDisplayText(getEvidenceValue(suggestion, 'Current')).replace(/\s*deg\b/i, '°')
+  const hasWeatherImpact = /(rain|storm|snow|ice|fog|wind|shower)/i.test(`${condition} ${suggestion.summary ?? ''}`)
+  const impact = hasWeatherImpact ? 'avoid outdoor block' : 'no schedule impact'
+
+  return {
+    ...base,
+    visibleTags: ['Info', 'Weather'],
+    title: location && !condition.toLowerCase().includes(location.toLowerCase()) ? `${condition} in ${location}` : condition,
+    subtitle: joinDisplayParts([current, impact]) || impact,
+    status: hasWeatherImpact ? 'Weather may affect outdoor timing.' : 'Weather has no clear schedule impact.',
+    lastStep: 'Weather snapshot updated.',
+    nextStep: hasWeatherImpact ? 'Keep outdoor plans flexible.' : 'Use as background context.',
+    whyShown: 'Weather can affect travel or outdoor timing.',
+    section: 'Context',
+  }
+}
+
+function getEventTemplate(suggestion, base) {
+  const start = suggestion.sourcePayload?.start || suggestion.dueDate
+  const location = getEvidenceValue(suggestion, 'Location')
+  const dateLabel = formatEventDate(start)
+  const timeLabel = formatEventTime(start)
+  const stateTag = isSameDay(start, new Date()) ? 'Today' : 'Upcoming'
+  const subtitle = joinDisplayParts([stateTag === 'Upcoming' ? dateLabel : timeLabel, stateTag === 'Upcoming' ? timeLabel : '', location])
+
+  return {
+    ...base,
+    visibleTags: [stateTag, 'Event'],
+    title: cleanDisplayTitle(suggestion),
+    subtitle,
+    status: `Upcoming event${dateLabel ? ` ${dateLabel.toLowerCase()}` : ''}${location ? ` at ${location}` : ''}.`,
+    lastStep: 'Found from Brown Events.',
+    nextStep: 'Leave in Context unless you want to attend.',
+    whyShown: 'Matches selected interests or source relevance.',
+    section: stateTag === 'Today' ? 'Active' : 'Context',
+  }
+}
+
+function getScheduleTemplate(suggestion, base) {
+  const timeLabel = getEvidenceValue(suggestion, 'Open block') || getEvidenceValue(suggestion, 'Block')
+  const subtitle = timeLabel || (suggestion.estimatedTime ? `${suggestion.estimatedTime} available today` : 'Open time available today')
+
+  return {
+    ...base,
+    visibleTags: ['Focus Block', 'Schedule'],
+    title: 'Open focus block',
+    subtitle: cleanDisplayText(subtitle),
+    status: 'Open work block available.',
+    lastStep: 'Calendar checked successfully.',
+    nextStep: 'Use this block for the highest priority active project or assignment.',
+    whyShown: 'Calendar has usable open time today.',
+    section: 'Active',
+  }
+}
+
+function getAssignmentTemplate(suggestion, base) {
+  const stateTag = ['Overdue', 'Today', 'Tomorrow', 'Upcoming'].includes(getStatusTag(suggestion))
+    ? getStatusTag(suggestion)
+    : 'Upcoming'
+  const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
+  const workload = cleanDisplayText(suggestion.estimatedTime).replace(/^(\d+)$/i, '$1 tasks')
+  const usefulWorkload = workload && !['Today', 'Tomorrow', 'Readiness', 'Weather'].includes(workload) ? workload : ''
+
+  return {
+    ...base,
+    visibleTags: [stateTag, 'Assignment'],
+    title: cleanDisplayTitle(suggestion),
+    subtitle: joinDisplayParts([dueLabel, usefulWorkload]) || base.subtitle,
+    status: dueLabel ? `${dueLabel}.` : 'Assignment has a deadline.',
+    lastStep: getEvidenceValue(suggestion, 'Status') || base.lastStep || 'No recent work recorded.',
+    nextStep: base.nextStep || 'Schedule a work block.',
+    whyShown: 'Due date, overdue status, or priority.',
+    section: ['Overdue', 'Today', 'Tomorrow'].includes(stateTag) ? 'Active' : 'Context',
+  }
+}
+
+function getAdminTemplate(suggestion, base) {
+  const searchText = getSuggestionSearchText(suggestion)
+  const stateTag = searchText.includes('submitted') ? 'Submitted' : searchText.includes('waiting') ? 'Waiting' : 'Upcoming'
+  const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
+  const waitingText = searchText.includes('email') ? 'waiting on email' : searchText.includes('waiting') ? 'waiting on reply' : ''
+  const submittedText = stateTag === 'Submitted' ? 'Submitted' : ''
+
+  return {
+    ...base,
+    visibleTags: [stateTag, 'Admin'],
+    title: cleanDisplayTitle(suggestion),
+    subtitle: joinDisplayParts([submittedText || dueLabel, waitingText || (stateTag === 'Submitted' && searchText.includes('overdue') ? 'deadline passed' : '')]) || dueLabel,
+    status: stateTag === 'Waiting' ? 'Waiting on a response before this can move forward.' : base.status,
+    lastStep: getEvidenceValue(suggestion, 'Status') || base.lastStep || 'Not started.',
+    nextStep: stateTag === 'Waiting' ? 'Follow up only when the waiting window has passed.' : base.nextStep,
+    whyShown: stateTag === 'Waiting' ? 'Waiting admin item is being tracked.' : base.whyShown,
+    section: stateTag === 'Upcoming' ? 'Active' : 'Needs Review',
+  }
+}
+
+function getTodoistTemplate(suggestion, base) {
+  const searchText = getSuggestionSearchText(suggestion)
+  const isWaiting = searchText.includes('waiting') || searchText.includes('blocked') || /^Waiting/i.test(String(suggestion.title ?? ''))
+  const countMatch = String(suggestion.title ?? '').match(/(\d+)/) || String(suggestion.summary ?? '').match(/(\d+)/)
+
+  if (!isWaiting) {
+    return {
+      ...base,
+      visibleTags: [getStatusTag(suggestion), 'Task'],
+      title: cleanDisplayTitle(suggestion),
+      subtitle: base.subtitle,
+      section: ['Waiting', 'Blocked', 'Stale', 'Submitted'].includes(getStatusTag(suggestion)) ? 'Needs Review' : 'Active',
+    }
+  }
+
+  return {
+    ...base,
+    visibleTags: ['Waiting', 'Task'],
+    title: 'Waiting items',
+    subtitle: joinDisplayParts([
+      `${countMatch?.[1] || 'Some'} item${countMatch?.[1] === '1' ? '' : 's'}`,
+      searchText.includes('follow up') ? 'follow up due' : 'no follow up needed',
+    ]),
+    status: 'Waiting items are blocked.',
+    lastStep: getEvidenceValue(suggestion, 'Labels') || base.lastStep || 'Tracked in Todoist.',
+    nextStep: searchText.includes('follow up') ? 'Follow up now.' : 'Follow up only if the threshold has passed.',
+    whyShown: 'Waiting or blocked tasks are being tracked.',
+    section: 'Needs Review',
+  }
+}
+
+function getExamTemplate(suggestion, base) {
+  const stateTag = ['Today', 'Tomorrow', 'Upcoming', 'Needs Review'].includes(getStatusTag(suggestion))
+    ? getStatusTag(suggestion)
+    : 'Upcoming'
+  const payload = suggestion.sourcePayload ?? {}
+  const course = cleanDisplayText(payload.course || getEvidenceValue(suggestion, 'Course'))
+  const location = cleanDisplayText(payload.location || getEvidenceValue(suggestion, 'Location'))
+  const dateLabel = formatDueDate(suggestion.dueDate)
+
+  return {
+    ...base,
+    visibleTags: [stateTag, 'Exam'],
+    title: cleanDisplayTitle(suggestion),
+    subtitle: joinDisplayParts([stateTag === 'Upcoming' ? dateLabel : '', course, location]),
+    section: stateTag === 'Needs Review' ? 'Needs Review' : ['Today', 'Tomorrow'].includes(stateTag) ? 'Active' : 'Context',
+  }
+}
+
+function getDataTemplate(suggestion, base) {
+  return {
+    ...base,
+    visibleTags: ['Issue', 'Data'],
+    title: cleanDisplayTitle(suggestion),
+    subtitle: cleanDisplayText(suggestion.summary || 'Plan may be missing deadlines'),
+    status: 'Source data failed to load.',
+    lastStep: 'Sync was attempted.',
+    nextStep: 'Refresh the source or review the source connection.',
+    whyShown: 'Planning may be incomplete without this data.',
+    section: 'Active',
+  }
+}
+
+function getNotificationTemplate(suggestion) {
+  const base = getSourceTemplateBase(suggestion)
+  const categoryTag = getCategoryTag(suggestion)
+  const source = String(suggestion.source ?? '').toLowerCase()
+
+  if (categoryTag === 'Data') {
+    return getDataTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Project') {
+    return getProjectTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Assignment') {
+    return getAssignmentTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Exam') {
+    return getExamTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Admin' || categoryTag === 'Application') {
+    return getAdminTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Dining') {
+    return getDiningTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Health') {
+    return getWhoopTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Weather') {
+    return getWeatherTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Event') {
+    return getEventTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Schedule') {
+    return getScheduleTemplate(suggestion, base)
+  }
+
+  if (source.includes('todoist') || categoryTag === 'Task') {
+    return getTodoistTemplate(suggestion, base)
+  }
+
+  return {
+    ...base,
+    visibleTags: base.visibleTags.slice(0, 2),
+  }
+}
+
 function getSuggestionGroupName(suggestion) {
+  const template = getNotificationTemplate(suggestion)
+
+  if (template.section) {
+    return template.section
+  }
+
   const searchText = getSuggestionSearchText(suggestion)
   const categoryTag = getCategoryTag(suggestion)
   const stateTag = getStatusTag(suggestion)
@@ -1112,13 +1565,14 @@ function SuggestionCard({
 }) {
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false)
   const cardRef = useRef(null)
-  const CategoryIcon = getSuggestionIcon(suggestion)
   const DismissIcon = commonIconMap.close
   const FocusIcon = commonIconMap.focus
   const HandledIcon = commonIconMap.handled
   const MoreIcon = commonIconMap.more
   const SourceIcon = commonIconMap.source
   const isAiInsight = isAiInsightCard(suggestion)
+  const template = isAiInsight ? null : getNotificationTemplate(suggestion)
+  const CategoryIcon = template?.icon || getSuggestionIcon(suggestion)
   const sourceUrl = getCardSourceUrl(suggestion)
   const showStartFocus = expanded && canStartFocusFromCard(suggestion)
   const canShowFeedbackControls =
@@ -1128,11 +1582,11 @@ function SuggestionCard({
     typeof onFeedbackClear === 'function'
   const feedbackLabel = feedbackEntry ? INSIGHT_FEEDBACK_LABELS[feedbackEntry.value] : ''
   const FeedbackSelectedIcon = commonIconMap.handled
-  const displayTitle = cleanDisplayTitle(suggestion)
-  const compactSubtitle = getCompactSubtitle(suggestion)
-  const sourceFreshness = getSourceFreshness(suggestion)
-  const tags = getSuggestionTags(suggestion)
-  const expandedSections = getExpandedSections(suggestion)
+  const displayTitle = template?.title || cleanDisplayTitle(suggestion)
+  const compactSubtitle = template?.subtitle || getCompactSubtitle(suggestion)
+  const sourceFreshness = template?.source || getSourceFreshness(suggestion)
+  const tags = template?.visibleTags?.slice(0, 2) || getSuggestionTags(suggestion)
+  const expandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
 
   const handleDismiss = () => {
     onDismiss()
@@ -1196,16 +1650,16 @@ function SuggestionCard({
   return (
     <article
       ref={cardRef}
-      className="min-w-0 max-w-full cursor-pointer rounded-[20px] border border-white/8 bg-white/4 px-3 py-2.5 backdrop-blur-xl transition duration-300 hover:bg-white/6 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--accent)]"
+      className="min-w-0 max-w-full cursor-pointer rounded-[20px] border border-white/8 bg-white/4 px-3.5 py-3 backdrop-blur-xl transition duration-300 hover:bg-white/6 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--accent)]"
       onClick={handleCardToggle}
       onKeyDown={handleCardKeyDown}
       role="button"
       tabIndex={0}
       aria-expanded={expanded}
     >
-      <div className="flex min-w-0 items-start gap-3">
-        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-[14px] border border-white/8 bg-white/5 text-[color:var(--icon-primary)]">
-          {createElement(CategoryIcon, { className: 'h-4 w-4', strokeWidth: 1.8 })}
+      <div className="flex min-w-0 items-center gap-3">
+        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[16px] border border-white/8 bg-white/5 text-[color:var(--icon-primary)]">
+          {createElement(CategoryIcon, { className: 'h-5 w-5', strokeWidth: 1.8 })}
         </div>
 
         <div className="min-w-0 flex-1">

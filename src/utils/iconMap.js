@@ -103,16 +103,24 @@ export const focusCategoryIconMap = {
 export const suggestionCategoryIconMap = {
   Admin: ClipboardList,
   AI: Bot,
+  Application: ClipboardList,
   Campus: Landmark,
+  Data: AlertTriangle,
+  Dining: Utensils,
+  Event: MapPin,
+  Exam: GraduationCap,
   Food: Utensils,
   Health: HeartPulse,
   Priority: Zap,
+  Project: FolderKanban,
   Projects: FolderKanban,
   Prompt: MessageSquareText,
   Review: Brain,
   Risk: AlertTriangle,
+  Schedule: Timer,
   School: GraduationCap,
   Skills: Code2,
+  Task: CheckCircle2,
   Todoist: CheckCircle2,
   Urgent: AlertTriangle,
   Weather: CloudSun,
@@ -185,6 +193,64 @@ export function getSuggestionIcon(suggestion) {
     return suggestionCategoryIconMap.Prompt
   }
 
+  const category = String(suggestion.category ?? '')
+  const source = String(suggestion.source ?? '').toLowerCase()
+  const metadataGroup = String(suggestion.sourceMetadata?.groupName ?? '')
+  const searchText = [
+    suggestion.category,
+    suggestion.title,
+    suggestion.summary,
+    suggestion.short,
+    suggestion.sourceMetadata?.groupName,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+
+  if (searchText.includes('sync failed') || searchText.includes('failed to load') || category === 'Data') {
+    return AlertTriangle
+  }
+
+  if (category === 'Health' || source.includes('whoop')) {
+    return searchText.includes('workout') ? Dumbbell : HeartPulse
+  }
+
+  if (metadataGroup === 'Dining' || category === 'Food' || category === 'Dining' || source.includes('dining')) {
+    return Utensils
+  }
+
+  if (metadataGroup === 'Weather' || category === 'Weather' || source.includes('weather')) {
+    return getWeatherConditionIcon(`${suggestion.title ?? ''} ${suggestion.summary ?? ''}`)
+  }
+
+  if (metadataGroup === 'Events' || category === 'Campus' || category === 'Event' || source.includes('event')) {
+    return MapPin
+  }
+
+  if (metadataGroup === 'Projects' || category === 'Projects' || category === 'Project') {
+    return FolderKanban
+  }
+
+  if (metadataGroup === 'Assignments' || category === 'Assignment' || category === 'School') {
+    return ClipboardList
+  }
+
+  if (metadataGroup === 'Exams' || category === 'Exam') {
+    return GraduationCap
+  }
+
+  if (metadataGroup === "Today's Schedule" || category === 'Schedule' || category === 'Calendar') {
+    return Timer
+  }
+
+  if (metadataGroup === 'Admin' || category === 'Admin' || category === 'Application') {
+    return ClipboardList
+  }
+
+  if (category === 'Todoist' || source.includes('todoist')) {
+    return CheckCircle2
+  }
+
   if (suggestion.decisionLabel) {
     const matchingDecisionLabel = Object.keys(suggestionDecisionIconMap).find(
       (label) => label.toLowerCase() === String(suggestion.decisionLabel).toLowerCase(),
@@ -193,10 +259,6 @@ export function getSuggestionIcon(suggestion) {
     if (matchingDecisionLabel) {
       return suggestionDecisionIconMap[matchingDecisionLabel]
     }
-  }
-
-  if (typeof suggestion.source === 'string' && suggestion.source.toLowerCase().includes('todoist')) {
-    return suggestionCategoryIconMap.Todoist
   }
 
   return suggestionCategoryIconMap[suggestion.category] ?? commonIconMap.details
