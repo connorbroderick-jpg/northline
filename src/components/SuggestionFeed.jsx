@@ -1657,8 +1657,8 @@ function SuggestionCard({
       tabIndex={0}
       aria-expanded={expanded}
     >
-      <div className="flex min-w-0 items-center gap-3">
-        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[16px] border border-white/8 bg-white/5 text-[color:var(--icon-primary)]">
+      <div className={`flex min-w-0 gap-3 ${expanded ? 'items-start' : 'items-center'}`}>
+        <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-[16px] border border-white/8 bg-white/5 text-[color:var(--icon-primary)] ${expanded ? 'mt-0.5' : ''}`}>
           {createElement(CategoryIcon, { className: 'h-5 w-5', strokeWidth: 1.8 })}
         </div>
 

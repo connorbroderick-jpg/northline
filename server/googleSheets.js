@@ -168,6 +168,10 @@ function normalizeHeader(value) {
     .trim()
 }
 
+function normalizeTabName(value) {
+  return normalizeCell(value).toLowerCase().replace(/\s+/g, ' ')
+}
+
 function normalizeCheckbox(value) {
   if (value === true) {
     return true
@@ -260,6 +264,15 @@ function normalizeValueRange(valueRange, definition) {
   return dataRows.map((row, rowIndex) =>
     normalizeRow(row, definition, rowIndex, headerIndexByColumn),
   )
+}
+
+function getValueRangeDiagnostics(valueRange) {
+  const rows = Array.isArray(valueRange?.values) ? valueRange.values : []
+
+  return {
+    rawRowCount: rows.length,
+    rawDataRowCount: rows.slice(1).filter((row) => row.some(hasMeaningfulRowCell)).length,
+  }
 }
 
 function buildEmptyTabs() {
@@ -437,12 +450,12 @@ async function fetchSpreadsheetTabNames(spreadsheetId, accessToken) {
 
   return new Set(
     (Array.isArray(payload.sheets) ? payload.sheets : [])
-      .map((sheet) => normalizeCell(sheet?.properties?.title))
+      .map((sheet) => normalizeTabName(sheet?.properties?.title))
       .filter(Boolean),
   )
 }
 
-async function fetchValueRanges(spreadsheetId, accessToken, definitions) {
+async function fetchValueRanges(spreadsheetId, accessToken, definitions, options = {}) {
   const url = new URL(`${GOOGLE_SHEETS_VALUES_URL}/${spreadsheetId}/values:batchGet`)
 
   for (const definition of definitions) {
@@ -462,10 +475,15 @@ async function fetchValueRanges(spreadsheetId, accessToken, definitions) {
   const payload = await response.json()
   const valueRanges = Array.isArray(payload.valueRanges) ? payload.valueRanges : []
 
-  return definitions.reduce((tabs, definition, index) => {
-    tabs[definition.key] = normalizeValueRange(valueRanges[index], definition)
-    return tabs
+  const diagnostics = {}
+  const tabs = definitions.reduce((normalizedTabs, definition, index) => {
+    const valueRange = valueRanges[index]
+    normalizedTabs[definition.key] = normalizeValueRange(valueRange, definition)
+    diagnostics[definition.key] = getValueRangeDiagnostics(valueRange)
+    return normalizedTabs
   }, {})
+
+  return options.includeDiagnostics ? { tabs, diagnostics } : tabs
 }
 
 async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
@@ -476,13 +494,25 @@ async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
   }
   const tabErrors = {}
   const availableOptionalDefinitions = OPTIONAL_SHEET_DEFINITIONS.filter((definition) =>
-    tabNames.has(definition.tabName),
+    tabNames.has(normalizeTabName(definition.tabName)),
   )
 
   for (const definition of availableOptionalDefinitions) {
     try {
-      const optionalTabs = await fetchValueRanges(spreadsheetId, accessToken, [definition])
+      const { tabs: optionalTabs, diagnostics } = await fetchValueRanges(
+        spreadsheetId,
+        accessToken,
+        [definition],
+        { includeDiagnostics: true },
+      )
       tabs[definition.key] = optionalTabs[definition.key] ?? []
+      if (
+        definition.key === 'exams' &&
+        diagnostics?.[definition.key]?.rawDataRowCount > 0 &&
+        !tabs[definition.key].length
+      ) {
+        tabErrors[definition.key] = `${definition.tabName} tab returned rows, but no exam rows could be parsed.`
+      }
     } catch (error) {
       tabs[definition.key] = []
       tabErrors[definition.key] =

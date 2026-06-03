@@ -213,7 +213,12 @@ function parseSheetDateOnly(value) {
 
   if (isoDateParts) {
     const date = new Date(Number(isoDateParts[1]), Number(isoDateParts[2]) - 1, Number(isoDateParts[3]))
-    return Number.isNaN(date.getTime()) ? null : date
+    return Number.isNaN(date.getTime()) ||
+      date.getFullYear() !== Number(isoDateParts[1]) ||
+      date.getMonth() !== Number(isoDateParts[2]) - 1 ||
+      date.getDate() !== Number(isoDateParts[3])
+      ? null
+      : date
   }
 
   const slashDateParts = normalizedValue.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/)
@@ -224,9 +229,16 @@ function parseSheetDateOnly(value) {
 
   const year =
     slashDateParts[3].length === 2 ? Number(`20${slashDateParts[3]}`) : Number(slashDateParts[3])
-  const date = new Date(year, Number(slashDateParts[1]) - 1, Number(slashDateParts[2]))
+  const month = Number(slashDateParts[1]) - 1
+  const day = Number(slashDateParts[2])
+  const date = new Date(year, month, day)
 
-  return Number.isNaN(date.getTime()) ? null : date
+  return Number.isNaN(date.getTime()) ||
+    date.getFullYear() !== year ||
+    date.getMonth() !== month ||
+    date.getDate() !== day
+    ? null
+    : date
 }
 
 function getDaysUntil(date, now) {
@@ -628,11 +640,11 @@ function getExamNextStep(status) {
   }
 
   if (status === 'studying') {
-    return 'Continue review on the listed topics.'
+    return 'Continue review.'
   }
 
   if (status === 'ready') {
-    return 'Keep visible and do a short final check.'
+    return 'Do a short final check.'
   }
 
   return 'Fix the missing exam fields.'
@@ -699,8 +711,26 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
       return exam.daysUntilExam !== null && exam.daysUntilExam > 1
     })
     .sort((left, right) => {
-      if (Number(right.needsReview) !== Number(left.needsReview)) {
-        return Number(right.needsReview) - Number(left.needsReview)
+      const getExamSortBucket = (exam) => {
+        if (exam.daysUntilExam === 0 || exam.daysUntilExam === 1) {
+          return 0
+        }
+
+        if (exam.needsReview) {
+          return 1
+        }
+
+        if (isHighPriorityExam(exam) && exam.daysUntilExam !== null && exam.daysUntilExam >= 0 && exam.daysUntilExam <= 7) {
+          return 2
+        }
+
+        return 3
+      }
+      const leftBucket = getExamSortBucket(left)
+      const rightBucket = getExamSortBucket(right)
+
+      if (leftBucket !== rightBucket) {
+        return leftBucket - rightBucket
       }
 
       return (left.daysUntilExam ?? 999) - (right.daysUntilExam ?? 999)
@@ -1202,7 +1232,7 @@ export function buildDataIssueSuggestionCards(failures = [], now = new Date()) {
   const summary = affectsAssignments
     ? "Today's plan may be missing deadlines"
     : affectsExams
-      ? 'Exam notifications may be incomplete'
+      ? 'Plan may be missing exams'
     : 'Source data failed to refresh'
   const sourceNames = normalizedFailures.map((failure) => failure.source).filter(Boolean)
 
