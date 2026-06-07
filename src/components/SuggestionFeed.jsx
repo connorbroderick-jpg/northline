@@ -46,6 +46,10 @@ function getStatusTagClasses(tag) {
     return 'bg-white/10 text-[color:var(--text-primary)]'
   }
 
+  if (['Plan', 'Focus', 'Risk', 'Progress', 'Schedule', 'Recovery', 'Food', 'Ignore', 'Conflict', 'Cleanup'].includes(tag)) {
+    return 'bg-emerald-100/72 text-emerald-950'
+  }
+
   return 'bg-white/10 text-[color:var(--text-primary)]'
 }
 
@@ -136,6 +140,33 @@ function getCategoryTag(suggestion) {
   return allowedCategories.has(category) ? category : 'Task'
 }
 
+function isDailyAiBriefingV2Card(suggestion) {
+  return suggestion.aiBriefingVersion === 2 ||
+    suggestion.cardGroup === 'daily_ai_v2' ||
+    String(suggestion.sourceStatus ?? '').includes('Daily AI Briefing v2')
+}
+
+function getDailyAiBriefingV2Tag(suggestion) {
+  const normalizedType = String(suggestion.cardType ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+  const labels = {
+    plan: 'Plan',
+    focus: 'Focus',
+    risk: 'Risk',
+    progress: 'Progress',
+    schedule: 'Schedule',
+    recovery: 'Recovery',
+    food: 'Food',
+    ignore: 'Ignore',
+    conflict: 'Conflict',
+    cleanup: 'Cleanup',
+  }
+
+  return labels[normalizedType] || 'Plan'
+}
+
 function isTimeBoundSuggestion(suggestion) {
   const categoryTag = getCategoryTag(suggestion)
   const metadataGroup = String(suggestion.sourceMetadata?.groupName ?? '')
@@ -202,6 +233,10 @@ function getStatusTag(suggestion) {
 }
 
 function getSuggestionTags(suggestion) {
+  if (isDailyAiBriefingV2Card(suggestion)) {
+    return [getDailyAiBriefingV2Tag(suggestion)]
+  }
+
   return [getStatusTag(suggestion), getCategoryTag(suggestion)]
     .filter(Boolean)
     .filter((tag, index, tags) => tags.indexOf(tag) === index)
@@ -346,7 +381,69 @@ function formatRelativeDue(value, source) {
   return `${prefix} ${formatDueDate(value)}`
 }
 
-function getCompactSubtitle(suggestion) {
+function getAiScheduleBlock(suggestion) {
+  const block = suggestion.sourcePayload?.aiScheduleBlock
+
+  if (!block || typeof block !== 'object' || Array.isArray(block)) {
+    return null
+  }
+
+  const start = block.start ? new Date(block.start) : null
+  const end = block.end ? new Date(block.end) : null
+
+  if (!start || !end || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
+    return null
+  }
+
+  return {
+    ...block,
+    start,
+    end,
+    durationMinutes: Math.max(1, Math.round((end.getTime() - start.getTime()) / 60000)),
+  }
+}
+
+function formatBlockMinutes(minutes) {
+  const safeMinutes = Math.max(0, Math.round(minutes))
+
+  return `${safeMinutes} min`
+}
+
+function getAiScheduleSubtitle(suggestion, now = new Date()) {
+  const block = getAiScheduleBlock(suggestion)
+
+  if (!block) {
+    return ''
+  }
+
+  const startsInMinutes = Math.ceil((block.start.getTime() - now.getTime()) / 60000)
+  const minutesLeft = Math.ceil((block.end.getTime() - now.getTime()) / 60000)
+  const plannedMinutes = formatBlockMinutes(block.durationMinutes)
+
+  if (startsInMinutes > 0) {
+    return `Starts in ${formatBlockMinutes(startsInMinutes)} \u00b7 ${plannedMinutes} planned`
+  }
+
+  if (minutesLeft > 0 && minutesLeft <= 10) {
+    return `Wrap up soon \u00b7 ${formatBlockMinutes(minutesLeft)} left`
+  }
+
+  if (minutesLeft > 0) {
+    return `In progress \u00b7 ${formatBlockMinutes(minutesLeft)} left`
+  }
+
+  return 'Block passed \u00b7 reschedule or mark progress'
+}
+
+function getCompactSubtitle(suggestion, now = new Date()) {
+  if (isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule') {
+    const liveSubtitle = getAiScheduleSubtitle(suggestion, now)
+
+    if (liveSubtitle) {
+      return liveSubtitle
+    }
+  }
+
   const tags = getSuggestionTags(suggestion)
   const searchText = getSuggestionSearchText(suggestion)
   const categoryTag = getCategoryTag(suggestion)
@@ -415,7 +512,36 @@ function getSourceFreshness(suggestion, fallbackTimestamp = null) {
   return [sourceName, health, freshness].filter(Boolean).join(' · ')
 }
 
+function getAiBriefingV2ExpandedSections(suggestion) {
+  const sourcesUsed = Array.isArray(suggestion.sourcesUsed)
+    ? suggestion.sourcesUsed.filter(Boolean)
+    : []
+
+  return [
+    {
+      title: 'Recommendation',
+      items: [suggestion.recommendation || suggestion.details || suggestion.summary || suggestion.short],
+    },
+    {
+      title: 'Reason',
+      items: [suggestion.reason || suggestion.why],
+    },
+    {
+      title: 'Next step',
+      items: [suggestion.nextStep || suggestion.recommendedAction || suggestion.actionLabel],
+    },
+    {
+      title: 'Sources used',
+      items: sourcesUsed.length ? sourcesUsed : ['Compact planning context'],
+    },
+  ].filter((section) => section.items?.filter(Boolean).length)
+}
+
 function getExpandedSections(suggestion, fallbackTimestamp = null) {
+  if (isDailyAiBriefingV2Card(suggestion)) {
+    return getAiBriefingV2ExpandedSections(suggestion)
+  }
+
   const visibleDetailSections = Array.isArray(suggestion.detailSections)
     ? suggestion.detailSections.filter((section) => !isSourceDetailSection(section))
     : []
@@ -1576,6 +1702,7 @@ function SuggestionCard({
   suggestion,
 }) {
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false)
+  const [scheduleSubtitleNow, setScheduleSubtitleNow] = useState(() => new Date())
   const cardRef = useRef(null)
   const DismissIcon = commonIconMap.close
   const FocusIcon = commonIconMap.focus
@@ -1595,7 +1722,8 @@ function SuggestionCard({
   const feedbackLabel = feedbackEntry ? INSIGHT_FEEDBACK_LABELS[feedbackEntry.value] : ''
   const FeedbackSelectedIcon = commonIconMap.handled
   const displayTitle = template?.title || cleanDisplayTitle(suggestion)
-  const compactSubtitle = template?.subtitle || getCompactSubtitle(suggestion)
+  const hasLiveScheduleSubtitle = isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule' && getAiScheduleBlock(suggestion)
+  const compactSubtitle = template?.subtitle || getCompactSubtitle(suggestion, scheduleSubtitleNow)
   const sourceFreshness = template?.source || getSourceFreshness(suggestion)
   const tags = template?.visibleTags?.slice(0, 2) || getSuggestionTags(suggestion)
   const expandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
@@ -1632,6 +1760,18 @@ function SuggestionCard({
   const handleStartFocus = (options = {}) => {
     onStartFocus(suggestion, options)
   }
+
+  useEffect(() => {
+    if (!hasLiveScheduleSubtitle) {
+      return undefined
+    }
+
+    const interval = window.setInterval(() => {
+      setScheduleSubtitleNow(new Date())
+    }, 30000)
+
+    return () => window.clearInterval(interval)
+  }, [hasLiveScheduleSubtitle])
 
   useEffect(() => {
     if (!isActionMenuOpen) {

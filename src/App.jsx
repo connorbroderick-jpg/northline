@@ -131,6 +131,16 @@ const SOURCE_CACHE_KEYS = {
   whoop: 'whoop',
 }
 const requiredBriefingCardOrder = [
+  'plan',
+  'focus',
+  'schedule',
+  'risk',
+  'conflict',
+  'progress',
+  'recovery',
+  'food',
+  'ignore',
+  'cleanup',
   'daily_schedule',
   'next_best_action',
   'risk_radar',
@@ -2435,7 +2445,11 @@ function App() {
           const metrics = [
             {
               label: 'Daily briefing',
-              value: `Cooldown only (${aiUsageSettings.briefingCooldownMinutes} min)`,
+              value: `${todayAiUsage.briefingRefreshesToday} / ${aiUsageSettings.briefingDailyLimit} today`,
+            },
+            {
+              label: 'Briefing cache',
+              value: `${aiUsageSettings.aiCacheMinutes} min`,
             },
             { label: 'Cards returned', value: briefingState.cards.length },
             {
@@ -2460,7 +2474,7 @@ function App() {
             },
             {
               label: 'Briefings today',
-              value: `${todayAiUsage.briefingRefreshesToday} / no daily cap`,
+              value: `${todayAiUsage.briefingRefreshesToday} / ${aiUsageSettings.briefingDailyLimit}`,
             },
             {
               label: 'Direct cooldown',
@@ -2606,7 +2620,8 @@ function App() {
     },
     [
       aiStatus.mode,
-      aiUsageSettings.briefingCooldownMinutes,
+      aiUsageSettings.aiCacheMinutes,
+      aiUsageSettings.briefingDailyLimit,
       aiUsageSettings.directQuestionCooldownMinutes,
       aiUsageSettings.maxWeekForecastsPerDay,
       aiUsageSettings.maxDirectQuestionsPerDay,

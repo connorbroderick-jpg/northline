@@ -16,6 +16,16 @@ const STORAGE_KEYS = {
 }
 
 const REQUIRED_BRIEFING_CARD_ORDER = [
+  'plan',
+  'focus',
+  'schedule',
+  'risk',
+  'conflict',
+  'progress',
+  'recovery',
+  'food',
+  'ignore',
+  'cleanup',
   'daily_schedule',
   'next_best_action',
   'risk_radar',
@@ -69,7 +79,11 @@ const DEFAULT_SOURCE_SNAPSHOT_CACHE = {
 }
 
 export const DEFAULT_AI_USAGE_SETTINGS = {
-  briefingDailyLimit: null,
+  aiEnabled: true,
+  model: '',
+  maxAiRefreshesPerDay: 4,
+  aiCacheMinutes: 60,
+  briefingDailyLimit: 4,
   briefingCooldownMinutes: 5,
   weekForecastCooldownMinutes: 15,
   maxWeekForecastsPerDay: 3,
@@ -827,9 +841,27 @@ function normalizeAiUsageSettings(value) {
   }
 
   return {
+    aiEnabled:
+      typeof value.aiEnabled === 'boolean'
+        ? value.aiEnabled
+        : DEFAULT_AI_USAGE_SETTINGS.aiEnabled,
+    model:
+      typeof value.model === 'string'
+        ? value.model.trim()
+        : DEFAULT_AI_USAGE_SETTINGS.model,
+    maxAiRefreshesPerDay:
+      Number.isFinite(value.maxAiRefreshesPerDay) && value.maxAiRefreshesPerDay >= 0
+        ? value.maxAiRefreshesPerDay
+        : Number.isFinite(value.briefingDailyLimit) && value.briefingDailyLimit >= 0
+          ? value.briefingDailyLimit
+          : DEFAULT_AI_USAGE_SETTINGS.maxAiRefreshesPerDay,
+    aiCacheMinutes:
+      Number.isFinite(value.aiCacheMinutes) && value.aiCacheMinutes >= 0
+        ? value.aiCacheMinutes
+        : DEFAULT_AI_USAGE_SETTINGS.aiCacheMinutes,
     briefingDailyLimit:
       value.briefingDailyLimit === null || value.briefingDailyLimit === false
-        ? null
+        ? DEFAULT_AI_USAGE_SETTINGS.briefingDailyLimit
         : Number.isFinite(value.briefingDailyLimit) && value.briefingDailyLimit >= 0
           ? value.briefingDailyLimit
           : DEFAULT_AI_USAGE_SETTINGS.briefingDailyLimit,

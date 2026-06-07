@@ -151,5 +151,10 @@ export function normalizeSuggestionCard(card) {
     cardType: card.cardType ?? null,
     cardGroup: card.cardGroup ?? null,
     issueKey: card.issueKey || stableParts || null,
+    aiBriefingVersion: card.aiBriefingVersion ?? null,
+    recommendation: card.recommendation ?? null,
+    reason: card.reason ?? null,
+    nextStep: card.nextStep ?? null,
+    confidence: card.confidence ?? null,
   }
 }

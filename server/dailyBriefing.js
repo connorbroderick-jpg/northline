@@ -1,15 +1,26 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { getBrownDiningSnapshot } from './brownDining.js'
 import { getBrownEventsSnapshot } from './brownEvents.js'
 import { getGoogleCalendarSnapshot } from './googleCalendar.js'
 import { getGoogleSheetsSnapshot } from './googleSheets.js'
 import { getTodoistTasksSnapshot } from './todoistTasks.js'
 import { getWhoopSnapshot } from './whoop.js'
+import { getRuntimeDataPath } from './runtimePaths.js'
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000
-const BRIEFING_MAX_OUTPUT_TOKENS = 12000
+const BRIEFING_MAX_OUTPUT_TOKENS = 2200
 const BRIEFING_CONTEXT_CHAR_BUDGET = 8500
 const DEFAULT_OPENAI_BRIEFING_MODEL = 'gpt-5-mini'
 const DEFAULT_OPENAI_REASONING_LEVEL = 'low'
+const BRIEFING_PROMPT_VERSION = 'daily-briefing-v2.0'
+const AI_BRIEFING_CACHE_PATH = getRuntimeDataPath('cache', 'daily-ai-briefing-v2-cache.json')
+const AI_BRIEFING_HISTORY_PATH = getRuntimeDataPath('cache', 'daily-ai-briefing-v2-history.json')
+const AI_BRIEFING_HISTORY_LIMIT = 14
+const DEFAULT_AI_CACHE_MINUTES = 60
+const DEFAULT_AI_DAILY_GENERATION_LIMIT = 4
+const MAX_AI_BRIEFING_CARDS = 5
 const MAX_OPENAI_ERROR_MESSAGE_LENGTH = 240
 const MAX_FEEDBACK_SUMMARY_CHARS = 900
 const MAX_AI_PREFERENCE_SUMMARY_CHARS = 1000
@@ -19,6 +30,43 @@ const DEFAULT_AI_BRIEFING_CATEGORY = 'AI'
 const DEFAULT_AI_BRIEFING_DECISION_LABEL = 'Insight'
 const DEFAULT_AI_BRIEFING_SOURCE = 'AI Briefing'
 const MAX_MANUAL_READINESS_CHARS = 500
+const AI_BRIEFING_V2_TYPES = [
+  'plan',
+  'focus',
+  'risk',
+  'progress',
+  'schedule',
+  'recovery',
+  'food',
+  'ignore',
+  'conflict',
+  'cleanup',
+]
+const AI_BRIEFING_V2_LABELS = {
+  plan: 'Plan',
+  focus: 'Focus',
+  risk: 'Risk',
+  progress: 'Progress',
+  schedule: 'Schedule',
+  recovery: 'Recovery',
+  food: 'Food',
+  ignore: 'Ignore',
+  conflict: 'Conflict',
+  cleanup: 'Cleanup',
+}
+const AI_BRIEFING_V2_CARD_ORDER = [
+  'plan',
+  'focus',
+  'schedule',
+  'risk',
+  'conflict',
+  'progress',
+  'recovery',
+  'food',
+  'ignore',
+  'cleanup',
+]
+const AI_BRIEFING_V2_ALLOWED_CONFIDENCE = ['low', 'medium', 'high']
 const REQUIRED_CARD_TYPES = [
   'todays_move',
   'best_block',
@@ -1340,9 +1388,303 @@ function compactWhoop(snapshot = {}) {
 function compactSettings(settings = {}) {
   return {
     modelPreference: settings.modelPreference ?? null,
+    aiEnabled: settings.aiEnabled ?? true,
+    model: normalizeOptionalText(settings.model, 80),
+    maxAiRefreshesPerDay: Number.isFinite(settings.maxAiRefreshesPerDay)
+      ? settings.maxAiRefreshesPerDay
+      : Number.isFinite(settings.briefingDailyLimit)
+        ? settings.briefingDailyLimit
+        : null,
+    aiCacheMinutes: Number.isFinite(settings.aiCacheMinutes)
+      ? settings.aiCacheMinutes
+      : Number.isFinite(settings.briefingCacheMinutes)
+        ? settings.briefingCacheMinutes
+        : null,
     reasoningLevel: settings.reasoningLevel ?? null,
     autoRefreshEnabled: Boolean(settings.autoRefreshEnabled),
+    sleepTime: normalizeOptionalText(settings.sleepTime, 48),
+    focusGoal: normalizeOptionalText(settings.focusGoal, 64),
+    planningStyle: normalizeOptionalText(settings.planningStyle, 80),
+    riskTolerance: normalizeOptionalText(settings.riskTolerance, 80),
   }
+}
+
+function stableStringify(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`
+  }
+
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+      .join(',')}}`
+  }
+
+  return JSON.stringify(value)
+}
+
+function createSha256Hash(value) {
+  return crypto.createHash('sha256').update(stableStringify(value)).digest('hex')
+}
+
+async function readJsonFile(filePath, fallbackValue) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8'))
+  } catch {
+    return fallbackValue
+  }
+}
+
+async function writeJsonFile(filePath, value) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true })
+  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+}
+
+function getLocalDateKey(value = new Date()) {
+  const date = parseDate(value) ?? new Date()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+
+  return `${date.getFullYear()}-${month}-${day}`
+}
+
+function stripEmptyValues(value) {
+  if (Array.isArray(value)) {
+    return value.map(stripEmptyValues).filter((item) => {
+      if (item === null || item === undefined || item === '') {
+        return false
+      }
+
+      if (Array.isArray(item)) {
+        return item.length > 0
+      }
+
+      if (typeof item === 'object') {
+        return Object.keys(item).length > 0
+      }
+
+      return true
+    })
+  }
+
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value)
+        .map(([key, nestedValue]) => [key, stripEmptyValues(nestedValue)])
+        .filter(([, nestedValue]) => {
+          if (nestedValue === null || nestedValue === undefined || nestedValue === '') {
+            return false
+          }
+
+          if (Array.isArray(nestedValue)) {
+            return nestedValue.length > 0
+          }
+
+          if (typeof nestedValue === 'object') {
+            return Object.keys(nestedValue).length > 0
+          }
+
+          return true
+        }),
+    )
+  }
+
+  return value
+}
+
+function compactNamedItem(item, fallbackType = 'item') {
+  const name = normalizeOptionalText(
+    item.assignment ?? item.title ?? item.project ?? item.item ?? item.company ?? item.topic ?? item.diningHall,
+    100,
+  )
+
+  if (!name) {
+    return null
+  }
+
+  return stripEmptyValues({
+    id: normalizeOptionalText(item.id ?? item.sourceId ?? name, 120),
+    type: fallbackType,
+    name,
+    course: normalizeOptionalText(item.course, 64),
+    priority: item.priority ?? null,
+    status: normalizeOptionalText(item.status, 64),
+    dueDate: item.dueDate ?? item.deadline ?? item.reviewDate ?? null,
+    daysUntilDue: item.daysUntilDue ?? item.daysUntilDeadline ?? item.daysUntilReview ?? null,
+    overdue: Boolean(item.isOverdue),
+    estimatedTime: normalizeOptionalText(item.estimatedTime, 48),
+    lastWork: normalizeOptionalText(item.lastWork ?? item.daysSinceWork, 80),
+    nextStep: normalizeOptionalText(item.nextStep, 140),
+    weeklyGoal: normalizeOptionalText(item.hoursPerWeek, 80),
+    note: normalizeOptionalText(item.note, 140),
+  })
+}
+
+function getAssignmentStatusSummary(context) {
+  const assignments = context.googleSheets?.assignments ?? []
+  const projects = context.googleSheets?.activeProjects ?? []
+
+  return {
+    overdueAssignments: assignments.filter((assignment) => assignment.isOverdue).map((assignment) => assignment.assignment).slice(0, 5),
+    dueSoonAssignments: assignments
+      .filter((assignment) => isNumber(assignment.daysUntilDue) && assignment.daysUntilDue >= 0 && assignment.daysUntilDue <= 3)
+      .map((assignment) => assignment.assignment)
+      .slice(0, 5),
+    activeProjects: projects.map((project) => ({
+      project: project.project,
+      status: project.status,
+      deadline: project.deadline,
+      nextStep: project.nextStep,
+      daysSinceWork: project.daysSinceWork,
+    })).slice(0, 6),
+  }
+}
+
+function buildHistoryPatternSummary(historyEntries = [], context = {}) {
+  const recentEntries = historyEntries.slice(-7)
+  const repeatedCards = new Map()
+  const repeatedProjectSteps = []
+  const staleAssignments = []
+  const currentAssignments = new Set((context.googleSheets?.assignments ?? []).map((item) => item.assignment).filter(Boolean))
+
+  for (const entry of recentEntries) {
+    for (const title of entry.cardTitles ?? []) {
+      const normalizedTitle = String(title ?? '').toLowerCase()
+      repeatedCards.set(normalizedTitle, (repeatedCards.get(normalizedTitle) ?? 0) + 1)
+    }
+  }
+
+  for (const assignment of currentAssignments) {
+    const appearances = recentEntries.filter((entry) =>
+      JSON.stringify(entry.statusSnapshot ?? {}).toLowerCase().includes(String(assignment).toLowerCase()),
+    ).length
+
+    if (appearances >= 2) {
+      staleAssignments.push(`${assignment} appeared in ${appearances} recent briefings`)
+    }
+  }
+
+  const previousSnapshots = recentEntries.map((entry) => entry.statusSnapshot?.activeProjects ?? []).flat()
+
+  for (const project of context.googleSheets?.activeProjects ?? []) {
+    if (!project.project || !project.nextStep) {
+      continue
+    }
+
+    const unchangedCount = previousSnapshots.filter((snapshotProject) =>
+      snapshotProject?.project === project.project &&
+      snapshotProject?.nextStep === project.nextStep
+    ).length
+
+    if (unchangedCount >= 2) {
+      repeatedProjectSteps.push(`${project.project} next step unchanged for ${unchangedCount} briefings`)
+    }
+  }
+
+  return stripEmptyValues({
+    recentTopRecommendedItems: recentEntries.map((entry) => entry.topRecommendedItem).filter(Boolean).slice(-5),
+    repeatedCardTitles: [...repeatedCards.entries()]
+      .filter(([, count]) => count >= 2)
+      .map(([title, count]) => ({ title, count }))
+      .slice(0, 5),
+    staleAssignments: staleAssignments.slice(0, 5),
+    unchangedProjectNextSteps: repeatedProjectSteps.slice(0, 5),
+  })
+}
+
+function getWhoopBand(label, score = null) {
+  const normalizedLabel = String(label ?? '').toLowerCase()
+
+  if (normalizedLabel.includes('low') || normalizedLabel.includes('poor') || normalizedLabel.includes('red')) {
+    return 'low'
+  }
+
+  if (normalizedLabel.includes('high') || normalizedLabel.includes('good') || normalizedLabel.includes('green')) {
+    return 'high'
+  }
+
+  if (isNumber(score)) {
+    if (score < 34) {
+      return 'low'
+    }
+
+    if (score >= 67) {
+      return 'high'
+    }
+  }
+
+  return label || score !== null ? 'medium' : null
+}
+
+function buildCompactAiContextV2(context, historyEntries = []) {
+  const assignments = context.googleSheets?.assignments ?? []
+  const projects = context.googleSheets?.activeProjects ?? []
+  const calendar = context.googleCalendar ?? {}
+  const whoop = context.whoop ?? null
+  const diningOptions = [
+    ...(context.brownDining?.lunch ?? []).slice(0, 2),
+    ...(context.brownDining?.dinner ?? []).slice(0, 2),
+  ]
+
+  return stripEmptyValues({
+    today: String(context.currentDate ?? new Date().toISOString()).slice(0, 10),
+    calendarBlocks: {
+      timedToday: (calendar.todayTimedEvents ?? []).slice(0, 6).map((event) => ({
+        title: event.title,
+        start: event.start,
+        end: event.end,
+        location: event.location,
+      })),
+      usableWindowsToday: (calendar.usableWindowsToday ?? []).slice(0, 4).map((block) => ({
+        title: block.suggestedUse,
+        start: block.start,
+        end: block.end,
+        durationMinutes: block.estimatedMinutes,
+        label: block.label,
+      })),
+      nextEvent: calendar.nextEvent,
+    },
+    topAssignments: {
+      overdue: assignments.filter((assignment) => assignment.isOverdue).map((assignment) => compactNamedItem(assignment, 'assignment')).filter(Boolean).slice(0, 4),
+      due: assignments
+        .filter((assignment) => isNumber(assignment.daysUntilDue) && assignment.daysUntilDue >= 0 && assignment.daysUntilDue <= 7)
+        .map((assignment) => compactNamedItem(assignment, 'assignment'))
+        .filter(Boolean)
+        .slice(0, 5),
+    },
+    exams: (context.googleSheets?.topicsForReview ?? [])
+      .filter((topic) => /\b(exam|quiz|midterm|final)\b/i.test(`${topic.topic} ${topic.note}`))
+      .map((topic) => compactNamedItem(topic, 'exam'))
+      .filter(Boolean)
+      .slice(0, 4),
+    activeProjects: projects.map((project) => compactNamedItem(project, 'project')).filter(Boolean).slice(0, 6),
+    adminDeadlines: (context.googleSheets?.adminDeadlines ?? []).map((item) => compactNamedItem(item, 'admin')).filter(Boolean).slice(0, 4),
+    whoop: whoop
+      ? {
+          workoutLoggedToday: Boolean(whoop.workouts?.loggedToday),
+          recoveryBand: getWhoopBand(whoop.recovery?.label, whoop.recovery?.score),
+          sleepBand: getWhoopBand(whoop.sleep?.label, whoop.sleep?.sleepPerformancePercentage),
+          strainBand: getWhoopBand(whoop.strain?.label, whoop.strain?.today),
+          workoutType: whoop.workouts?.latestWorkoutToday?.sportName ?? null,
+        }
+      : null,
+    diningOptions: diningOptions.map((meal) => ({
+      meal: meal.meal,
+      hall: meal.diningHall,
+      usefulOptions: normalizeStringList(meal.proteinOptions?.length ? meal.proteinOptions : meal.mainOptions, 3, 80),
+      hours: meal.mealHours,
+    })),
+    userSettings: {
+      sleepTime: context.settings?.sleepTime ?? null,
+      focusGoal: context.settings?.focusGoal ?? context.focus?.dailyGoalMinutes ?? null,
+      planningStyle: context.settings?.planningStyle ?? context.settings?.modelPreference ?? null,
+      riskTolerance: context.settings?.riskTolerance ?? null,
+      manualReadiness: context.manualReadiness ?? null,
+    },
+    recentHistory: buildHistoryPatternSummary(historyEntries, context),
+    sourceFailures: context.sourceFailures,
+  })
 }
 
 function compactActiveInsights(activeInsights = []) {
@@ -2057,6 +2399,7 @@ function getDescriptionFields(description) {
   }
 }
 
+// eslint-disable-next-line no-unused-vars
 function buildBriefingFallbackInsightCard(message, mode, createdAt = new Date().toISOString()) {
   return normalizeBriefingCard(
     {
@@ -2887,6 +3230,7 @@ function buildFallbackDiningCard(context, mealPeriod, createdAt = new Date().toI
   })
 }
 
+// eslint-disable-next-line no-unused-vars
 function buildDeterministicBriefingCards(context, mode = 'mock') {
   const createdAt = new Date().toISOString()
   const cards = []
@@ -3257,6 +3601,7 @@ function buildDeterministicBriefingCards(context, mode = 'mock') {
   return normalizeBriefingCards(cards, mode)
 }
 
+// eslint-disable-next-line no-unused-vars
 function ensureRequiredBriefingCards(context, cards, mode = 'live') {
   const requestedRequiredTypes = getRequiredCardTypesForContext(context)
   const returnedRequiredTypes = [...new Set(cards.map((card) => card.cardType).filter((cardType) =>
@@ -3609,6 +3954,11 @@ function buildBriefingResponse({
   summary,
   syncedAt,
   sourceStatuses,
+  cacheSource = null,
+  compactContextHash = null,
+  promptVersion = BRIEFING_PROMPT_VERSION,
+  scheduleBlocks = [],
+  ignoreToday = [],
 }) {
   const normalizedCards = Array.isArray(cards) ? cards : cards ? [cards] : []
   const cardGroupCounts = normalizedCards.reduce((counts, card) => {
@@ -3629,14 +3979,366 @@ function buildBriefingResponse({
     mode,
     status,
     cards: normalizedCards,
+    scheduleBlocks,
+    ignoreToday,
     summary: summary || message,
     message: message || summary || '',
     syncedAt,
     refreshedAt: syncedAt,
     sourceStatuses,
+    cacheSource,
+    compactContextHash,
+    promptVersion,
   }
 }
 
+function normalizeAiBriefingV2Type(value) {
+  const normalizedType = slugify(value).replace(/-/g, '_')
+
+  if (AI_BRIEFING_V2_TYPES.includes(normalizedType)) {
+    return normalizedType
+  }
+
+  if (normalizedType === 'today_s_move' || normalizedType === 'todays_move') {
+    return 'plan'
+  }
+
+  if (normalizedType === 'best_block' || normalizedType === 'work_schedule_plan') {
+    return 'schedule'
+  }
+
+  if (normalizedType === 'constraint') {
+    return 'conflict'
+  }
+
+  if (normalizedType === 'ignore_today') {
+    return 'ignore'
+  }
+
+  return null
+}
+
+function getAiBriefingV2TypeLabel(type) {
+  return AI_BRIEFING_V2_LABELS[type] ?? 'Plan'
+}
+
+function getAiBriefingV2Urgency(type, confidence = 'medium') {
+  const baseUrgency = {
+    plan: 4,
+    focus: 4,
+    risk: 4,
+    progress: 3,
+    schedule: 3,
+    recovery: 2,
+    food: 2,
+    ignore: 1,
+    conflict: 4,
+    cleanup: 2,
+  }[type] ?? 3
+
+  return confidence === 'low' ? Math.max(1, baseUrgency - 1) : baseUrgency
+}
+
+function normalizeBriefingV2Card(rawCard, index, mode, createdAt) {
+  if (!rawCard || typeof rawCard !== 'object' || Array.isArray(rawCard)) {
+    return null
+  }
+
+  const type = normalizeAiBriefingV2Type(rawCard.type)
+  const title = normalizeOptionalText(rawCard.title, 70)
+  const subtitle = normalizeOptionalText(rawCard.subtitle, 140)
+  const recommendation = normalizeOptionalText(rawCard.recommendation, 360)
+  const reason = normalizeOptionalText(rawCard.reason, 360)
+  const nextStep = normalizeOptionalText(rawCard.nextStep, 220)
+  const confidence = AI_BRIEFING_V2_ALLOWED_CONFIDENCE.includes(String(rawCard.confidence ?? '').toLowerCase())
+    ? String(rawCard.confidence).toLowerCase()
+    : 'medium'
+
+  if (!type || !title || !recommendation || !reason || !nextStep) {
+    return null
+  }
+
+  const sourcesUsed = normalizeStringList(rawCard.sourcesUsed, 6, 48)
+  const typeLabel = getAiBriefingV2TypeLabel(type)
+
+  return {
+    id: `briefing-v2-${type}-${slugify(title) || index}`,
+    cardGroup: 'daily_ai_v2',
+    cardType: type,
+    aiBriefingVersion: 2,
+    category: typeLabel,
+    decisionLabel: typeLabel,
+    title,
+    short: subtitle || recommendation,
+    summary: subtitle || recommendation,
+    details: recommendation,
+    why: reason,
+    recommendedAction: nextStep,
+    urgency: getAiBriefingV2Urgency(type, confidence),
+    source: 'Daily AI Briefing',
+    sourceStatus: `Daily AI Briefing v2 / ${mode}`,
+    sourcesUsed,
+    dueDate: null,
+    estimatedTime: '',
+    createdAt,
+    confidence,
+    recommendation,
+    reason,
+    nextStep,
+    detailSections: [
+      { title: 'Recommendation', items: [recommendation] },
+      { title: 'Reason', items: [reason] },
+      { title: 'Next step', items: [nextStep] },
+      { title: 'Sources used', items: sourcesUsed.length ? sourcesUsed : ['Compact planning context'] },
+    ],
+  }
+}
+
+function normalizeScheduleBlock(rawBlock, index, createdAt) {
+  if (!rawBlock || typeof rawBlock !== 'object' || Array.isArray(rawBlock)) {
+    return null
+  }
+
+  const title = normalizeOptionalText(rawBlock.title, 70)
+  const start = parseDate(rawBlock.start)
+  const end = parseDate(rawBlock.end)
+  const task = normalizeOptionalText(rawBlock.task, 100)
+  const reason = normalizeOptionalText(rawBlock.reason, 220)
+
+  if (!title || !start || !end || end <= start || !task || !reason) {
+    return null
+  }
+
+  return {
+    title,
+    start: start.toISOString(),
+    end: end.toISOString(),
+    task,
+    reason,
+    durationMinutes: Math.max(1, Math.round((end.getTime() - start.getTime()) / 60000)),
+    createdAt,
+    index,
+  }
+}
+
+function buildScheduleBlockCard(block, mode = 'live') {
+  return {
+    id: `briefing-v2-schedule-${String(block.start).slice(0, 16)}-${slugify(block.task) || block.index}`,
+    cardGroup: 'daily_ai_v2',
+    cardType: 'schedule',
+    aiBriefingVersion: 2,
+    category: 'Schedule',
+    decisionLabel: 'Schedule',
+    title: block.title,
+    short: `${block.task} / ${block.durationMinutes} min planned`,
+    summary: `${block.task} / ${block.durationMinutes} min planned`,
+    details: `Recommendation: ${block.task}`,
+    why: block.reason,
+    recommendedAction: 'Start this block when it opens, or reschedule it if the window has passed.',
+    urgency: 3,
+    source: 'Daily AI Briefing',
+    sourceStatus: `Daily AI Briefing v2 / ${mode}`,
+    sourcesUsed: ['Google Calendar'],
+    dueDate: block.start,
+    estimatedTime: `${block.durationMinutes} min`,
+    createdAt: block.createdAt,
+    confidence: 'medium',
+    recommendation: `Use this block for ${block.task}.`,
+    reason: block.reason,
+    nextStep: 'Start or reschedule this block.',
+    sourcePayload: {
+      aiScheduleBlock: {
+        title: block.title,
+        start: block.start,
+        end: block.end,
+        task: block.task,
+        reason: block.reason,
+        durationMinutes: block.durationMinutes,
+      },
+    },
+    detailSections: [
+      { title: 'Recommendation', items: [`Use this block for ${block.task}.`] },
+      { title: 'Reason', items: [block.reason] },
+      { title: 'Next step', items: ['Start this block when it opens, or reschedule it if the window has passed.'] },
+      { title: 'Sources used', items: ['Google Calendar'] },
+    ],
+  }
+}
+
+function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date().toISOString()) {
+  if (!rawOutput || typeof rawOutput !== 'object' || Array.isArray(rawOutput)) {
+    throw new Error('Daily AI Briefing v2 output must be a JSON object.')
+  }
+
+  const rawCards = Array.isArray(rawOutput.cards) ? rawOutput.cards : []
+  const cards = rawCards
+    .map((card, index) => normalizeBriefingV2Card(card, index, mode, createdAt))
+    .filter(Boolean)
+  const scheduleBlocks = (Array.isArray(rawOutput.scheduleBlocks) ? rawOutput.scheduleBlocks : [])
+    .map((block, index) => normalizeScheduleBlock(block, index, createdAt))
+    .filter(Boolean)
+    .slice(0, 2)
+  const ignoreToday = normalizeStringList(rawOutput.ignoreToday, 8, 80)
+  const scheduleCardBudget = Math.min(scheduleBlocks.length, MAX_AI_BRIEFING_CARDS - 1)
+  const allCards = cards.slice(0, MAX_AI_BRIEFING_CARDS - scheduleCardBudget)
+
+  for (const scheduleBlock of scheduleBlocks) {
+    if (allCards.length >= MAX_AI_BRIEFING_CARDS) {
+      break
+    }
+
+    allCards.push(buildScheduleBlockCard(scheduleBlock, mode))
+  }
+
+  const dedupedCards = []
+  const seenTypesAndTitles = new Set()
+
+  for (const card of allCards.sort((left, right) => {
+    const orderDifference =
+      AI_BRIEFING_V2_CARD_ORDER.indexOf(left.cardType) - AI_BRIEFING_V2_CARD_ORDER.indexOf(right.cardType)
+
+    return orderDifference || (right.urgency ?? 0) - (left.urgency ?? 0)
+  })) {
+    const key = `${card.cardType}:${String(card.title).toLowerCase()}`
+
+    if (seenTypesAndTitles.has(key)) {
+      continue
+    }
+
+    dedupedCards.push(card)
+    seenTypesAndTitles.add(key)
+  }
+
+  if (!dedupedCards.length) {
+    throw new Error('Daily AI Briefing v2 output had no valid cards.')
+  }
+
+  return {
+    cards: dedupedCards.slice(0, MAX_AI_BRIEFING_CARDS),
+    scheduleBlocks,
+    ignoreToday,
+  }
+}
+
+function getFirstWorkItem(context) {
+  return (
+    context.googleSheets?.assignments?.[0] ??
+    context.todoist?.overdue?.[0] ??
+    context.todoist?.highPriority?.[0] ??
+    context.googleSheets?.projectsAtRisk?.[0] ??
+    context.googleSheets?.adminDeadlines?.[0] ??
+    null
+  )
+}
+
+function getItemName(item) {
+  return item?.assignment ?? item?.title ?? item?.project ?? item?.item ?? item?.company ?? 'the top item'
+}
+
+function buildFallbackV2RawOutput(context, historyEntries = []) {
+  const topItem = getFirstWorkItem(context)
+  const topName = getItemName(topItem)
+  const workBlock =
+    context.googleCalendar?.bestDeepWorkBlock ??
+    context.googleCalendar?.bestUsableWindowToday ??
+    context.googleCalendar?.usableWindowsToday?.[0] ??
+    null
+  const topRisk = context.riskCandidates?.[0]
+  const historyPattern = buildHistoryPatternSummary(historyEntries, context)
+  const workoutLoggedToday = Boolean(context.whoop?.workouts?.loggedToday)
+  const diningOption = pickMealOption([...(context.brownDining?.lunch ?? []), ...(context.brownDining?.dinner ?? [])])
+  const cards = [
+    {
+      type: 'plan',
+      title: "Today's Move",
+      subtitle: topItem ? `${topName} comes first.` : 'Keep the plan intentionally narrow.',
+      recommendation: topItem
+        ? `Finish one concrete pass on ${topName} before opening optional context.`
+        : 'Pick one useful work outcome and protect the first available focus window.',
+      reason: topItem
+        ? 'It has the strongest mix of deadline, priority, or stale-work pressure in the compact context.'
+        : 'No single source item dominates, so adding more cards would create noise instead of a plan.',
+      nextStep: workBlock ? `Use ${workBlock.label} for the first focused pass.` : 'Start a 25-minute focused pass now.',
+      sourcesUsed: ['Google Sheets', 'Todoist', 'Google Calendar'],
+      confidence: topItem ? 'high' : 'medium',
+    },
+    {
+      type: 'schedule',
+      title: 'Work/Schedule Plan',
+      subtitle: workBlock ? `${workBlock.label} is the cleanest block.` : 'Use the first clean opening.',
+      recommendation: workBlock
+        ? `Treat ${workBlock.label} as protected work time for ${topName}.`
+        : 'Use the first clean opening for the main move, then leave optional items parked.',
+      reason: 'The schedule should constrain the plan instead of becoming a separate notification stream.',
+      nextStep: 'Name the finish line before the block starts.',
+      sourcesUsed: ['Google Calendar'],
+      confidence: workBlock ? 'high' : 'medium',
+    },
+    {
+      type: topRisk?.type === 'conflict' ? 'conflict' : 'risk',
+      title: topRisk ? 'Risk or Conflict' : 'Risk Check',
+      subtitle: topRisk ? `${topRisk.title} is the main risk.` : 'No major risk stands out.',
+      recommendation: topRisk
+        ? `Keep ${topRisk.title} visible and handle it before optional work.`
+        : 'Do not manufacture urgency; follow the main move and review raw sources later.',
+      reason: topRisk
+        ? `${(topRisk.reasons ?? ['deadline or status pressure']).join(', ')}.`
+        : 'The compact context did not show a stronger deadline, stale-work, or conflict signal.',
+      nextStep: topRisk ? 'Write the exact blocker or complete the smallest next action.' : 'Leave lower-priority source cards alone today.',
+      sourcesUsed: ['Google Sheets', 'Todoist', 'Google Calendar'],
+      confidence: topRisk ? 'high' : 'medium',
+    },
+    {
+      type: 'progress',
+      title: 'Progress Pattern',
+      subtitle: historyPattern.staleAssignments?.[0] || historyPattern.unchangedProjectNextSteps?.[0] || 'Watch for repeat drift.',
+      recommendation:
+        historyPattern.staleAssignments?.length || historyPattern.unchangedProjectNextSteps?.length
+          ? 'Turn the repeated item into a concrete blocker or a completed first pass today.'
+          : 'Use today to create a visible status change on the main item.',
+      reason:
+        historyPattern.staleAssignments?.length || historyPattern.unchangedProjectNextSteps?.length
+          ? 'Recent briefing history shows at least one item recurring without enough status change.'
+          : 'A short status change is more useful than carrying the same vague next step forward.',
+      nextStep: 'Update the item after the first pass with done, blocked, or next.',
+      sourcesUsed: ['AI History', 'Google Sheets'],
+      confidence: historyEntries.length ? 'medium' : 'low',
+    },
+    {
+      type: workoutLoggedToday ? 'recovery' : diningOption ? 'food' : 'ignore',
+      title: workoutLoggedToday ? 'Recovery/Food/Ignore' : diningOption ? 'Food/Ignore' : 'Ignore Today',
+      subtitle: workoutLoggedToday ? 'Workout is already logged; recovery only.' : diningOption ? `${diningOption.diningHall} is available if useful.` : 'Optional context can wait.',
+      recommendation: workoutLoggedToday
+        ? 'Keep movement to mobility, stretching, walking, or rest, and do not add another normal workout by default.'
+        : diningOption
+          ? `Use ${diningOption.diningHall} as a simple option only if food timing matters; do not let dining planning compete with work.`
+          : 'Ignore dining, mild weather, and optional events unless they become time-sensitive.',
+      reason: workoutLoggedToday
+        ? 'WHOOP workout context can constrain schedule intensity, but it should not become medical or nutrition advice.'
+        : 'Food and optional context are useful only when they reduce friction around the main plan.',
+      nextStep: workoutLoggedToday ? 'Add a short recovery buffer or leave the space open.' : 'Leave optional cards in All until the main move is protected.',
+      sourcesUsed: workoutLoggedToday ? ['WHOOP', 'Google Calendar'] : ['Brown Dining', 'Brown Events', 'Weather'],
+      confidence: workoutLoggedToday || diningOption ? 'medium' : 'high',
+    },
+  ]
+  const scheduleBlocks = workBlock
+    ? [{
+        title: topItem ? `Focus: ${topName}` : 'Protected focus',
+        start: workBlock.start,
+        end: workBlock.end,
+        task: topName,
+        reason: 'This is the best usable calendar window from compact context.',
+      }]
+    : []
+
+  return {
+    cards,
+    scheduleBlocks,
+    ignoreToday: ['optional events', 'raw dining scan', 'low-priority source noise'],
+  }
+}
+
+// eslint-disable-next-line no-unused-vars
 function getBriefingInstructions() {
   const exampleCard = {
     id: 'briefing-next-best-action-data-structures',
@@ -3806,16 +4508,162 @@ function getBriefingInstructions() {
   ].join(' ')
 }
 
+function getBriefingV2Instructions() {
+  return [
+    'You are Northline, a private productivity planning engine.',
+    'Return strict JSON only. No markdown. No prose outside JSON.',
+    'Create 3 to 5 synthesized planning cards, not one card per source item.',
+    'Use only the compact context. Do not invent missing deadlines, events, WHOOP data, meals, tasks, or status.',
+    'Answer what matters most today, what changed or stayed stuck, the realistic work plan, the main risk, what should be ignored, and how WHOOP/workout context constrains the plan.',
+    'Card types must be only: plan, focus, risk, progress, schedule, recovery, food, ignore, conflict, cleanup.',
+    'Do not use generic tags like Info or Task.',
+    'Prefer these five card roles when useful: Today’s Move, Work/Schedule Plan, Risk or Conflict, Progress Pattern, Recovery/Food/Ignore.',
+    'It does not need all five roles every time.',
+    'Keep title and subtitle short. recommendation and reason must be 1 to 2 sentences. nextStep must be one concrete next step.',
+    'Use sourcesUsed as source names such as Assignments, Projects, Calendar, WHOOP, Dining, AI History.',
+    'Create scheduleBlocks only for realistic blocks already supported by usable calendar windows. Use ISO datetimes from context.',
+    'Do not do live countdown subtitles, due date math, card colors/icons, deterministic sorting, or repeated refresh logic.',
+    'WHOOP is only for readiness, recovery, training context, and schedule adjustment.',
+    'Do not prescribe calories, give diet advice, give medical advice, fake missing WHOOP data, or recommend another normal workout if workoutLoggedToday is true.',
+    'If workoutLoggedToday is true, next steps may include mobility, stretching, walking, or rest only.',
+    'Food may be a friction-reducing planning note, but do not prescribe calories or nutrition targets.',
+    'Use recentHistory to identify stale patterns: repeated overdue assignments, unchanged project next steps, deadline approach without status change, or repeated missed blocks when available.',
+    'Be direct and human: name exact tasks/projects/blocks when available and make tradeoffs explicit.',
+  ].join(' ')
+}
+
+function getBriefingV2JsonSchema() {
+  return {
+    name: 'daily_ai_briefing_v2',
+    strict: true,
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['cards', 'scheduleBlocks', 'ignoreToday'],
+      properties: {
+        cards: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_AI_BRIEFING_CARDS,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: [
+              'type',
+              'title',
+              'subtitle',
+              'recommendation',
+              'reason',
+              'nextStep',
+              'sourcesUsed',
+              'confidence',
+            ],
+            properties: {
+              type: {
+                type: 'string',
+                enum: AI_BRIEFING_V2_TYPES,
+              },
+              title: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 80,
+              },
+              subtitle: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 160,
+              },
+              recommendation: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 420,
+              },
+              reason: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 420,
+              },
+              nextStep: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 240,
+              },
+              sourcesUsed: {
+                type: 'array',
+                maxItems: 6,
+                items: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: 60,
+                },
+              },
+              confidence: {
+                type: 'string',
+                enum: AI_BRIEFING_V2_ALLOWED_CONFIDENCE,
+              },
+            },
+          },
+        },
+        scheduleBlocks: {
+          type: 'array',
+          maxItems: 2,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['title', 'start', 'end', 'task', 'reason'],
+            properties: {
+              title: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 80,
+              },
+              start: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 40,
+              },
+              end: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 40,
+              },
+              task: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 120,
+              },
+              reason: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 240,
+              },
+            },
+          },
+        },
+        ignoreToday: {
+          type: 'array',
+          maxItems: 8,
+          items: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 90,
+          },
+        },
+      },
+    },
+  }
+}
+
 function buildOpenAiRequestBody(context, options) {
   const contextInputText = [
-    'Return JSON only.',
-    'Use only this context.',
+    'Return JSON that matches the provided schema.',
+    'Use only this compact planning context.',
     JSON.stringify(context),
   ].join('\n')
 
   const requestBody = {
     model: options.model,
-    instructions: getBriefingInstructions(),
+    instructions: getBriefingV2Instructions(),
     input: [
       {
         role: 'user',
@@ -3828,6 +4676,12 @@ function buildOpenAiRequestBody(context, options) {
       },
     ],
     max_output_tokens: BRIEFING_MAX_OUTPUT_TOKENS,
+    text: {
+      format: {
+        type: 'json_schema',
+        ...getBriefingV2JsonSchema(),
+      },
+    },
   }
 
   if (options.includeReasoning) {
@@ -3939,57 +4793,163 @@ async function requestOpenAiBriefing(context, options) {
     throw new Error('OpenAI briefing response did not contain valid JSON', { cause: error })
   }
 
-  const rawRequiredCards = Array.isArray(normalizedOutput.requiredCards)
-    ? normalizedOutput.requiredCards.map((card) => ({ ...card, cardGroup: card.cardGroup ?? 'required' }))
-    : []
-  const rawOptionalCards = Array.isArray(normalizedOutput.optionalCards)
-    ? normalizedOutput.optionalCards.map((card) => ({ ...card, cardGroup: card.cardGroup ?? 'optional' }))
-    : []
-  const rawCards = rawRequiredCards.length || rawOptionalCards.length
-    ? [...rawRequiredCards, ...rawOptionalCards]
-    : Array.isArray(normalizedOutput.cards)
-      ? normalizedOutput.cards
-      : Array.isArray(normalizedOutput)
-        ? normalizedOutput
-        : normalizedOutput.card
-          ? [normalizedOutput.card]
-          : []
-
-  if (Array.isArray(normalizedOutput.missingRequiredReasons) && normalizedOutput.missingRequiredReasons.length) {
-    console.log('Daily AI Briefing missing required reasons from model', {
-      missingRequiredReasonCount: normalizedOutput.missingRequiredReasons.length,
-    })
-  }
-
-  if (!rawCards.length) {
-    return ensureRequiredBriefingCards(context, [
-      buildBriefingFallbackInsightCard(
-        'OpenAI did not return an actionable card set for this refresh.',
-        'live',
-      ),
-    ], 'live')
-  }
-
-  const acceptedCards = normalizeBriefingCards(rawCards, 'live')
-
-  if (!acceptedCards.length) {
-    return ensureRequiredBriefingCards(context, [
-      buildBriefingFallbackInsightCard(
-        'OpenAI returned content, but no cards passed validation for this refresh.',
-        'live',
-      ),
-    ], 'live')
-  }
-
-  return ensureRequiredBriefingCards(context, acceptedCards, 'live')
+  return validateBriefingV2Output(normalizedOutput, 'live')
 }
 
-async function generateLiveBriefing(context) {
-  const model = getEnvString('OPENAI_BRIEFING_MODEL', DEFAULT_OPENAI_BRIEFING_MODEL)
-  const reasoningLevel = getEnvString(
-    'OPENAI_REASONING_LEVEL',
-    DEFAULT_OPENAI_REASONING_LEVEL,
+function resolveBriefingModel(settings = {}) {
+  return normalizeOptionalText(settings.model, 80) ||
+    getEnvString('OPENAI_BRIEFING_MODEL', DEFAULT_OPENAI_BRIEFING_MODEL)
+}
+
+function resolveCacheMinutes(settings = {}) {
+  const configured = settings.aiCacheMinutes
+
+  if (Number.isFinite(configured) && configured >= 0) {
+    return configured
+  }
+
+  return Number(getEnvString('OPENAI_BRIEFING_CACHE_MINUTES', String(DEFAULT_AI_CACHE_MINUTES))) ||
+    DEFAULT_AI_CACHE_MINUTES
+}
+
+function resolveDailyGenerationLimit(settings = {}) {
+  const configured = settings.maxAiRefreshesPerDay
+
+  if (configured === null || configured === false) {
+    return DEFAULT_AI_DAILY_GENERATION_LIMIT
+  }
+
+  if (Number.isFinite(configured) && configured >= 0) {
+    return configured
+  }
+
+  return Number(getEnvString('OPENAI_BRIEFING_DAILY_LIMIT', String(DEFAULT_AI_DAILY_GENERATION_LIMIT))) ||
+    DEFAULT_AI_DAILY_GENERATION_LIMIT
+}
+
+async function readBriefingHistory() {
+  const history = await readJsonFile(AI_BRIEFING_HISTORY_PATH, [])
+
+  return Array.isArray(history) ? history : []
+}
+
+async function writeBriefingHistory(history) {
+  await writeJsonFile(AI_BRIEFING_HISTORY_PATH, history.slice(-AI_BRIEFING_HISTORY_LIMIT))
+}
+
+async function readBriefingCache() {
+  const cache = await readJsonFile(AI_BRIEFING_CACHE_PATH, {})
+
+  return cache && typeof cache === 'object' && !Array.isArray(cache) ? cache : {}
+}
+
+async function writeBriefingCache(cache) {
+  await writeJsonFile(AI_BRIEFING_CACHE_PATH, cache)
+}
+
+function getBriefingCacheKey({ dateKey, compactContextHash, model }) {
+  return `${dateKey}:${model}:${BRIEFING_PROMPT_VERSION}:${compactContextHash}`
+}
+
+function isCacheEntryFresh(entry, cacheMinutes, now = new Date()) {
+  if (!entry || cacheMinutes <= 0) {
+    return false
+  }
+
+  const generatedAt = parseDate(entry.generatedAt)
+
+  return Boolean(generatedAt && now.getTime() - generatedAt.getTime() <= cacheMinutes * 60000)
+}
+
+function getTodayGeneratedCount(history, dateKey, model) {
+  return history.filter((entry) =>
+    entry.date === dateKey &&
+    entry.model === model &&
+    entry.promptVersion === BRIEFING_PROMPT_VERSION &&
+    entry.source === 'generated'
+  ).length
+}
+
+function getLatestBriefingForToday(cache, dateKey, model) {
+  return Object.values(cache)
+    .filter((entry) => entry?.date === dateKey && entry?.model === model && entry?.briefing)
+    .sort((left, right) =>
+      (parseDate(right.generatedAt)?.getTime() ?? 0) - (parseDate(left.generatedAt)?.getTime() ?? 0),
+    )[0] ?? null
+}
+
+function buildHistoryEntry({
+  dateKey,
+  generatedAt,
+  compactContextHash,
+  model,
+  briefing,
+  compactContext,
+  source,
+}) {
+  const cards = Array.isArray(briefing?.cards) ? briefing.cards : []
+  const topCard = cards[0]
+
+  return {
+    date: dateKey,
+    generatedAt,
+    promptVersion: BRIEFING_PROMPT_VERSION,
+    model,
+    compactContextHash,
+    source,
+    topRecommendedItem: topCard?.title ?? null,
+    cardTitles: cards.map((card) => card.title).filter(Boolean),
+    cardTypes: cards.map((card) => card.cardType).filter(Boolean),
+    sourceItemIds: cards.flatMap((card) => card.sourcesUsed ?? []).filter(Boolean).slice(0, 20),
+    statusSnapshot: getAssignmentStatusSummary(compactContext),
+    completed: false,
+    dismissed: false,
+  }
+}
+
+async function persistBriefingHistoryEntry(entry) {
+  const history = await readBriefingHistory()
+  const dedupedHistory = history.filter((candidate) =>
+    !(
+      candidate.date === entry.date &&
+      candidate.compactContextHash === entry.compactContextHash &&
+      candidate.model === entry.model &&
+      candidate.promptVersion === entry.promptVersion &&
+      candidate.source === entry.source
+    ),
   )
+
+  dedupedHistory.push(entry)
+  await writeBriefingHistory(dedupedHistory)
+}
+
+function buildBriefingResponseFromResult({
+  result,
+  mode,
+  status,
+  syncedAt,
+  sourceStatuses,
+  summary,
+  message,
+  cacheSource,
+  compactContextHash,
+}) {
+  return buildBriefingResponse({
+    mode,
+    status,
+    cards: result.cards,
+    scheduleBlocks: result.scheduleBlocks,
+    ignoreToday: result.ignoreToday,
+    syncedAt,
+    sourceStatuses,
+    summary,
+    message,
+    cacheSource,
+    compactContextHash,
+  })
+}
+
+async function generateLiveBriefing(context, { model, reasoningLevel }) {
 
   try {
     return await requestOpenAiBriefing(context, {
@@ -4021,39 +4981,191 @@ export async function generateDailyBriefing({ body = {} } = {}) {
     now,
   })
   const syncedAt = new Date().toISOString()
+  const dateKey = getLocalDateKey(now)
+  const settings = compactContext.settings ?? {}
+  const model = resolveBriefingModel(settings)
+  const reasoningLevel = getEnvString(
+    'OPENAI_REASONING_LEVEL',
+    settings.reasoningLevel || DEFAULT_OPENAI_REASONING_LEVEL,
+  )
+  const cacheMinutes = resolveCacheMinutes(settings)
+  const dailyGenerationLimit = resolveDailyGenerationLimit(settings)
+  const historyEntries = await readBriefingHistory()
+  const aiContextV2 = buildCompactAiContextV2(compactContext, historyEntries)
+  const compactContextHash = createSha256Hash(aiContextV2)
+  const cacheKey = getBriefingCacheKey({ dateKey, compactContextHash, model })
+  const cache = await readBriefingCache()
+  const cachedEntry = cache[cacheKey]
 
-  if (!process.env.OPENAI_API_KEY) {
-    return buildBriefingResponse({
-      mode: 'mock',
-      status: 'mock',
-      cards: ensureRequiredBriefingCards(compactContext, buildDeterministicBriefingCards(compactContext, 'mock'), 'mock'),
+  if (isCacheEntryFresh(cachedEntry, cacheMinutes, now)) {
+    console.log('AI briefing source: cached', {
+      dateKey,
+      model,
+      promptVersion: BRIEFING_PROMPT_VERSION,
+      compactContextHash,
+    })
+
+    return buildBriefingResponseFromResult({
+      result: cachedEntry.briefing,
+      mode: cachedEntry.mode || 'live',
+      status: cachedEntry.status || 'live',
       syncedAt,
       sourceStatuses: compactContext.sourceModes,
-      summary: 'Daily AI Briefing is using realistic mock cards because no OpenAI key is configured.',
-      message: 'OPENAI_API_KEY is not configured, so the backend returned a realistic mock Daily AI Briefing.',
+      summary: 'Daily AI Briefing reused the cached plan because source context is unchanged.',
+      message: 'AI briefing source: cached.',
+      cacheSource: 'cached',
+      compactContextHash,
+    })
+  }
+
+  const aiEnabled = settings.aiEnabled !== false && Boolean(process.env.OPENAI_API_KEY)
+  const generatedToday = getTodayGeneratedCount(historyEntries, dateKey, model)
+
+  if (!aiEnabled) {
+    const fallbackResult = validateBriefingV2Output(
+      buildFallbackV2RawOutput(compactContext, historyEntries),
+      process.env.OPENAI_API_KEY ? 'disabled' : 'mock',
+      syncedAt,
+    )
+
+    return buildBriefingResponse({
+      mode: process.env.OPENAI_API_KEY ? 'disabled' : 'mock',
+      status: process.env.OPENAI_API_KEY ? 'disabled' : 'mock',
+      cards: fallbackResult.cards,
+      scheduleBlocks: fallbackResult.scheduleBlocks,
+      ignoreToday: fallbackResult.ignoreToday,
+      syncedAt,
+      sourceStatuses: compactContext.sourceModes,
+      summary: process.env.OPENAI_API_KEY
+        ? 'Daily AI Briefing is disabled by settings, so Northline returned a deterministic plan.'
+        : 'Daily AI Briefing is using deterministic cards because no OpenAI key is configured.',
+      message: process.env.OPENAI_API_KEY
+        ? 'AI briefing source: fallback; AI is disabled.'
+        : 'OPENAI_API_KEY is not configured, so the backend returned a deterministic Daily AI Briefing.',
+      cacheSource: 'fallback',
+      compactContextHash,
+    })
+  }
+
+  if (generatedToday >= dailyGenerationLimit) {
+    const latestCached = getLatestBriefingForToday(cache, dateKey, model)
+
+    if (latestCached?.briefing) {
+      console.log('AI briefing source: cached', {
+        reason: 'daily_generation_limit',
+        dateKey,
+        generatedToday,
+        dailyGenerationLimit,
+      })
+
+      return buildBriefingResponseFromResult({
+        result: latestCached.briefing,
+        mode: latestCached.mode || 'live',
+        status: latestCached.status || 'live',
+        syncedAt,
+        sourceStatuses: compactContext.sourceModes,
+        summary: 'Daily AI Briefing reused today’s cached plan after the generated refresh limit was reached.',
+        message: 'AI briefing source: cached; daily generated-call limit reached.',
+        cacheSource: 'cached',
+        compactContextHash,
+      })
+    }
+
+    const limitedFallback = validateBriefingV2Output(
+      buildFallbackV2RawOutput(compactContext, historyEntries),
+      'fallback',
+      syncedAt,
+    )
+
+    return buildBriefingResponseFromResult({
+      result: limitedFallback,
+      mode: 'fallback',
+      status: 'error',
+      syncedAt,
+      sourceStatuses: compactContext.sourceModes,
+      summary: 'Daily AI Briefing used deterministic fallback because the generated refresh limit was reached.',
+      message: 'OpenAI generated-call limit reached for today. Returned a safe fallback Daily AI Briefing.',
+      cacheSource: 'fallback',
+      compactContextHash,
     })
   }
 
   try {
-    const liveCards = await generateLiveBriefing(compactContext)
+    const liveResult = await generateLiveBriefing(aiContextV2, {
+      model,
+      reasoningLevel,
+    })
+    const cacheEntry = {
+      date: dateKey,
+      generatedAt: syncedAt,
+      model,
+      promptVersion: BRIEFING_PROMPT_VERSION,
+      compactContextHash,
+      mode: 'live',
+      status: 'live',
+      briefing: liveResult,
+    }
+
+    cache[cacheKey] = cacheEntry
+    await writeBriefingCache(cache)
+    await persistBriefingHistoryEntry(buildHistoryEntry({
+      dateKey,
+      generatedAt: syncedAt,
+      compactContextHash,
+      model,
+      briefing: liveResult,
+      compactContext,
+      source: 'generated',
+    }))
+
+    console.log('AI briefing source: generated', {
+      dateKey,
+      model,
+      promptVersion: BRIEFING_PROMPT_VERSION,
+      compactContextHash,
+      generatedToday: generatedToday + 1,
+      dailyGenerationLimit,
+    })
 
     return buildBriefingResponse({
       mode: 'live',
       status: 'live',
-      cards: liveCards,
+      cards: liveResult.cards,
+      scheduleBlocks: liveResult.scheduleBlocks,
+      ignoreToday: liveResult.ignoreToday,
       syncedAt,
       sourceStatuses: compactContext.sourceModes,
       summary:
-        liveCards.length > 0
+        liveResult.cards.length > 0
           ? 'Daily AI Briefing refreshed.'
           : 'Daily AI Briefing found no strong action items.',
-      message: 'Daily AI Briefing generated with a backend-only OpenAI request.',
+      message: 'AI briefing source: generated. Daily AI Briefing generated with a backend-only OpenAI request.',
+      cacheSource: 'generated',
+      compactContextHash,
     })
   } catch (error) {
+    const fallbackResult = validateBriefingV2Output(
+      buildFallbackV2RawOutput(compactContext, historyEntries),
+      'fallback',
+      syncedAt,
+    )
+
+    await persistBriefingHistoryEntry(buildHistoryEntry({
+      dateKey,
+      generatedAt: syncedAt,
+      compactContextHash,
+      model,
+      briefing: fallbackResult,
+      compactContext,
+      source: 'fallback',
+    }))
+
     return buildBriefingResponse({
       mode: 'fallback',
       status: 'error',
-      cards: ensureRequiredBriefingCards(compactContext, buildDeterministicBriefingCards(compactContext, 'fallback'), 'fallback'),
+      cards: fallbackResult.cards,
+      scheduleBlocks: fallbackResult.scheduleBlocks,
+      ignoreToday: fallbackResult.ignoreToday,
       syncedAt,
       sourceStatuses: compactContext.sourceModes,
       summary: 'Daily AI Briefing fell back to deterministic cards after a live request issue.',
@@ -4061,6 +5173,8 @@ export async function generateDailyBriefing({ body = {} } = {}) {
         error instanceof Error
           ? `${error.message}. Returned a safe fallback Daily AI Briefing.`
           : 'OpenAI briefing failed. Returned a safe fallback Daily AI Briefing.',
+      cacheSource: 'fallback',
+      compactContextHash,
     })
   }
 }
