@@ -20,7 +20,7 @@ const AI_BRIEFING_HISTORY_PATH = getRuntimeDataPath('cache', 'daily-ai-briefing-
 const AI_BRIEFING_HISTORY_LIMIT = 14
 const DEFAULT_AI_CACHE_MINUTES = 60
 const DEFAULT_AI_DAILY_GENERATION_LIMIT = 4
-const MAX_AI_BRIEFING_CARDS = 5
+const MAX_AI_BRIEFING_CARDS = 4
 const MAX_OPENAI_ERROR_MESSAGE_LENGTH = 240
 const MAX_FEEDBACK_SUMMARY_CHARS = 900
 const MAX_AI_PREFERENCE_SUMMARY_CHARS = 1000
@@ -590,6 +590,22 @@ function compactAssignment(row, now) {
   }
 }
 
+function compactExam(row, now) {
+  const daysUntilExam = getDaysUntil(row.date ?? row.examDate ?? row.dueDate, now)
+
+  return {
+    exam: row.title ?? row.exam ?? row.name ?? null,
+    course: row.course || null,
+    status: row.status || null,
+    priority: getPriorityValue(row),
+    type: row.type || null,
+    date: row.date ?? row.examDate ?? row.dueDate ?? null,
+    daysUntilExam,
+    topics: normalizeOptionalText(row.topics, 140),
+    note: truncateText(row.notes, 120) || null,
+  }
+}
+
 function inferEstimatedMinutes(value) {
   const normalizedValue = String(value ?? '').toLowerCase()
 
@@ -733,6 +749,7 @@ function buildTopicDigitizationSignal(topics = [], now = new Date()) {
 
 function compactSheets(tabs = {}, now = new Date()) {
   const assignments = Array.isArray(tabs.assignments) ? tabs.assignments : []
+  const exams = Array.isArray(tabs.exams) ? tabs.exams : []
   const topics = Array.isArray(tabs.topics) ? tabs.topics : []
   const projects = Array.isArray(tabs.projects) ? tabs.projects : []
   const admin = Array.isArray(tabs.admin) ? tabs.admin : []
@@ -848,6 +865,22 @@ function compactSheets(tabs = {}, now = new Date()) {
         return right.priority - left.priority
       })
       .slice(0, 3),
+    exams: exams
+      .filter((exam) => (exam.title || exam.exam || exam.name) && isOpenStatus(exam.status))
+      .map((exam) => compactExam(exam, now))
+      .filter(
+        (exam) =>
+          (exam.daysUntilExam !== null && exam.daysUntilExam >= 0 && exam.daysUntilExam <= 7) ||
+          exam.priority >= 3,
+      )
+      .sort((left, right) => {
+        if ((left.daysUntilExam ?? 99) !== (right.daysUntilExam ?? 99)) {
+          return (left.daysUntilExam ?? 99) - (right.daysUntilExam ?? 99)
+        }
+
+        return right.priority - left.priority
+      })
+      .slice(0, 4),
     undigitizedTopicCount: topicDigitizationSignal.undigitizedTopicCount,
     highPriorityUndigitizedTopics: topicDigitizationSignal.highPriorityUndigitizedTopics,
     reviewDueUndigitizedTopics: topicDigitizationSignal.reviewDueUndigitizedTopics,
@@ -1617,10 +1650,538 @@ function getWhoopBand(label, score = null) {
   return label || score !== null ? 'medium' : null
 }
 
-function buildCompactAiContextV2(context, historyEntries = []) {
+function getPlanningTimezone(settings = {}) {
+  const candidates = [
+    normalizeOptionalText(settings.timezone, 80),
+    Intl.DateTimeFormat().resolvedOptions().timeZone,
+    'America/New_York',
+  ].filter(Boolean)
+
+  for (const candidate of candidates) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date())
+      return candidate
+    } catch {
+      // Ignore invalid timezone settings and continue to the fallback.
+    }
+  }
+
+  return 'America/New_York'
+}
+
+function getZonedDateParts(date, timezone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
+
+  return {
+    year: Number(values.year),
+    month: Number(values.month),
+    day: Number(values.day),
+    hour: Number(values.hour),
+    minute: Number(values.minute),
+    second: Number(values.second),
+  }
+}
+
+function getTimeZoneOffsetMinutes(timezone, date) {
+  const parts = getZonedDateParts(date, timezone)
+  const zonedAsUtc = Date.UTC(
+    parts.year,
+    parts.month - 1,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second,
+  )
+
+  return Math.round((zonedAsUtc - date.getTime()) / 60000)
+}
+
+function makeDateInTimezone({ year, month, day, hour, minute }, timezone) {
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, 0)
+  const firstGuess = new Date(utcGuess)
+  const firstOffset = getTimeZoneOffsetMinutes(timezone, firstGuess)
+  const secondGuess = new Date(utcGuess - firstOffset * 60000)
+  const secondOffset = getTimeZoneOffsetMinutes(timezone, secondGuess)
+
+  return new Date(utcGuess - secondOffset * 60000)
+}
+
+function parseClockTime(value) {
+  const normalizedValue = String(value ?? '').trim()
+  const match = normalizedValue.match(/\b(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?\b/i)
+
+  if (!match) {
+    return null
+  }
+
+  let hour = Number(match[1])
+  const minute = Number(match[2] ?? 0)
+  const meridiem = String(match[3] ?? '').toUpperCase()
+
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || minute < 0 || minute > 59) {
+    return null
+  }
+
+  if (meridiem === 'PM' && hour < 12) {
+    hour += 12
+  } else if (meridiem === 'AM' && hour === 12) {
+    hour = 0
+  }
+
+  if (hour < 0 || hour > 23) {
+    return null
+  }
+
+  return { hour, minute }
+}
+
+function getSleepCutoffSetting(context) {
+  const candidates = [
+    context.settings?.sleepTime,
+    ...((context.googleSheets?.preferences ?? [])
+      .filter((item) => /\bsleep|bedtime|bed time|cutoff/i.test(`${item.setting ?? ''} ${item.note ?? ''}`))
+      .map((item) => item.value)),
+  ].filter(Boolean)
+
+  return candidates.find((candidate) => parseClockTime(candidate)) || '10:30 PM'
+}
+
+function getSleepCutoff({ context, now, timezone }) {
+  const clockTime = parseClockTime(getSleepCutoffSetting(context)) ?? { hour: 22, minute: 30 }
+  const todayParts = getZonedDateParts(now, timezone)
+
+  return {
+    label: formatLocalTime(
+      makeDateInTimezone({
+        year: todayParts.year,
+        month: todayParts.month,
+        day: todayParts.day,
+        hour: clockTime.hour,
+        minute: clockTime.minute,
+      }, timezone),
+      timezone,
+      { round: false },
+    ),
+    date: makeDateInTimezone({
+      year: todayParts.year,
+      month: todayParts.month,
+      day: todayParts.day,
+      hour: clockTime.hour,
+      minute: clockTime.minute,
+    }, timezone),
+  }
+}
+
+function roundDateToNearestMinutes(date, minutes = 5) {
+  const intervalMs = minutes * 60000
+
+  return new Date(Math.round(date.getTime() / intervalMs) * intervalMs)
+}
+
+function formatLocalTime(value, timezone, options = {}) {
+  const date = parseDate(value)
+
+  if (!date) {
+    return ''
+  }
+
+  const displayDate = options.round === false ? date : roundDateToNearestMinutes(date, 5)
+
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(displayDate)
+}
+
+function formatLocalDate(value, timezone) {
+  const date = parseDate(value)
+
+  if (!date) {
+    return ''
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  }).format(date)
+}
+
+function getDueState(daysUntil) {
+  if (!isNumber(daysUntil)) {
+    return null
+  }
+
+  if (daysUntil < 0) {
+    return 'overdue'
+  }
+
+  if (daysUntil === 0) {
+    return 'today'
+  }
+
+  if (daysUntil === 1) {
+    return 'tomorrow'
+  }
+
+  if (daysUntil <= 7) {
+    return 'soon'
+  }
+
+  return 'later'
+}
+
+function getEstimatedMinutesFromItem(item, fallbackMinutes = 60) {
+  return item?.estimatedMinutes ??
+    inferEstimatedMinutes(item?.estimatedTime) ??
+    inferEstimatedMinutes(item?.hoursPerWeek) ??
+    fallbackMinutes
+}
+
+function buildPriorityCandidate({ item, type, tier, title, reason, estimatedMinutes, daysUntil, source }) {
+  if (!title) {
+    return null
+  }
+
+  return stripEmptyValues({
+    type,
+    title: normalizeOptionalText(title, 100),
+    reason: normalizeOptionalText(reason, 180),
+    estimatedMinutes: Math.max(15, Math.min(300, Number(estimatedMinutes) || 60)),
+    dueState: getDueState(daysUntil),
+    dueDate: item?.dueDate ?? item?.deadline ?? item?.date ?? null,
+    priority: item?.priority ?? null,
+    source,
+    tier,
+  })
+}
+
+function buildPriorityCandidates(context) {
   const assignments = context.googleSheets?.assignments ?? []
-  const projects = context.googleSheets?.activeProjects ?? []
-  const calendar = context.googleCalendar ?? {}
+  const exams = context.googleSheets?.exams ?? []
+  const projects = context.googleSheets?.projectsAtRisk ?? context.googleSheets?.activeProjects ?? []
+  const adminItems = context.googleSheets?.adminDeadlines ?? []
+  const candidates = []
+
+  for (const assignment of assignments) {
+    const days = assignment.daysUntilDue
+    const estimatedMinutes = getEstimatedMinutesFromItem(assignment, 90)
+
+    if (assignment.isOverdue) {
+      candidates.push(buildPriorityCandidate({
+        item: assignment,
+        type: 'assignment',
+        tier: 1,
+        title: assignment.assignment,
+        reason: 'Overdue assignment not completed.',
+        estimatedMinutes,
+        daysUntil: days,
+        source: 'Assignments',
+      }))
+    } else if (days === 0 || days === 1) {
+      candidates.push(buildPriorityCandidate({
+        item: assignment,
+        type: 'assignment',
+        tier: 3,
+        title: assignment.assignment,
+        reason: days === 0 ? 'Assignment is due today.' : 'Assignment is due tomorrow.',
+        estimatedMinutes,
+        daysUntil: days,
+        source: 'Assignments',
+      }))
+    } else if (isNumber(days) && days <= 7) {
+      candidates.push(buildPriorityCandidate({
+        item: assignment,
+        type: 'assignment',
+        tier: 6,
+        title: assignment.assignment,
+        reason: `Assignment is due in ${days} days.`,
+        estimatedMinutes,
+        daysUntil: days,
+        source: 'Assignments',
+      }))
+    }
+  }
+
+  for (const exam of exams) {
+    const days = exam.daysUntilExam
+
+    if (days === 0 || days === 1) {
+      candidates.push(buildPriorityCandidate({
+        item: exam,
+        type: 'exam',
+        tier: 2,
+        title: exam.exam,
+        reason: days === 0 ? 'Exam is today.' : 'Exam is tomorrow.',
+        estimatedMinutes: 60,
+        daysUntil: days,
+        source: 'Exams',
+      }))
+    } else if ((exam.priority ?? 0) >= 3 && isNumber(days) && days >= 0 && days <= 7) {
+      candidates.push(buildPriorityCandidate({
+        item: exam,
+        type: 'exam',
+        tier: 4,
+        title: exam.exam,
+        reason: `High-priority exam is in ${days} days.`,
+        estimatedMinutes: 60,
+        daysUntil: days,
+        source: 'Exams',
+      }))
+    }
+  }
+
+  for (const project of projects) {
+    const days = project.daysUntilDeadline
+    const highPriorityNearDeadline = (project.priority ?? 0) >= 3 && (days === null || days <= 14)
+
+    candidates.push(buildPriorityCandidate({
+      item: project,
+      type: 'project',
+      tier: highPriorityNearDeadline ? 5 : 7,
+      title: project.project,
+      reason: highPriorityNearDeadline
+        ? 'High-priority project has a near deadline or stale momentum.'
+        : project.isStale
+          ? 'Project next step has gone stale.'
+          : 'General active project.',
+      estimatedMinutes: getEstimatedMinutesFromItem(project, 60),
+      daysUntil: days,
+      source: 'Projects',
+    }))
+  }
+
+  for (const item of adminItems) {
+    const days = item.daysUntilDeadline
+
+    if (days === null || days <= 7 || (item.priority ?? 0) >= 3) {
+      candidates.push(buildPriorityCandidate({
+        item,
+        type: 'admin',
+        tier: 6,
+        title: item.item,
+        reason: isNumber(days) ? `Admin deadline is ${getDueState(days) || 'soon'}.` : 'High-priority admin item.',
+        estimatedMinutes: 30,
+        daysUntil: days,
+        source: 'Admin',
+      }))
+    }
+  }
+
+  return candidates
+    .filter(Boolean)
+    .sort((left, right) => {
+      if (left.tier !== right.tier) {
+        return left.tier - right.tier
+      }
+
+      if ((left.dueDate ? parseDate(left.dueDate)?.getTime() ?? Infinity : Infinity) !==
+        (right.dueDate ? parseDate(right.dueDate)?.getTime() ?? Infinity : Infinity)) {
+        return (left.dueDate ? parseDate(left.dueDate)?.getTime() ?? Infinity : Infinity) -
+          (right.dueDate ? parseDate(right.dueDate)?.getTime() ?? Infinity : Infinity)
+      }
+
+      return (right.priority ?? 0) - (left.priority ?? 0)
+    })
+}
+
+function getBlockStatus(block, now) {
+  const start = parseDate(block.start)
+  const end = parseDate(block.end)
+
+  if (!start || !end) {
+    return 'passed'
+  }
+
+  if (end <= now) {
+    return 'passed'
+  }
+
+  if (start <= now && end > now) {
+    return 'active'
+  }
+
+  return 'upcoming'
+}
+
+function buildPreplannedUsableBlocks(context, { now, timezone, sleepCutoffDate }) {
+  return (context.googleCalendar?.usableWindowsToday ?? [])
+    .map((block) => {
+      const start = parseDate(block.start)
+      const end = parseDate(block.end)
+
+      if (!start || !end || end <= now) {
+        return null
+      }
+
+      const effectiveStart = start < now ? now : start
+      const effectiveEnd = end
+      const durationMinutes = Math.max(0, Math.floor((effectiveEnd.getTime() - effectiveStart.getTime()) / 60000))
+
+      if (durationMinutes < 20) {
+        return null
+      }
+
+      return {
+        start,
+        end,
+        effectiveStart,
+        effectiveEnd,
+        startLocal: formatLocalTime(effectiveStart, timezone),
+        endLocal: formatLocalTime(effectiveEnd, timezone),
+        durationMinutes,
+        isBeforeSleepCutoff: effectiveEnd <= sleepCutoffDate,
+        status: getBlockStatus({ start, end }, now),
+      }
+    })
+    .filter(Boolean)
+    .sort((left, right) => {
+      if (left.isBeforeSleepCutoff !== right.isBeforeSleepCutoff) {
+        return left.isBeforeSleepCutoff ? -1 : 1
+      }
+
+      return left.effectiveStart.getTime() - right.effectiveStart.getTime()
+    })
+    .slice(0, 4)
+}
+
+function buildSelectedWorkBlock(usableBlocks, topPriority, sleepCutoffDate, timezone) {
+  const candidateBlock = usableBlocks.find((block) => block.isBeforeSleepCutoff) ?? usableBlocks[0] ?? null
+
+  if (!candidateBlock || !topPriority) {
+    return null
+  }
+
+  const preferredMinutes = Math.min(120, Math.max(25, topPriority.estimatedMinutes ?? 60))
+  const hardEnd = candidateBlock.isBeforeSleepCutoff
+    ? candidateBlock.effectiveEnd
+    : new Date(Math.min(candidateBlock.effectiveEnd.getTime(), sleepCutoffDate.getTime()))
+  const plannedEnd = new Date(Math.min(
+    candidateBlock.effectiveStart.getTime() + preferredMinutes * 60000,
+    hardEnd.getTime(),
+  ))
+  const durationMinutes = Math.max(0, Math.floor((plannedEnd.getTime() - candidateBlock.effectiveStart.getTime()) / 60000))
+
+  if (durationMinutes < 20) {
+    return {
+      start: candidateBlock.effectiveStart.toISOString(),
+      end: candidateBlock.effectiveEnd.toISOString(),
+      startLocal: candidateBlock.startLocal,
+      endLocal: candidateBlock.endLocal,
+      durationMinutes: candidateBlock.durationMinutes,
+      isBeforeSleepCutoff: candidateBlock.isBeforeSleepCutoff,
+      status: candidateBlock.status,
+      warning: 'This block is late. Use a shorter pass or reschedule.',
+    }
+  }
+
+  return {
+    start: candidateBlock.effectiveStart.toISOString(),
+    end: plannedEnd.toISOString(),
+    startLocal: formatLocalTime(candidateBlock.effectiveStart, timezone),
+    endLocal: formatLocalTime(plannedEnd, timezone),
+    durationMinutes,
+    isBeforeSleepCutoff: plannedEnd <= sleepCutoffDate,
+    status: candidateBlock.status,
+    warning: plannedEnd > sleepCutoffDate ? 'This block is late. Use a shorter pass or reschedule.' : null,
+  }
+}
+
+function buildIgnoreToday(context, secondaryPriority) {
+  const ignoreItems = []
+
+  if (secondaryPriority) {
+    ignoreItems.push(`${secondaryPriority.title} until the main priority moves`)
+  }
+
+  if (context.brownDining?.lunch?.length || context.brownDining?.dinner?.length) {
+    ignoreItems.push('dining scan unless it reduces friction')
+  }
+
+  if (context.brownEvents?.relevantEvents?.length) {
+    ignoreItems.push('optional events')
+  }
+
+  if (context.weather) {
+    ignoreItems.push('weather unless it changes travel')
+  }
+
+  return ignoreItems.length ? ignoreItems.slice(0, 5) : ['optional context until the main priority moves']
+}
+
+function buildDeterministicPrePlan(context, historyEntries = [], now = new Date()) {
+  const timezone = getPlanningTimezone(context.settings)
+  const sleepCutoff = getSleepCutoff({ context, now, timezone })
+  const priorityCandidates = buildPriorityCandidates(context)
+  const topPriority = priorityCandidates[0] ?? null
+  const secondaryPriority = priorityCandidates.find((candidate) => candidate.title !== topPriority?.title) ?? null
+  const usableBlocks = buildPreplannedUsableBlocks(context, {
+    now,
+    timezone,
+    sleepCutoffDate: sleepCutoff.date,
+  })
+  const selectedWorkBlock = buildSelectedWorkBlock(usableBlocks, topPriority, sleepCutoff.date, timezone)
+  const workoutLoggedToday = Boolean(context.whoop?.workouts?.loggedToday)
+
+  return stripEmptyValues({
+    localDate: formatLocalDate(now, timezone),
+    localTime: formatLocalTime(now, timezone, { round: false }),
+    timezone,
+    sleepCutoff: sleepCutoff.label,
+    usableBlocks: usableBlocks.map((block) => ({
+      startLocal: block.startLocal,
+      endLocal: block.endLocal,
+      durationMinutes: block.durationMinutes,
+      isBeforeSleepCutoff: block.isBeforeSleepCutoff,
+      status: block.status,
+    })),
+    selectedWorkBlock: selectedWorkBlock
+      ? {
+          start: selectedWorkBlock.start,
+          end: selectedWorkBlock.end,
+          startLocal: selectedWorkBlock.startLocal,
+          endLocal: selectedWorkBlock.endLocal,
+          durationMinutes: selectedWorkBlock.durationMinutes,
+          isBeforeSleepCutoff: selectedWorkBlock.isBeforeSleepCutoff,
+          status: selectedWorkBlock.status,
+          warning: selectedWorkBlock.warning,
+        }
+      : null,
+    topPriority,
+    secondaryPriority,
+    priorityRules: [
+      'overdue assignments',
+      'exams today/tomorrow',
+      'assignments due today/tomorrow',
+      'high-priority exams within 7 days',
+      'high-priority projects with near deadlines',
+      'admin deadlines due soon',
+      'general projects',
+      'dining/weather/events/context',
+    ],
+    workoutLoggedToday,
+    recoveryGuidance: workoutLoggedToday ? 'recovery-only' : context.whoop ? 'use readiness only as pacing context' : null,
+    ignoreToday: buildIgnoreToday(context, secondaryPriority),
+    progressPatterns: buildHistoryPatternSummary(historyEntries, context),
+    sourceFailures: context.sourceFailures,
+  })
+}
+
+function buildCompactAiContextV2(context, historyEntries = [], now = new Date()) {
+  const prePlan = buildDeterministicPrePlan(context, historyEntries, now)
+  const assignments = context.googleSheets?.assignments ?? []
   const whoop = context.whoop ?? null
   const diningOptions = [
     ...(context.brownDining?.lunch ?? []).slice(0, 2),
@@ -1628,38 +2189,19 @@ function buildCompactAiContextV2(context, historyEntries = []) {
   ]
 
   return stripEmptyValues({
-    today: String(context.currentDate ?? new Date().toISOString()).slice(0, 10),
-    calendarBlocks: {
-      timedToday: (calendar.todayTimedEvents ?? []).slice(0, 6).map((event) => ({
-        title: event.title,
-        start: event.start,
-        end: event.end,
-        location: event.location,
-      })),
-      usableWindowsToday: (calendar.usableWindowsToday ?? []).slice(0, 4).map((block) => ({
-        title: block.suggestedUse,
-        start: block.start,
-        end: block.end,
-        durationMinutes: block.estimatedMinutes,
-        label: block.label,
-      })),
-      nextEvent: calendar.nextEvent,
-    },
-    topAssignments: {
-      overdue: assignments.filter((assignment) => assignment.isOverdue).map((assignment) => compactNamedItem(assignment, 'assignment')).filter(Boolean).slice(0, 4),
-      due: assignments
+    plan: prePlan,
+    evidence: {
+      overdueAssignments: assignments
+        .filter((assignment) => assignment.isOverdue)
+        .map((assignment) => compactNamedItem(assignment, 'assignment'))
+        .filter(Boolean)
+        .slice(0, 4),
+      dueAssignments: assignments
         .filter((assignment) => isNumber(assignment.daysUntilDue) && assignment.daysUntilDue >= 0 && assignment.daysUntilDue <= 7)
         .map((assignment) => compactNamedItem(assignment, 'assignment'))
         .filter(Boolean)
         .slice(0, 5),
     },
-    exams: (context.googleSheets?.topicsForReview ?? [])
-      .filter((topic) => /\b(exam|quiz|midterm|final)\b/i.test(`${topic.topic} ${topic.note}`))
-      .map((topic) => compactNamedItem(topic, 'exam'))
-      .filter(Boolean)
-      .slice(0, 4),
-    activeProjects: projects.map((project) => compactNamedItem(project, 'project')).filter(Boolean).slice(0, 6),
-    adminDeadlines: (context.googleSheets?.adminDeadlines ?? []).map((item) => compactNamedItem(item, 'admin')).filter(Boolean).slice(0, 4),
     whoop: whoop
       ? {
           workoutLoggedToday: Boolean(whoop.workouts?.loggedToday),
@@ -1675,15 +2217,6 @@ function buildCompactAiContextV2(context, historyEntries = []) {
       usefulOptions: normalizeStringList(meal.proteinOptions?.length ? meal.proteinOptions : meal.mainOptions, 3, 80),
       hours: meal.mealHours,
     })),
-    userSettings: {
-      sleepTime: context.settings?.sleepTime ?? null,
-      focusGoal: context.settings?.focusGoal ?? context.focus?.dailyGoalMinutes ?? null,
-      planningStyle: context.settings?.planningStyle ?? context.settings?.modelPreference ?? null,
-      riskTolerance: context.settings?.riskTolerance ?? null,
-      manualReadiness: context.manualReadiness ?? null,
-    },
-    recentHistory: buildHistoryPatternSummary(historyEntries, context),
-    sourceFailures: context.sourceFailures,
   })
 }
 
@@ -4094,34 +4627,10 @@ function normalizeBriefingV2Card(rawCard, index, mode, createdAt) {
   }
 }
 
-function normalizeScheduleBlock(rawBlock, index, createdAt) {
-  if (!rawBlock || typeof rawBlock !== 'object' || Array.isArray(rawBlock)) {
-    return null
-  }
-
-  const title = normalizeOptionalText(rawBlock.title, 70)
-  const start = parseDate(rawBlock.start)
-  const end = parseDate(rawBlock.end)
-  const task = normalizeOptionalText(rawBlock.task, 100)
-  const reason = normalizeOptionalText(rawBlock.reason, 220)
-
-  if (!title || !start || !end || end <= start || !task || !reason) {
-    return null
-  }
-
-  return {
-    title,
-    start: start.toISOString(),
-    end: end.toISOString(),
-    task,
-    reason,
-    durationMinutes: Math.max(1, Math.round((end.getTime() - start.getTime()) / 60000)),
-    createdAt,
-    index,
-  }
-}
-
 function buildScheduleBlockCard(block, mode = 'live') {
+  const localRange = block.startLocal && block.endLocal ? `${block.startLocal}-${block.endLocal}` : ''
+  const warning = block.warning ? `${block.warning} ` : ''
+
   return {
     id: `briefing-v2-schedule-${String(block.start).slice(0, 16)}-${slugify(block.task) || block.index}`,
     cardGroup: 'daily_ai_v2',
@@ -4130,9 +4639,9 @@ function buildScheduleBlockCard(block, mode = 'live') {
     category: 'Schedule',
     decisionLabel: 'Schedule',
     title: block.title,
-    short: `${block.task} / ${block.durationMinutes} min planned`,
-    summary: `${block.task} / ${block.durationMinutes} min planned`,
-    details: `Recommendation: ${block.task}`,
+    short: localRange ? `${localRange} / ${block.durationMinutes} min planned` : `${block.durationMinutes} min planned`,
+    summary: localRange ? `${localRange} / ${block.durationMinutes} min planned` : `${block.durationMinutes} min planned`,
+    details: `${warning}Use this block for ${block.task}.`.trim(),
     why: block.reason,
     recommendedAction: 'Start this block when it opens, or reschedule it if the window has passed.',
     urgency: 3,
@@ -4143,7 +4652,9 @@ function buildScheduleBlockCard(block, mode = 'live') {
     estimatedTime: `${block.durationMinutes} min`,
     createdAt: block.createdAt,
     confidence: 'medium',
-    recommendation: `Use this block for ${block.task}.`,
+    recommendation: localRange
+      ? `${warning}Use ${localRange} for ${block.task}.`.trim()
+      : `${warning}Use this block for ${block.task}.`.trim(),
     reason: block.reason,
     nextStep: 'Start or reschedule this block.',
     sourcePayload: {
@@ -4151,13 +4662,23 @@ function buildScheduleBlockCard(block, mode = 'live') {
         title: block.title,
         start: block.start,
         end: block.end,
+        startLocal: block.startLocal ?? null,
+        endLocal: block.endLocal ?? null,
         task: block.task,
         reason: block.reason,
         durationMinutes: block.durationMinutes,
+        warning: block.warning ?? null,
       },
     },
     detailSections: [
-      { title: 'Recommendation', items: [`Use this block for ${block.task}.`] },
+      {
+        title: 'Recommendation',
+        items: [
+          localRange
+            ? `${warning}Use ${localRange} for ${block.task}.`.trim()
+            : `${warning}Use this block for ${block.task}.`.trim(),
+        ],
+      },
       { title: 'Reason', items: [block.reason] },
       { title: 'Next step', items: ['Start this block when it opens, or reschedule it if the window has passed.'] },
       { title: 'Sources used', items: ['Google Calendar'] },
@@ -4165,7 +4686,136 @@ function buildScheduleBlockCard(block, mode = 'live') {
   }
 }
 
-function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date().toISOString()) {
+function getCardValidationText(card) {
+  return [
+    card?.title,
+    card?.short,
+    card?.summary,
+    card?.details,
+    card?.why,
+    card?.recommendedAction,
+    card?.recommendation,
+    card?.reason,
+    card?.nextStep,
+  ].filter(Boolean).join(' ')
+}
+
+function normalizeSearchText(value) {
+  return String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+}
+
+function textMentionsTitle(text, title) {
+  const normalizedTitle = normalizeSearchText(title)
+
+  return Boolean(normalizedTitle && normalizeSearchText(text).includes(normalizedTitle))
+}
+
+function hasUtcOrRawIsoTime(text) {
+  return /\bUTC\b/i.test(text) ||
+    /\b\d{1,2}:\d{2}\s*[–-]\s*\d{1,2}:\d{2}\s*UTC\b/i.test(text) ||
+    /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/i.test(text)
+}
+
+function hasLegacyAiCopy(text) {
+  return /last step\s*:\s*not started/i.test(text) ||
+    /\bstatus\s*:\s*not started/i.test(text)
+}
+
+function hasUnsafeWorkoutRecommendation(text) {
+  if (/\b(do not|don't|no more|avoid|without|not)\b.{0,50}\b(workout|hard workout|full workout|normal workout|training block)\b/i.test(text)) {
+    return false
+  }
+
+  return /\b(schedule|add|start|do|complete|plan)\b.{0,50}\b(workout|hard workout|full workout|normal workout|training block)\b/i.test(text) ||
+    /\banother\s+(normal\s+|full\s+|hard\s+)?workout\b/i.test(text)
+}
+
+function combinesMainAndSecondary(text, topPriority, secondaryPriority) {
+  if (!topPriority?.title || !secondaryPriority?.title) {
+    return false
+  }
+
+  if (!textMentionsTitle(text, topPriority.title) || !textMentionsTitle(text, secondaryPriority.title)) {
+    return false
+  }
+
+  if (/\b(after|next|second|secondary|then|once|only after|comes after|before starting|behind)\b/i.test(text)) {
+    return false
+  }
+
+  return /\+|\band\b|\/|same block|together|both/i.test(text)
+}
+
+function validateCardsAgainstPlan(cards, plan) {
+  const topPriority = plan?.topPriority ?? null
+  const secondaryPriority = plan?.secondaryPriority ?? null
+  const seen = new Set()
+  let recoveryCardCount = 0
+
+  for (const card of cards) {
+    const text = getCardValidationText(card)
+    const textKey = normalizeSearchText(`${card.cardType} ${card.title} ${card.recommendation}`)
+
+    if (!textKey || seen.has(textKey)) {
+      throw new Error('Daily AI Briefing v2 returned duplicate cards.')
+    }
+
+    seen.add(textKey)
+
+    if (hasUtcOrRawIsoTime(text)) {
+      throw new Error('Daily AI Briefing v2 returned UTC or raw ISO times in user-facing text.')
+    }
+
+    if (hasLegacyAiCopy(text)) {
+      throw new Error('Daily AI Briefing v2 returned legacy non-AI card copy.')
+    }
+
+    if (combinesMainAndSecondary(text, topPriority, secondaryPriority)) {
+      throw new Error('Daily AI Briefing v2 combined competing priorities in one card.')
+    }
+
+    if (card.cardType === 'plan' && topPriority?.title && !textMentionsTitle(text, topPriority.title)) {
+      throw new Error('Daily AI Briefing v2 plan card did not use the deterministic top priority.')
+    }
+
+    if (plan?.workoutLoggedToday && hasUnsafeWorkoutRecommendation(text)) {
+      throw new Error('Daily AI Briefing v2 recommended a workout after WHOOP already logged one today.')
+    }
+
+    if (card.cardType === 'recovery') {
+      recoveryCardCount += 1
+    }
+  }
+
+  if (recoveryCardCount > 1) {
+    throw new Error('Daily AI Briefing v2 returned more than one recovery card.')
+  }
+}
+
+function buildDeterministicScheduleBlocksFromPlan(plan, createdAt) {
+  const block = plan?.selectedWorkBlock
+  const topPriority = plan?.topPriority
+
+  if (!block?.start || !block?.end || !topPriority?.title) {
+    return []
+  }
+
+  return [{
+    title: `Focus: ${topPriority.title}`,
+    start: block.start,
+    end: block.end,
+    startLocal: block.startLocal,
+    endLocal: block.endLocal,
+    task: topPriority.title,
+    reason: block.warning || topPriority.reason || 'This is the deterministic work block selected before AI phrasing.',
+    durationMinutes: block.durationMinutes,
+    warning: block.warning,
+    createdAt,
+    index: 0,
+  }]
+}
+
+function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date().toISOString(), plan = null) {
   if (!rawOutput || typeof rawOutput !== 'object' || Array.isArray(rawOutput)) {
     throw new Error('Daily AI Briefing v2 output must be a JSON object.')
   }
@@ -4174,10 +4824,9 @@ function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date
   const cards = rawCards
     .map((card, index) => normalizeBriefingV2Card(card, index, mode, createdAt))
     .filter(Boolean)
-  const scheduleBlocks = (Array.isArray(rawOutput.scheduleBlocks) ? rawOutput.scheduleBlocks : [])
-    .map((block, index) => normalizeScheduleBlock(block, index, createdAt))
-    .filter(Boolean)
-    .slice(0, 2)
+    .filter((card) => card.cardType !== 'schedule')
+  validateCardsAgainstPlan(cards, plan)
+  const scheduleBlocks = buildDeterministicScheduleBlocksFromPlan(plan, createdAt)
   const ignoreToday = normalizeStringList(rawOutput.ignoreToday, 8, 80)
   const scheduleCardBudget = Math.min(scheduleBlocks.length, MAX_AI_BRIEFING_CARDS - 1)
   const allCards = cards.slice(0, MAX_AI_BRIEFING_CARDS - scheduleCardBudget)
@@ -4220,73 +4869,48 @@ function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date
   }
 }
 
-function getFirstWorkItem(context) {
-  return (
-    context.googleSheets?.assignments?.[0] ??
-    context.todoist?.overdue?.[0] ??
-    context.todoist?.highPriority?.[0] ??
-    context.googleSheets?.projectsAtRisk?.[0] ??
-    context.googleSheets?.adminDeadlines?.[0] ??
-    null
-  )
-}
-
-function getItemName(item) {
-  return item?.assignment ?? item?.title ?? item?.project ?? item?.item ?? item?.company ?? 'the top item'
-}
-
-function buildFallbackV2RawOutput(context, historyEntries = []) {
-  const topItem = getFirstWorkItem(context)
-  const topName = getItemName(topItem)
-  const workBlock =
-    context.googleCalendar?.bestDeepWorkBlock ??
-    context.googleCalendar?.bestUsableWindowToday ??
-    context.googleCalendar?.usableWindowsToday?.[0] ??
-    null
-  const topRisk = context.riskCandidates?.[0]
-  const historyPattern = buildHistoryPatternSummary(historyEntries, context)
-  const workoutLoggedToday = Boolean(context.whoop?.workouts?.loggedToday)
-  const diningOption = pickMealOption([...(context.brownDining?.lunch ?? []), ...(context.brownDining?.dinner ?? [])])
+function buildFallbackV2RawOutput(context, historyEntries = [], plan = null) {
+  const prePlan = plan ?? buildDeterministicPrePlan(context, historyEntries, parseDate(context.currentDate) ?? new Date())
+  const topPriority = prePlan.topPriority
+  const secondaryPriority = prePlan.secondaryPriority
+  const topName = topPriority?.title ?? 'the main priority'
+  const topRisk = context.riskCandidates?.find((risk) => risk.title === topPriority?.title) ?? context.riskCandidates?.[0]
+  const historyPattern = prePlan.progressPatterns ?? buildHistoryPatternSummary(historyEntries, context)
+  const workoutLoggedToday = Boolean(prePlan.workoutLoggedToday)
+  const selectedBlock = prePlan.selectedWorkBlock
+  const lateWarning = selectedBlock?.warning
   const cards = [
     {
       type: 'plan',
       title: "Today's Move",
-      subtitle: topItem ? `${topName} comes first.` : 'Keep the plan intentionally narrow.',
-      recommendation: topItem
-        ? `Finish one concrete pass on ${topName} before opening optional context.`
+      subtitle: topPriority ? `${topName} comes first.` : 'Keep the plan intentionally narrow.',
+      recommendation: topPriority
+        ? `Use the next realistic work block for ${topName}${secondaryPriority ? ` before starting ${secondaryPriority.title}` : ''}.`
         : 'Pick one useful work outcome and protect the first available focus window.',
-      reason: topItem
-        ? 'It has the strongest mix of deadline, priority, or stale-work pressure in the compact context.'
+      reason: topPriority
+        ? `${topPriority.reason}${secondaryPriority ? ` ${secondaryPriority.title} matters, but it is the second priority.` : ''}`
         : 'No single source item dominates, so adding more cards would create noise instead of a plan.',
-      nextStep: workBlock ? `Use ${workBlock.label} for the first focused pass.` : 'Start a 25-minute focused pass now.',
-      sourcesUsed: ['Google Sheets', 'Todoist', 'Google Calendar'],
-      confidence: topItem ? 'high' : 'medium',
-    },
-    {
-      type: 'schedule',
-      title: 'Work/Schedule Plan',
-      subtitle: workBlock ? `${workBlock.label} is the cleanest block.` : 'Use the first clean opening.',
-      recommendation: workBlock
-        ? `Treat ${workBlock.label} as protected work time for ${topName}.`
-        : 'Use the first clean opening for the main move, then leave optional items parked.',
-      reason: 'The schedule should constrain the plan instead of becoming a separate notification stream.',
-      nextStep: 'Name the finish line before the block starts.',
-      sourcesUsed: ['Google Calendar'],
-      confidence: workBlock ? 'high' : 'medium',
+      nextStep: 'Start one focused pass and either finish it or write the exact remaining blocker.',
+      sourcesUsed: ['Assignments', 'Calendar', 'Projects'],
+      confidence: topPriority ? 'high' : 'medium',
     },
     {
       type: topRisk?.type === 'conflict' ? 'conflict' : 'risk',
-      title: topRisk ? 'Risk or Conflict' : 'Risk Check',
-      subtitle: topRisk ? `${topRisk.title} is the main risk.` : 'No major risk stands out.',
-      recommendation: topRisk
-        ? `Keep ${topRisk.title} visible and handle it before optional work.`
-        : 'Do not manufacture urgency; follow the main move and review raw sources later.',
-      reason: topRisk
-        ? `${(topRisk.reasons ?? ['deadline or status pressure']).join(', ')}.`
-        : 'The compact context did not show a stronger deadline, stale-work, or conflict signal.',
-      nextStep: topRisk ? 'Write the exact blocker or complete the smallest next action.' : 'Leave lower-priority source cards alone today.',
-      sourcesUsed: ['Google Sheets', 'Todoist', 'Google Calendar'],
-      confidence: topRisk ? 'high' : 'medium',
+      title: secondaryPriority ? `${secondaryPriority.title} is next, not first` : topRisk ? 'Risk or Conflict' : 'Risk Check',
+      subtitle: secondaryPriority ? `Do it after ${topName} moves.` : topRisk ? `${topRisk.title} is the main risk.` : 'No major risk stands out.',
+      recommendation: secondaryPriority
+        ? `Keep ${secondaryPriority.title} behind ${topName} today.`
+        : topRisk
+          ? `Keep ${topRisk.title} visible and handle it before optional work.`
+          : 'Do not manufacture urgency; follow the main move and review raw sources later.',
+      reason: secondaryPriority
+        ? 'The deterministic priority order allows a second priority, but not a competing main priority.'
+        : topRisk
+          ? `${(topRisk.reasons ?? ['deadline or status pressure']).join(', ')}.`
+          : 'The compact context did not show a stronger deadline, stale-work, or conflict signal.',
+      nextStep: secondaryPriority ? `Schedule ${secondaryPriority.title} only after ${topName} has a real status update.` : 'Leave lower-priority source cards alone today.',
+      sourcesUsed: ['Assignments', 'Projects', 'AI History'],
+      confidence: secondaryPriority || topRisk ? 'high' : 'medium',
     },
     {
       type: 'progress',
@@ -4305,36 +4929,46 @@ function buildFallbackV2RawOutput(context, historyEntries = []) {
       confidence: historyEntries.length ? 'medium' : 'low',
     },
     {
-      type: workoutLoggedToday ? 'recovery' : diningOption ? 'food' : 'ignore',
-      title: workoutLoggedToday ? 'Recovery/Food/Ignore' : diningOption ? 'Food/Ignore' : 'Ignore Today',
-      subtitle: workoutLoggedToday ? 'Workout is already logged; recovery only.' : diningOption ? `${diningOption.diningHall} is available if useful.` : 'Optional context can wait.',
+      type: workoutLoggedToday ? 'recovery' : 'ignore',
+      title: workoutLoggedToday
+        ? context.whoop?.workouts?.latestWorkoutToday?.sportName
+          ? `Good ${context.whoop.workouts.latestWorkoutToday.sportName} today`
+          : 'Workout already logged'
+        : 'Ignore Today',
+      subtitle: workoutLoggedToday ? 'No more full workouts tonight.' : 'Optional context can wait.',
       recommendation: workoutLoggedToday
-        ? 'Keep movement to mobility, stretching, walking, or rest, and do not add another normal workout by default.'
-        : diningOption
-          ? `Use ${diningOption.diningHall} as a simple option only if food timing matters; do not let dining planning compete with work.`
-          : 'Ignore dining, mild weather, and optional events unless they become time-sensitive.',
+        ? 'Keep movement to mobility, stretching, walking, or rest. Do not add another normal workout by default.'
+        : topPriority
+          ? `Ignore ${prePlan.ignoreToday?.slice(0, 3).join(', ') || 'optional context'} until ${topName} moves.`
+          : 'Ignore optional context until a main priority is clear.',
       reason: workoutLoggedToday
         ? 'WHOOP workout context can constrain schedule intensity, but it should not become medical or nutrition advice.'
-        : 'Food and optional context are useful only when they reduce friction around the main plan.',
-      nextStep: workoutLoggedToday ? 'Add a short recovery buffer or leave the space open.' : 'Leave optional cards in All until the main move is protected.',
+        : 'Food, events, weather, and raw context are useful only when they reduce friction around the main plan.',
+      nextStep: workoutLoggedToday ? 'Leave the evening open or do light mobility only if it helps.' : 'Leave optional cards in All until the main move is protected.',
       sourcesUsed: workoutLoggedToday ? ['WHOOP', 'Google Calendar'] : ['Brown Dining', 'Brown Events', 'Weather'],
-      confidence: workoutLoggedToday || diningOption ? 'medium' : 'high',
+      confidence: workoutLoggedToday ? 'medium' : 'high',
     },
-  ]
-  const scheduleBlocks = workBlock
+  ].filter((card) => {
+    if (card.type === 'progress') {
+      return Boolean(historyEntries.length || historyPattern.staleAssignments?.length || historyPattern.unchangedProjectNextSteps?.length)
+    }
+
+    return true
+  })
+  const scheduleBlocks = selectedBlock && topPriority
     ? [{
-        title: topItem ? `Focus: ${topName}` : 'Protected focus',
-        start: workBlock.start,
-        end: workBlock.end,
+        title: `Focus: ${topName}`,
+        start: selectedBlock.start,
+        end: selectedBlock.end,
         task: topName,
-        reason: 'This is the best usable calendar window from compact context.',
+        reason: lateWarning || 'This is the deterministic safe work block from the pre-plan.',
       }]
     : []
 
   return {
-    cards,
+    cards: cards.slice(0, MAX_AI_BRIEFING_CARDS),
     scheduleBlocks,
-    ignoreToday: ['optional events', 'raw dining scan', 'low-priority source noise'],
+    ignoreToday: prePlan.ignoreToday ?? ['optional events', 'raw dining scan', 'low-priority source noise'],
   }
 }
 
@@ -4512,22 +5146,27 @@ function getBriefingV2Instructions() {
   return [
     'You are Northline, a private productivity planning engine.',
     'Return strict JSON only. No markdown. No prose outside JSON.',
-    'Create 3 to 5 synthesized planning cards, not one card per source item.',
-    'Use only the compact context. Do not invent missing deadlines, events, WHOOP data, meals, tasks, or status.',
+    'Create 2 to 4 synthesized planning cards, not one card per source item.',
+    'Use only plan and evidence from the compact context. Do not invent schedule windows, deadlines, events, WHOOP data, meals, tasks, or status.',
+    'The plan object is deterministic and authoritative. Do not override its topPriority, secondaryPriority, selectedWorkBlock, timezone, sleepCutoff, recoveryGuidance, or ignoreToday.',
     'Answer what matters most today, what changed or stayed stuck, the realistic work plan, the main risk, what should be ignored, and how WHOOP/workout context constrains the plan.',
     'Card types must be only: plan, focus, risk, progress, schedule, recovery, food, ignore, conflict, cleanup.',
     'Do not use generic tags like Info or Task.',
-    'Prefer these five card roles when useful: Today’s Move, Work/Schedule Plan, Risk or Conflict, Progress Pattern, Recovery/Food/Ignore.',
-    'It does not need all five roles every time.',
+    'Prefer these card roles when useful: Plan, Focus/Schedule, Risk/Progress, Recovery/Ignore.',
+    'It does not need all four roles every time.',
+    'There must be one clear main priority: plan.topPriority. plan.secondaryPriority may be mentioned only as next after the main priority.',
+    'Never recommend doing topPriority and secondaryPriority in the same block.',
     'Keep title and subtitle short. recommendation and reason must be 1 to 2 sentences. nextStep must be one concrete next step.',
     'Use sourcesUsed as source names such as Assignments, Projects, Calendar, WHOOP, Dining, AI History.',
-    'Create scheduleBlocks only for realistic blocks already supported by usable calendar windows. Use ISO datetimes from context.',
+    'Do not create schedule windows from scratch. If you return scheduleBlocks, echo only plan.selectedWorkBlock or return an empty array. Do not mention UTC or raw ISO times in user-facing text.',
+    'Use local display times already present in plan.selectedWorkBlock. Do not do timezone conversion.',
+    'If plan.selectedWorkBlock.warning exists, say the block is late and recommend a shorter pass or reschedule.',
     'Do not do live countdown subtitles, due date math, card colors/icons, deterministic sorting, or repeated refresh logic.',
     'WHOOP is only for readiness, recovery, training context, and schedule adjustment.',
     'Do not prescribe calories, give diet advice, give medical advice, fake missing WHOOP data, or recommend another normal workout if workoutLoggedToday is true.',
     'If workoutLoggedToday is true, next steps may include mobility, stretching, walking, or rest only.',
-    'Food may be a friction-reducing planning note, but do not prescribe calories or nutrition targets.',
-    'Use recentHistory to identify stale patterns: repeated overdue assignments, unchanged project next steps, deadline approach without status change, or repeated missed blocks when available.',
+    'Food may be a friction-reducing planning note, but do not prescribe calories or nutrition targets. Do not create separate lunch and dinner cards unless food is genuinely part of the plan.',
+    'Use plan.progressPatterns to identify stale patterns: repeated overdue assignments, unchanged project next steps, deadline approach without status change, or repeated missed blocks when available.',
     'Be direct and human: name exact tasks/projects/blocks when available and make tradeoffs explicit.',
   ].join(' ')
 }
@@ -4793,7 +5432,7 @@ async function requestOpenAiBriefing(context, options) {
     throw new Error('OpenAI briefing response did not contain valid JSON', { cause: error })
   }
 
-  return validateBriefingV2Output(normalizedOutput, 'live')
+  return validateBriefingV2Output(normalizedOutput, 'live', new Date().toISOString(), options.plan)
 }
 
 function resolveBriefingModel(settings = {}) {
@@ -4949,13 +5588,14 @@ function buildBriefingResponseFromResult({
   })
 }
 
-async function generateLiveBriefing(context, { model, reasoningLevel }) {
+async function generateLiveBriefing(context, { model, reasoningLevel, plan }) {
 
   try {
     return await requestOpenAiBriefing(context, {
       model,
       reasoningLevel,
       includeReasoning: true,
+      plan,
     })
   } catch (error) {
     const summary = error?.summary
@@ -4965,6 +5605,7 @@ async function generateLiveBriefing(context, { model, reasoningLevel }) {
         model,
         reasoningLevel,
         includeReasoning: false,
+        plan,
       })
     }
 
@@ -4991,7 +5632,8 @@ export async function generateDailyBriefing({ body = {} } = {}) {
   const cacheMinutes = resolveCacheMinutes(settings)
   const dailyGenerationLimit = resolveDailyGenerationLimit(settings)
   const historyEntries = await readBriefingHistory()
-  const aiContextV2 = buildCompactAiContextV2(compactContext, historyEntries)
+  const aiContextV2 = buildCompactAiContextV2(compactContext, historyEntries, now)
+  const deterministicPlan = aiContextV2.plan
   const compactContextHash = createSha256Hash(aiContextV2)
   const cacheKey = getBriefingCacheKey({ dateKey, compactContextHash, model })
   const cache = await readBriefingCache()
@@ -5023,9 +5665,10 @@ export async function generateDailyBriefing({ body = {} } = {}) {
 
   if (!aiEnabled) {
     const fallbackResult = validateBriefingV2Output(
-      buildFallbackV2RawOutput(compactContext, historyEntries),
+      buildFallbackV2RawOutput(compactContext, historyEntries, deterministicPlan),
       process.env.OPENAI_API_KEY ? 'disabled' : 'mock',
       syncedAt,
+      deterministicPlan,
     )
 
     return buildBriefingResponse({
@@ -5072,9 +5715,10 @@ export async function generateDailyBriefing({ body = {} } = {}) {
     }
 
     const limitedFallback = validateBriefingV2Output(
-      buildFallbackV2RawOutput(compactContext, historyEntries),
+      buildFallbackV2RawOutput(compactContext, historyEntries, deterministicPlan),
       'fallback',
       syncedAt,
+      deterministicPlan,
     )
 
     return buildBriefingResponseFromResult({
@@ -5094,6 +5738,7 @@ export async function generateDailyBriefing({ body = {} } = {}) {
     const liveResult = await generateLiveBriefing(aiContextV2, {
       model,
       reasoningLevel,
+      plan: deterministicPlan,
     })
     const cacheEntry = {
       date: dateKey,
@@ -5145,9 +5790,10 @@ export async function generateDailyBriefing({ body = {} } = {}) {
     })
   } catch (error) {
     const fallbackResult = validateBriefingV2Output(
-      buildFallbackV2RawOutput(compactContext, historyEntries),
+      buildFallbackV2RawOutput(compactContext, historyEntries, deterministicPlan),
       'fallback',
       syncedAt,
+      deterministicPlan,
     )
 
     await persistBriefingHistoryEntry(buildHistoryEntry({

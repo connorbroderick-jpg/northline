@@ -424,7 +424,7 @@ function getAiScheduleSubtitle(suggestion, now = new Date()) {
     return `Starts in ${formatBlockMinutes(startsInMinutes)} \u00b7 ${plannedMinutes} planned`
   }
 
-  if (minutesLeft > 0 && minutesLeft <= 10) {
+  if (minutesLeft > 0 && minutesLeft <= 15) {
     return `Wrap up soon \u00b7 ${formatBlockMinutes(minutesLeft)} left`
   }
 
