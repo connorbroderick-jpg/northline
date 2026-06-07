@@ -5,64 +5,77 @@ let lastEnvLoadStatus = {
   envPathChecked: '',
   envPathExists: false,
   loaded: false,
+  loadedPaths: [],
   error: '',
 }
 
 export function loadLocalEnv() {
   const envPathCandidates = getEnvFileCandidates()
-  const envPath = envPathCandidates.find((candidatePath) => fs.existsSync(candidatePath))
-  const envPathChecked = envPath ?? envPathCandidates[0] ?? ''
+  const existingEnvPaths = envPathCandidates.filter((candidatePath) => {
+    try {
+      return fs.existsSync(candidatePath)
+    } catch {
+      return false
+    }
+  })
+  const envPathChecked = envPathCandidates.join('; ')
 
   lastEnvLoadStatus = {
     envPathChecked,
-    envPathExists: Boolean(envPath),
+    envPathExists: existingEnvPaths.length > 0,
     loaded: false,
+    loadedPaths: [],
     error: '',
   }
 
-  if (!envPath) {
+  if (!existingEnvPaths.length) {
     return getEnvLoadStatus()
   }
 
-  let envContents
+  const loadErrors = []
+  const loadedPaths = []
 
-  try {
-    envContents = fs.readFileSync(envPath, 'utf8')
-  } catch (error) {
-    lastEnvLoadStatus = {
-      ...lastEnvLoadStatus,
-      error: error?.code || 'read_error',
-    }
+  for (const envPath of existingEnvPaths) {
+    let envContents
 
-    return getEnvLoadStatus()
-  }
-
-  for (const line of envContents.split(/\r?\n/)) {
-    const trimmedLine = line.trim()
-
-    if (!trimmedLine || trimmedLine.startsWith('#')) {
+    try {
+      envContents = fs.readFileSync(envPath, 'utf8')
+    } catch (error) {
+      loadErrors.push(`${envPath}: ${error?.code || 'read_error'}`)
       continue
     }
 
-    const separatorIndex = trimmedLine.indexOf('=')
+    loadedPaths.push(envPath)
 
-    if (separatorIndex === -1) {
-      continue
+    for (const line of envContents.split(/\r?\n/)) {
+      const trimmedLine = line.trim()
+
+      if (!trimmedLine || trimmedLine.startsWith('#')) {
+        continue
+      }
+
+      const separatorIndex = trimmedLine.indexOf('=')
+
+      if (separatorIndex === -1) {
+        continue
+      }
+
+      const key = trimmedLine.slice(0, separatorIndex).trim()
+      const value = trimmedLine.slice(separatorIndex + 1).trim()
+
+      if (!key || process.env[key] !== undefined) {
+        continue
+      }
+
+      process.env[key] = value
     }
-
-    const key = trimmedLine.slice(0, separatorIndex).trim()
-    const value = trimmedLine.slice(separatorIndex + 1).trim()
-
-    if (!key || process.env[key] !== undefined) {
-      continue
-    }
-
-    process.env[key] = value
   }
 
   lastEnvLoadStatus = {
     ...lastEnvLoadStatus,
-    loaded: true,
+    loaded: loadedPaths.length > 0,
+    loadedPaths,
+    error: loadErrors.join('; '),
   }
 
   return getEnvLoadStatus()

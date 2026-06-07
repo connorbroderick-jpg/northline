@@ -1,13 +1,18 @@
 # Environment and local configuration
 .env
+.env.local
 .env.*
 !.env.example
 *.local
 
 # Backend-only secrets, OAuth tokens, and runtime data
 server/tokens/**
+server/tokens/
+tokens/
 server/cache/**
 server/credentials/**
+*.token
+whoop-token.json
 **/google-service-account*.json
 **/*service-account*.json
 **/whoop-token*.json

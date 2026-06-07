@@ -79,6 +79,50 @@ export function getWhoopConfiguration() {
   }
 }
 
+function shouldExposeWhoopRuntimeDiagnostics() {
+  if (isEnvFlagEnabled('NORTHLINE_RUNTIME_DIAGNOSTICS', false)) {
+    return true
+  }
+
+  return process.env.NODE_ENV !== 'production' && !isEnvFlagEnabled('NORTHLINE_PACKAGED', false)
+}
+
+function getWhoopSafeRuntimeDiagnostics(token = null, configuration = getWhoopConfiguration(), overrides = {}) {
+  const hasAccessToken = Boolean(token?.access_token)
+  const hasRefreshToken = Boolean(token?.refresh_token)
+  const expiresAt = token?.expires_at ?? token?.expiresAt ?? null
+  const lastSyncedAt = token?.last_synced_at ?? token?.lastSyncedAt ?? null
+  const connected = overrides.connected ?? Boolean(hasAccessToken || hasRefreshToken)
+
+  return {
+    tokenPath: WHOOP_TOKEN_PATH,
+    hasAccessToken,
+    hasRefreshToken,
+    expiresAt,
+    lastSyncedAt,
+    configured: configuration.configured,
+    connected,
+    reauthRequired: Boolean(
+      configuration.configured &&
+        (!connected || (!hasRefreshToken && (!hasAccessToken || isTokenExpiringSoon(token)))),
+    ),
+  }
+}
+
+function withWhoopRuntimeDiagnostics(snapshot, token = null, overrides = {}) {
+  if (!shouldExposeWhoopRuntimeDiagnostics()) {
+    return snapshot
+  }
+
+  return {
+    ...snapshot,
+    ...getWhoopSafeRuntimeDiagnostics(token, getWhoopConfiguration(), {
+      connected: snapshot?.connected,
+      ...overrides,
+    }),
+  }
+}
+
 export function getWhoopRedirectUriWarnings() {
   const redirectUri = getEnvValue('WHOOP_REDIRECT_URI')
   const warnings = []
@@ -177,25 +221,25 @@ function timingSafeStateEquals(leftValue, rightValue) {
 function buildNotConnectedSnapshot(message = 'WHOOP is not connected.') {
   const configuration = getWhoopConfiguration()
 
-  return {
+  return withWhoopRuntimeDiagnostics({
     mode: 'not_connected',
     configured: configuration.configured,
     connected: false,
     syncedAt: new Date().toISOString(),
     message,
-  }
+  }, null, { connected: false })
 }
 
-function buildErrorSnapshot(message) {
+function buildErrorSnapshot(message, token = null) {
   const configuration = getWhoopConfiguration()
 
-  return {
+  return withWhoopRuntimeDiagnostics({
     mode: 'error',
     configured: configuration.configured,
     connected: true,
     syncedAt: new Date().toISOString(),
     message: message || 'Unable to load WHOOP snapshot.',
-  }
+  }, token, { connected: true })
 }
 
 function parseScopes(scopeValue) {
@@ -642,7 +686,7 @@ export async function getWhoopStatus() {
     const connected = Boolean(token?.access_token || token?.refresh_token)
     const refreshAvailable = Boolean(token?.refresh_token)
 
-    return {
+    return withWhoopRuntimeDiagnostics({
       configured: configuration.configured,
       connected,
       mode: configuration.configured && connected ? 'live' : 'not_connected',
@@ -656,9 +700,9 @@ export async function getWhoopStatus() {
           ? 'available'
           : 'unavailable_reconnect_required_after_expiration'
         : 'not_connected',
-    }
+    }, token, { connected })
   } catch (error) {
-    return {
+    return withWhoopRuntimeDiagnostics({
       configured: configuration.configured,
       connected: true,
       mode: 'error',
@@ -669,7 +713,7 @@ export async function getWhoopStatus() {
         error instanceof Error
           ? sanitizeWhoopErrorMessage(error.message)
           : 'Unable to read WHOOP status.',
-    }
+    }, null, { connected: true })
   }
 }
 
@@ -1190,6 +1234,7 @@ export async function getWhoopSnapshot() {
   } catch (error) {
     return buildErrorSnapshot(
       error instanceof Error ? sanitizeWhoopErrorMessage(error.message) : 'Unable to read WHOOP token.',
+      null,
     )
   }
 
@@ -1201,7 +1246,7 @@ export async function getWhoopSnapshot() {
 
   if (!accessTokenResult.ok) {
     return {
-      ...buildErrorSnapshot(accessTokenResult.message),
+      ...buildErrorSnapshot(accessTokenResult.message, token),
       scopes: parseScopes(token.scope),
       expiresAt: token.expires_at ?? null,
       lastSyncedAt: token.last_synced_at ?? null,
@@ -1219,18 +1264,22 @@ export async function getWhoopSnapshot() {
 
     await markWhoopSyncedAt(syncedAt)
 
-    return {
+    return withWhoopRuntimeDiagnostics({
       ...snapshot,
       scopes: latestStatus.scopes,
       expiresAt: latestStatus.expiresAt,
       lastSyncedAt: syncedAt,
-    }
+    }, {
+      ...accessTokenResult.token,
+      last_synced_at: syncedAt,
+    }, { connected: true })
   } catch (error) {
     return {
       ...buildErrorSnapshot(
         error instanceof Error
           ? sanitizeWhoopErrorMessage(error.message)
           : 'Unable to load WHOOP snapshot.',
+        accessTokenResult.token,
       ),
       scopes: parseScopes(accessTokenResult.token?.scope),
       expiresAt: accessTokenResult.token?.expires_at ?? null,

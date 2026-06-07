@@ -5,7 +5,7 @@ Northline is a local-first app with backend-only secrets.
 ## What Must Stay Out Of Git
 
 - `.env` and `.env.*`, except `.env.example`
-- `server/tokens/**`
+- `server/tokens/**` and `tokens/**` legacy local token fallbacks
 - `server/cache/**`
 - `server/credentials/**`
 - Google service account JSON files

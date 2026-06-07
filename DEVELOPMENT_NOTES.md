@@ -273,14 +273,14 @@ OAuth routes:
 4. The default authorization scope string is `offline read:recovery read:sleep read:cycles read:workout`.
 5. `offline` is included manually because WHOOP documents it as the refresh-token scope even if the developer dashboard does not show it as a selectable permission.
 6. If WHOOP returns an invalid-scope authorization error, `WHOOP_REQUEST_OFFLINE=false` temporarily omits `offline` while preserving all read scopes.
-7. Auth start generates a one-time crypto-random state value, stores it at `server/tokens/whoop-oauth-state.json`, and includes it in the WHOOP authorization URL.
+7. Auth start generates a one-time crypto-random state value, stores it in the shared runtime token directory, and includes it in the WHOOP authorization URL.
 8. The callback requires the returned state to be present, at least 8 characters, matching, and no older than 10 minutes.
 9. State is cleared after validation succeeds or fails.
 10. `WHOOP_DEBUG=true` logs safe auth/start diagnostics: authorization host/path, redirect URI, requested scopes, client ID present yes/no, redirect URI warnings, and state presence/length.
 11. Debug logs never include the client secret, full sensitive authorization URL, state value, authorization code, access token, or refresh token.
 12. `GET /api/whoop/auth/callback` exchanges the code for tokens using backend-only client credentials only after state validation passes.
 13. Callback error diagnostics log safe `error`, `error_description`, `error_uri`, state present/missing, state length, state validity, token-exchange HTTP status, and redacted WHOOP response bodies only.
-14. The callback stores token metadata at `server/tokens/whoop-token.json`, which is ignored by Git.
+14. The callback stores token metadata at `%APPDATA%\Northline\tokens\whoop-token.json` on Windows, or the shared runtime token directory for the current OS. Repo-local `server/tokens` is only a fallback when no runtime app data path can be resolved.
 
 Token rules:
 
@@ -290,7 +290,7 @@ Token rules:
 - WHOOP returns a new refresh token on refresh, so the newest token pair is saved immediately
 - if auth succeeds without a refresh token, status remains connected while the access token is usable but reports refresh unavailable/reconnect required after expiration
 - refresh failures return safe error mode and do not crash the app
-- `POST /api/whoop/disconnect` deletes only `server/tokens/whoop-token.json`
+- `POST /api/whoop/disconnect` deletes only the shared runtime WHOOP token file
 - the Data Sources panel shows a single WHOOP card; connected WHOOP shows Disconnect WHOOP, configured but disconnected WHOOP shows Connect WHOOP, and missing env vars show Not configured without a connect attempt
 - after disconnect, the frontend clears the WHOOP snapshot to Not connected and WHOOP does not make the top health indicator red just because it is disconnected
 

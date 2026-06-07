@@ -358,6 +358,7 @@ function spawnBackend() {
   const backendEnv = {
     ...process.env,
     PORT: String(BACKEND_PORT),
+    NORTHLINE_PACKAGED: app.isPackaged ? 'true' : 'false',
   }
 
   if (!fs.existsSync(serverEntry)) {
