@@ -409,6 +409,28 @@ function formatBlockMinutes(minutes) {
   return `${safeMinutes} min`
 }
 
+function getAiScheduleWorkLabel(minutes, block) {
+  const safeMinutes = Math.max(0, Math.round(Number(minutes) || 0))
+
+  if (block?.warning) {
+    return 'shorter pass or reschedule'
+  }
+
+  if (safeMinutes > 90) {
+    return 'deep work block'
+  }
+
+  if (safeMinutes >= 45) {
+    return 'focused progress'
+  }
+
+  if (safeMinutes >= 15) {
+    return 'small task or status update'
+  }
+
+  return 'wrap up or reschedule'
+}
+
 function getAiScheduleSubtitle(suggestion, now = new Date()) {
   const block = getAiScheduleBlock(suggestion)
 
@@ -418,18 +440,13 @@ function getAiScheduleSubtitle(suggestion, now = new Date()) {
 
   const startsInMinutes = Math.ceil((block.start.getTime() - now.getTime()) / 60000)
   const minutesLeft = Math.ceil((block.end.getTime() - now.getTime()) / 60000)
-  const plannedMinutes = formatBlockMinutes(block.durationMinutes)
 
   if (startsInMinutes > 0) {
-    return `Starts in ${formatBlockMinutes(startsInMinutes)} \u00b7 ${plannedMinutes} planned`
-  }
-
-  if (minutesLeft > 0 && minutesLeft <= 15) {
-    return `Wrap up soon \u00b7 ${formatBlockMinutes(minutesLeft)} left`
+    return `Starts in ${formatBlockMinutes(startsInMinutes)} \u00b7 ${getAiScheduleWorkLabel(block.durationMinutes, block)}`
   }
 
   if (minutesLeft > 0) {
-    return `In progress \u00b7 ${formatBlockMinutes(minutesLeft)} left`
+    return `${formatBlockMinutes(minutesLeft)} left \u00b7 ${getAiScheduleWorkLabel(minutesLeft, block)}`
   }
 
   return 'Block passed \u00b7 reschedule or mark progress'

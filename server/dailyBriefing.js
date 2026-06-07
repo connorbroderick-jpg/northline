@@ -2099,6 +2099,30 @@ function buildSelectedWorkBlock(usableBlocks, topPriority, sleepCutoffDate, time
   }
 }
 
+function getBlockWorkFit(block, priority) {
+  const availableMinutes = Number(block?.durationMinutes ?? 0)
+  const estimatedMinutes = Number(priority?.estimatedMinutes ?? 0)
+
+  if (!availableMinutes || !estimatedMinutes) {
+    return 'unknown'
+  }
+
+  if (availableMinutes < Math.min(45, estimatedMinutes * 0.35)) {
+    return 'triage'
+  }
+
+  if (availableMinutes < estimatedMinutes * 0.8) {
+    return 'progress'
+  }
+
+  return 'finish'
+}
+
+function isUrgentExamCandidate(candidate) {
+  return candidate?.type === 'exam' &&
+    (candidate.dueState === 'today' || candidate.dueState === 'tomorrow')
+}
+
 function buildIgnoreToday(context, secondaryPriority) {
   const ignoreItems = []
 
@@ -2126,7 +2150,13 @@ function buildDeterministicPrePlan(context, historyEntries = [], now = new Date(
   const sleepCutoff = getSleepCutoff({ context, now, timezone })
   const priorityCandidates = buildPriorityCandidates(context)
   const topPriority = priorityCandidates[0] ?? null
-  const secondaryPriority = priorityCandidates.find((candidate) => candidate.title !== topPriority?.title) ?? null
+  const urgentExamPriority = priorityCandidates.find((candidate) =>
+    candidate.title !== topPriority?.title && isUrgentExamCandidate(candidate),
+  )
+  const secondaryPriority =
+    urgentExamPriority ??
+    priorityCandidates.find((candidate) => candidate.title !== topPriority?.title) ??
+    null
   const usableBlocks = buildPreplannedUsableBlocks(context, {
     now,
     timezone,
@@ -2156,6 +2186,7 @@ function buildDeterministicPrePlan(context, historyEntries = [], now = new Date(
           durationMinutes: selectedWorkBlock.durationMinutes,
           isBeforeSleepCutoff: selectedWorkBlock.isBeforeSleepCutoff,
           status: selectedWorkBlock.status,
+          workFit: getBlockWorkFit(selectedWorkBlock, topPriority),
           warning: selectedWorkBlock.warning,
         }
       : null,
@@ -4492,6 +4523,7 @@ function buildBriefingResponse({
   promptVersion = BRIEFING_PROMPT_VERSION,
   scheduleBlocks = [],
   ignoreToday = [],
+  diagnostics = null,
 }) {
   const normalizedCards = Array.isArray(cards) ? cards : cards ? [cards] : []
   const cardGroupCounts = normalizedCards.reduce((counts, card) => {
@@ -4522,6 +4554,7 @@ function buildBriefingResponse({
     cacheSource,
     compactContextHash,
     promptVersion,
+    diagnostics,
   }
 }
 
@@ -4641,9 +4674,9 @@ function buildScheduleBlockCard(block, mode = 'live') {
     title: block.title,
     short: localRange ? `${localRange} / ${block.durationMinutes} min planned` : `${block.durationMinutes} min planned`,
     summary: localRange ? `${localRange} / ${block.durationMinutes} min planned` : `${block.durationMinutes} min planned`,
-    details: `${warning}Use this block for ${block.task}.`.trim(),
+    details: `${warning}Use this block for one clear step on ${block.task}.`.trim(),
     why: block.reason,
-    recommendedAction: 'Start this block when it opens, or reschedule it if the window has passed.',
+    recommendedAction: 'Use the remaining time for one small step, or reschedule a real work block.',
     urgency: 3,
     source: 'Daily AI Briefing',
     sourceStatus: `Daily AI Briefing v2 / ${mode}`,
@@ -4653,10 +4686,10 @@ function buildScheduleBlockCard(block, mode = 'live') {
     createdAt: block.createdAt,
     confidence: 'medium',
     recommendation: localRange
-      ? `${warning}Use ${localRange} for ${block.task}.`.trim()
-      : `${warning}Use this block for ${block.task}.`.trim(),
+      ? `${warning}Use ${localRange} for one clear step on ${block.task}.`.trim()
+      : `${warning}Use this block for one clear step on ${block.task}.`.trim(),
     reason: block.reason,
-    nextStep: 'Start or reschedule this block.',
+    nextStep: 'Use the remaining time for one small step, or reschedule a real work block.',
     sourcePayload: {
       aiScheduleBlock: {
         title: block.title,
@@ -4680,7 +4713,7 @@ function buildScheduleBlockCard(block, mode = 'live') {
         ],
       },
       { title: 'Reason', items: [block.reason] },
-      { title: 'Next step', items: ['Start this block when it opens, or reschedule it if the window has passed.'] },
+      { title: 'Next step', items: ['Use the remaining time for one small step, or reschedule a real work block.'] },
       { title: 'Sources used', items: ['Google Calendar'] },
     ],
   }
@@ -4815,7 +4848,7 @@ function buildDeterministicScheduleBlocksFromPlan(plan, createdAt) {
   }]
 }
 
-function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date().toISOString(), plan = null) {
+function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date().toISOString(), plan = null, options = {}) {
   if (!rawOutput || typeof rawOutput !== 'object' || Array.isArray(rawOutput)) {
     throw new Error('Daily AI Briefing v2 output must be a JSON object.')
   }
@@ -4826,7 +4859,8 @@ function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date
     .filter(Boolean)
     .filter((card) => card.cardType !== 'schedule')
   validateCardsAgainstPlan(cards, plan)
-  const scheduleBlocks = buildDeterministicScheduleBlocksFromPlan(plan, createdAt)
+  const includeScheduleBlocks = options.includeScheduleBlocks !== false
+  const scheduleBlocks = includeScheduleBlocks ? buildDeterministicScheduleBlocksFromPlan(plan, createdAt) : []
   const ignoreToday = normalizeStringList(rawOutput.ignoreToday, 8, 80)
   const scheduleCardBudget = Math.min(scheduleBlocks.length, MAX_AI_BRIEFING_CARDS - 1)
   const allCards = cards.slice(0, MAX_AI_BRIEFING_CARDS - scheduleCardBudget)
@@ -4869,6 +4903,223 @@ function validateBriefingV2Output(rawOutput, mode = 'live', createdAt = new Date
   }
 }
 
+function formatMinutesLabel(minutes) {
+  const safeMinutes = Math.max(0, Math.round(Number(minutes) || 0))
+
+  return `${safeMinutes} min`
+}
+
+function getPlanSubtitleForBlock(block, priority) {
+  if (!block?.durationMinutes) {
+    return priority ? 'Make the next step concrete.' : 'Keep the plan intentionally narrow.'
+  }
+
+  const minutesLabel = formatMinutesLabel(block.durationMinutes)
+  const timeNoun = block.status === 'active' ? 'left' : 'available'
+
+  if (block.workFit === 'triage') {
+    return `${minutesLabel} ${timeNoun} · update blocker or finish one small piece`
+  }
+
+  if (block.workFit === 'progress') {
+    return `${minutesLabel} ${timeNoun} · make visible progress`
+  }
+
+  return `${minutesLabel} ${timeNoun} · finish or submit if realistic`
+}
+
+function getPlanRecommendationForFit(priority, secondaryPriority, block) {
+  const topName = priority?.title ?? 'the main priority'
+
+  if (!priority) {
+    return 'Pick one useful work outcome and protect the first available focus window.'
+  }
+
+  if (block?.workFit === 'triage') {
+    return `Use the remaining ${formatMinutesLabel(block.durationMinutes)} to create visible progress on ${topName}, not to pretend the full task will be finished.`
+  }
+
+  if (block?.workFit === 'progress') {
+    return `Use this block for ${topName} first${secondaryPriority ? `; ${secondaryPriority.title} comes after a real status update` : ''}.`
+  }
+
+  return `Use the next realistic work block for ${topName}${secondaryPriority ? ` before starting ${secondaryPriority.title}` : ''}.`
+}
+
+function getPlanReasonForFit(priority, secondaryPriority, block) {
+  if (!priority) {
+    return 'No single source item dominates, so adding more cards would create noise instead of a plan.'
+  }
+
+  const estimated = priority.estimatedMinutes ? `${priority.estimatedMinutes} min estimated` : 'larger than a quick pass'
+  const blockMinutes = block?.durationMinutes ? `${block.durationMinutes} min available` : 'limited time available'
+
+  if (block?.workFit === 'triage') {
+    return `It is ${priority.dueState || 'important'}, but the available time is too short for the full ${estimated} task.`
+  }
+
+  if (secondaryPriority) {
+    return `${priority.reason} ${secondaryPriority.title} matters, but it should not erase the main status update.`
+  }
+
+  return `${priority.reason} The current plan has ${blockMinutes}.`
+}
+
+function getPlanNextStepForFit(priority, block) {
+  if (!priority) {
+    return 'Choose one concrete next action and start a 25-minute pass.'
+  }
+
+  if (block?.workFit === 'triage') {
+    return 'Finish one small piece or update the assignment with the exact remaining blocker.'
+  }
+
+  if (block?.workFit === 'progress') {
+    return 'Complete one visible chunk, then update status as done, blocked, or next.'
+  }
+
+  return 'Start one focused pass and either finish it or write the exact remaining blocker.'
+}
+
+function getRiskSourcesForPriority(priority) {
+  if (priority?.type === 'exam') {
+    return ['Exams', 'Calendar']
+  }
+
+  if (priority?.type === 'project') {
+    return ['Projects', 'Calendar']
+  }
+
+  if (priority?.type === 'admin') {
+    return ['Admin', 'Calendar']
+  }
+
+  return ['Assignments', 'Projects', 'AI History']
+}
+
+function buildRiskFallbackCard({ secondaryPriority, topPriority, topRisk, selectedBlock }) {
+  const topName = topPriority?.title ?? 'the main priority'
+
+  if (secondaryPriority?.type === 'exam') {
+    const label = secondaryPriority.dueState === 'today'
+      ? 'today'
+      : secondaryPriority.dueState === 'tomorrow'
+        ? 'tomorrow'
+        : 'soon'
+
+    return {
+      type: 'risk',
+      title: `Protect ${secondaryPriority.title} review`,
+      subtitle: `Do not let ${topName} erase quiz prep.`,
+      recommendation: selectedBlock?.workFit === 'triage'
+        ? `Triage ${topName} first, then reserve the next usable block for ${secondaryPriority.title} review.`
+        : `After ${topName} has a real status update, schedule ${secondaryPriority.title} review.`,
+      reason: `The exam/quiz is ${label} and should stay visible even when an overdue assignment is the main priority.`,
+      nextStep: 'Reserve the next usable block for review.',
+      sourcesUsed: ['Exams', 'Calendar'],
+      confidence: 'high',
+    }
+  }
+
+  if (secondaryPriority) {
+    return {
+      type: secondaryPriority.type === 'project' ? 'progress' : 'risk',
+      title: `${secondaryPriority.title} is next, not first`,
+      subtitle: `Do it after ${topName} moves.`,
+      recommendation: `Keep ${secondaryPriority.title} behind ${topName} today.`,
+      reason: `${secondaryPriority.title} matters, but do not start it until ${topName} has a real status update.`,
+      nextStep: `Schedule ${secondaryPriority.title} only after ${topName} is done, blocked, or has a concrete next step.`,
+      sourcesUsed: getRiskSourcesForPriority(secondaryPriority),
+      confidence: 'high',
+    }
+  }
+
+  if (topRisk && topRisk.title !== topPriority?.title) {
+    return {
+      type: topRisk.type === 'conflict' ? 'conflict' : 'risk',
+      title: 'Risk or Conflict',
+      subtitle: `${topRisk.title} is the main risk.`,
+      recommendation: `Keep ${topRisk.title} visible and handle it before optional work.`,
+      reason: `${(topRisk.reasons ?? ['deadline or status pressure']).join(', ')}.`,
+      nextStep: 'Write the exact blocker or complete the smallest next action.',
+      sourcesUsed: ['Assignments', 'Projects', 'Calendar'],
+      confidence: 'medium',
+    }
+  }
+
+  return null
+}
+
+function buildProgressFallbackCard({ topPriority, historyPattern }) {
+  const staleAssignment = historyPattern.staleAssignments?.[0]
+  const unchangedProject = historyPattern.unchangedProjectNextSteps?.[0]
+  const hasHistorySignal = Boolean(staleAssignment || unchangedProject)
+  const isOverdueAssignment = topPriority?.type === 'assignment' && topPriority.dueState === 'overdue'
+
+  if (!hasHistorySignal && !isOverdueAssignment) {
+    return null
+  }
+
+  return {
+    type: 'progress',
+    title: topPriority ? `${topPriority.title} is still unresolved` : 'Same item is still unresolved',
+    subtitle: 'Make the next step specific today.',
+    recommendation: 'Stop carrying the same vague item forward.',
+    reason: hasHistorySignal
+      ? 'Recent briefing history shows the item recurring without enough status change.'
+      : 'An overdue assignment is only useful in the plan if it turns into a clearer next action.',
+    nextStep: 'Update status as done, blocked, or next concrete step.',
+    sourcesUsed: ['Assignments', 'AI History'],
+    confidence: hasHistorySignal ? 'medium' : 'low',
+  }
+}
+
+function isLowWhoopPlanningSignal(context) {
+  const recoveryText = String(context.whoop?.recovery?.label ?? '').toLowerCase()
+  const sleepText = String(context.whoop?.sleep?.label ?? '').toLowerCase()
+  const strainText = String(context.whoop?.strain?.label ?? '').toLowerCase()
+
+  return recoveryText.includes('low') ||
+    recoveryText.includes('poor') ||
+    sleepText.includes('low') ||
+    sleepText.includes('poor') ||
+    strainText.includes('high')
+}
+
+function buildRecoveryFallbackCard(context, workoutLoggedToday) {
+  const lowWhoopSignal = isLowWhoopPlanningSignal(context)
+
+  if (!workoutLoggedToday && !lowWhoopSignal) {
+    return null
+  }
+
+  if (lowWhoopSignal && !workoutLoggedToday) {
+    return {
+      type: 'recovery',
+      title: 'Keep the plan lighter',
+      subtitle: 'Recovery context should narrow the scope.',
+      recommendation: 'Protect the main priority, but keep the work pass smaller and avoid adding extra training.',
+      reason: 'WHOOP recovery, sleep, or strain context changes pacing for the day.',
+      nextStep: 'Choose one concrete work pass and leave optional effort out.',
+      sourcesUsed: ['WHOOP', 'Calendar'],
+      confidence: 'medium',
+    }
+  }
+
+  return {
+    type: 'recovery',
+    title: context.whoop?.workouts?.latestWorkoutToday?.sportName
+      ? `Good ${context.whoop.workouts.latestWorkoutToday.sportName} today`
+      : 'Workout already logged',
+    subtitle: 'No more full workouts tonight.',
+    recommendation: 'Keep movement to mobility, stretching, walking, or rest. Do not add another normal workout by default.',
+    reason: 'WHOOP workout context changes training plans, but it is not medical or diet advice.',
+    nextStep: 'Leave the evening open or do light mobility only if it helps.',
+    sourcesUsed: ['WHOOP', 'Calendar'],
+    confidence: 'medium',
+  }
+}
+
 function buildFallbackV2RawOutput(context, historyEntries = [], plan = null) {
   const prePlan = plan ?? buildDeterministicPrePlan(context, historyEntries, parseDate(context.currentDate) ?? new Date())
   const topPriority = prePlan.topPriority
@@ -4878,96 +5129,41 @@ function buildFallbackV2RawOutput(context, historyEntries = [], plan = null) {
   const historyPattern = prePlan.progressPatterns ?? buildHistoryPatternSummary(historyEntries, context)
   const workoutLoggedToday = Boolean(prePlan.workoutLoggedToday)
   const selectedBlock = prePlan.selectedWorkBlock
-  const lateWarning = selectedBlock?.warning
-  const cards = [
-    {
-      type: 'plan',
-      title: "Today's Move",
-      subtitle: topPriority ? `${topName} comes first.` : 'Keep the plan intentionally narrow.',
-      recommendation: topPriority
-        ? `Use the next realistic work block for ${topName}${secondaryPriority ? ` before starting ${secondaryPriority.title}` : ''}.`
-        : 'Pick one useful work outcome and protect the first available focus window.',
-      reason: topPriority
-        ? `${topPriority.reason}${secondaryPriority ? ` ${secondaryPriority.title} matters, but it is the second priority.` : ''}`
-        : 'No single source item dominates, so adding more cards would create noise instead of a plan.',
-      nextStep: 'Start one focused pass and either finish it or write the exact remaining blocker.',
-      sourcesUsed: ['Assignments', 'Calendar', 'Projects'],
-      confidence: topPriority ? 'high' : 'medium',
-    },
-    {
-      type: topRisk?.type === 'conflict' ? 'conflict' : 'risk',
-      title: secondaryPriority ? `${secondaryPriority.title} is next, not first` : topRisk ? 'Risk or Conflict' : 'Risk Check',
-      subtitle: secondaryPriority ? `Do it after ${topName} moves.` : topRisk ? `${topRisk.title} is the main risk.` : 'No major risk stands out.',
-      recommendation: secondaryPriority
-        ? `Keep ${secondaryPriority.title} behind ${topName} today.`
-        : topRisk
-          ? `Keep ${topRisk.title} visible and handle it before optional work.`
-          : 'Do not manufacture urgency; follow the main move and review raw sources later.',
-      reason: secondaryPriority
-        ? 'The deterministic priority order allows a second priority, but not a competing main priority.'
-        : topRisk
-          ? `${(topRisk.reasons ?? ['deadline or status pressure']).join(', ')}.`
-          : 'The compact context did not show a stronger deadline, stale-work, or conflict signal.',
-      nextStep: secondaryPriority ? `Schedule ${secondaryPriority.title} only after ${topName} has a real status update.` : 'Leave lower-priority source cards alone today.',
-      sourcesUsed: ['Assignments', 'Projects', 'AI History'],
-      confidence: secondaryPriority || topRisk ? 'high' : 'medium',
-    },
-    {
-      type: 'progress',
-      title: 'Progress Pattern',
-      subtitle: historyPattern.staleAssignments?.[0] || historyPattern.unchangedProjectNextSteps?.[0] || 'Watch for repeat drift.',
-      recommendation:
-        historyPattern.staleAssignments?.length || historyPattern.unchangedProjectNextSteps?.length
-          ? 'Turn the repeated item into a concrete blocker or a completed first pass today.'
-          : 'Use today to create a visible status change on the main item.',
-      reason:
-        historyPattern.staleAssignments?.length || historyPattern.unchangedProjectNextSteps?.length
-          ? 'Recent briefing history shows at least one item recurring without enough status change.'
-          : 'A short status change is more useful than carrying the same vague next step forward.',
-      nextStep: 'Update the item after the first pass with done, blocked, or next.',
-      sourcesUsed: ['AI History', 'Google Sheets'],
-      confidence: historyEntries.length ? 'medium' : 'low',
-    },
-    {
-      type: workoutLoggedToday ? 'recovery' : 'ignore',
-      title: workoutLoggedToday
-        ? context.whoop?.workouts?.latestWorkoutToday?.sportName
-          ? `Good ${context.whoop.workouts.latestWorkoutToday.sportName} today`
-          : 'Workout already logged'
-        : 'Ignore Today',
-      subtitle: workoutLoggedToday ? 'No more full workouts tonight.' : 'Optional context can wait.',
-      recommendation: workoutLoggedToday
-        ? 'Keep movement to mobility, stretching, walking, or rest. Do not add another normal workout by default.'
-        : topPriority
-          ? `Ignore ${prePlan.ignoreToday?.slice(0, 3).join(', ') || 'optional context'} until ${topName} moves.`
-          : 'Ignore optional context until a main priority is clear.',
-      reason: workoutLoggedToday
-        ? 'WHOOP workout context can constrain schedule intensity, but it should not become medical or nutrition advice.'
-        : 'Food, events, weather, and raw context are useful only when they reduce friction around the main plan.',
-      nextStep: workoutLoggedToday ? 'Leave the evening open or do light mobility only if it helps.' : 'Leave optional cards in All until the main move is protected.',
-      sourcesUsed: workoutLoggedToday ? ['WHOOP', 'Google Calendar'] : ['Brown Dining', 'Brown Events', 'Weather'],
-      confidence: workoutLoggedToday ? 'medium' : 'high',
-    },
-  ].filter((card) => {
-    if (card.type === 'progress') {
-      return Boolean(historyEntries.length || historyPattern.staleAssignments?.length || historyPattern.unchangedProjectNextSteps?.length)
-    }
-
-    return true
+  const planCard = {
+    type: 'plan',
+    title: topPriority?.type === 'assignment' && topPriority.dueState === 'overdue'
+      ? `Triage ${topName} first`
+      : topPriority
+        ? `Start with ${topName}`
+        : "Today's Move",
+    subtitle: getPlanSubtitleForBlock(selectedBlock, topPriority),
+    recommendation: getPlanRecommendationForFit(topPriority, secondaryPriority, selectedBlock),
+    reason: getPlanReasonForFit(topPriority, secondaryPriority, selectedBlock),
+    nextStep: getPlanNextStepForFit(topPriority, selectedBlock),
+    sourcesUsed: ['Assignments', 'Calendar'],
+    confidence: topPriority ? 'high' : 'medium',
+  }
+  const riskCard = buildRiskFallbackCard({
+    secondaryPriority,
+    topPriority,
+    topRisk,
+    selectedBlock,
   })
-  const scheduleBlocks = selectedBlock && topPriority
-    ? [{
-        title: `Focus: ${topName}`,
-        start: selectedBlock.start,
-        end: selectedBlock.end,
-        task: topName,
-        reason: lateWarning || 'This is the deterministic safe work block from the pre-plan.',
-      }]
-    : []
+  const progressCard = buildProgressFallbackCard({
+    topPriority,
+    historyPattern,
+  })
+  const recoveryCard = buildRecoveryFallbackCard(context, workoutLoggedToday)
+  const cards = [
+    planCard,
+    riskCard,
+    progressCard,
+    recoveryCard,
+  ].filter(Boolean)
 
   return {
-    cards: cards.slice(0, MAX_AI_BRIEFING_CARDS),
-    scheduleBlocks,
+    cards: cards.slice(0, recoveryCard ? 4 : 3),
+    scheduleBlocks: [],
     ignoreToday: prePlan.ignoreToday ?? ['optional events', 'raw dining scan', 'low-priority source noise'],
   }
 }
@@ -5572,6 +5768,7 @@ function buildBriefingResponseFromResult({
   message,
   cacheSource,
   compactContextHash,
+  diagnostics = null,
 }) {
   return buildBriefingResponse({
     mode,
@@ -5585,6 +5782,7 @@ function buildBriefingResponseFromResult({
     message,
     cacheSource,
     compactContextHash,
+    diagnostics,
   })
 }
 
@@ -5669,6 +5867,7 @@ export async function generateDailyBriefing({ body = {} } = {}) {
       process.env.OPENAI_API_KEY ? 'disabled' : 'mock',
       syncedAt,
       deterministicPlan,
+      { includeScheduleBlocks: false },
     )
 
     return buildBriefingResponse({
@@ -5719,18 +5918,24 @@ export async function generateDailyBriefing({ body = {} } = {}) {
       'fallback',
       syncedAt,
       deterministicPlan,
+      { includeScheduleBlocks: false },
     )
 
     return buildBriefingResponseFromResult({
       result: limitedFallback,
       mode: 'fallback',
-      status: 'error',
+      status: 'fallback',
       syncedAt,
       sourceStatuses: compactContext.sourceModes,
       summary: 'Daily AI Briefing used deterministic fallback because the generated refresh limit was reached.',
-      message: 'OpenAI generated-call limit reached for today. Returned a safe fallback Daily AI Briefing.',
+      message: '',
       cacheSource: 'fallback',
       compactContextHash,
+      diagnostics: {
+        fallbackReason: 'daily_generation_limit',
+        generatedToday,
+        dailyGenerationLimit,
+      },
     })
   }
 
@@ -5789,11 +5994,21 @@ export async function generateDailyBriefing({ body = {} } = {}) {
       compactContextHash,
     })
   } catch (error) {
+    const diagnosticMessage = error instanceof Error
+      ? truncateForError(error.message)
+      : 'Unknown Daily AI Briefing fallback reason'
+    console.warn('Daily AI Briefing using deterministic fallback', {
+      reason: diagnosticMessage,
+      compactContextHash,
+      promptVersion: BRIEFING_PROMPT_VERSION,
+    })
+
     const fallbackResult = validateBriefingV2Output(
       buildFallbackV2RawOutput(compactContext, historyEntries, deterministicPlan),
       'fallback',
       syncedAt,
       deterministicPlan,
+      { includeScheduleBlocks: false },
     )
 
     await persistBriefingHistoryEntry(buildHistoryEntry({
@@ -5808,19 +6023,19 @@ export async function generateDailyBriefing({ body = {} } = {}) {
 
     return buildBriefingResponse({
       mode: 'fallback',
-      status: 'error',
+      status: 'fallback',
       cards: fallbackResult.cards,
       scheduleBlocks: fallbackResult.scheduleBlocks,
       ignoreToday: fallbackResult.ignoreToday,
       syncedAt,
       sourceStatuses: compactContext.sourceModes,
-      summary: 'Daily AI Briefing fell back to deterministic cards after a live request issue.',
-      message:
-        error instanceof Error
-          ? `${error.message}. Returned a safe fallback Daily AI Briefing.`
-          : 'OpenAI briefing failed. Returned a safe fallback Daily AI Briefing.',
+      summary: 'Daily AI Briefing is using a deterministic fallback plan.',
+      message: '',
       cacheSource: 'fallback',
       compactContextHash,
+      diagnostics: {
+        fallbackReason: diagnosticMessage,
+      },
     })
   }
 }
