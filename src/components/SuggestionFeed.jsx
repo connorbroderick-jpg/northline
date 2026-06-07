@@ -155,9 +155,12 @@ function getDailyAiBriefingV2Tag(suggestion) {
     plan: 'Plan',
     focus: 'Focus',
     risk: 'Risk',
+    review: 'Review',
     progress: 'Progress',
     schedule: 'Schedule',
+    workout: 'Workout',
     recovery: 'Recovery',
+    event: 'Event',
     food: 'Food',
     ignore: 'Ignore',
     conflict: 'Conflict',
@@ -382,7 +385,7 @@ function formatRelativeDue(value, source) {
 }
 
 function getAiScheduleBlock(suggestion) {
-  const block = suggestion.sourcePayload?.aiScheduleBlock
+  const block = suggestion.sourcePayload?.aiScheduleBlock ?? suggestion.sourcePayload?.scheduleCandidateBlock
 
   if (!block || typeof block !== 'object' || Array.isArray(block)) {
     return null
@@ -453,7 +456,10 @@ function getAiScheduleSubtitle(suggestion, now = new Date()) {
 }
 
 function getCompactSubtitle(suggestion, now = new Date()) {
-  if (isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule') {
+  if (
+    (isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule') ||
+    suggestion.sourcePayload?.scheduleCandidateBlock
+  ) {
     const liveSubtitle = getAiScheduleSubtitle(suggestion, now)
 
     if (liveSubtitle) {
@@ -961,18 +967,48 @@ function getEventTemplate(suggestion, base) {
 
 function getScheduleTemplate(suggestion, base) {
   const timeLabel = getEvidenceValue(suggestion, 'Open block') || getEvidenceValue(suggestion, 'Block')
-  const subtitle = timeLabel || (suggestion.estimatedTime ? `${suggestion.estimatedTime} available today` : 'Open time available today')
+  const block = getAiScheduleBlock(suggestion)
+  const liveSubtitle = block ? getAiScheduleSubtitle(suggestion, new Date()) : ''
+  const payloadKind = suggestion.sourcePayload?.scheduleKind
+  const searchText = getSuggestionSearchText(suggestion)
+  const isMeal = payloadKind === 'meal' || searchText.includes('meal window') || searchText.includes('lunch window') || searchText.includes('dinner window')
+  const isLookahead = payloadKind === 'lookahead' || String(suggestion.title ?? '').toLowerCase().includes('next 7 days')
+  const isTravel = searchText.includes('tight move') || searchText.includes('travel')
+  const subtitle = liveSubtitle || timeLabel || suggestion.summary || (suggestion.estimatedTime ? `${suggestion.estimatedTime} available today` : 'Open time available today')
 
   return {
     ...base,
-    visibleTags: ['Focus Block', 'Schedule'],
-    title: 'Open focus block',
+    visibleTags: [
+      isTravel ? 'Travel' : isMeal ? 'Meal' : isLookahead ? 'Look Ahead' : 'Focus Block',
+      isTravel ? 'Conflict' : 'Schedule',
+    ],
+    title: cleanDisplayTitle(suggestion),
     subtitle: cleanDisplayText(subtitle),
-    status: 'Open work block available.',
-    lastStep: 'Calendar checked successfully.',
-    nextStep: 'Use this block for the highest priority active project or assignment.',
-    whyShown: 'Calendar has usable open time today.',
-    section: 'Active',
+    status: isMeal
+      ? 'Meal window is protected.'
+      : isTravel
+        ? 'Travel buffer may be too tight.'
+        : isLookahead
+          ? 'Next 7 days are summarized.'
+          : 'Open work block available.',
+    lastStep: block
+      ? `${block.localRange || timeLabel} is open.`
+      : 'Calendar checked successfully.',
+    nextStep: isMeal
+      ? 'Keep this flexible.'
+      : isTravel
+        ? 'Check whether the locations are actually the same.'
+        : isLookahead
+          ? 'Use heavy days to protect review and lighter days for optional items.'
+          : 'Use this block for one concrete priority.',
+    whyShown: isMeal
+      ? 'Meal protection keeps schedule blocks realistic.'
+      : isTravel
+        ? 'Calendar locations need a simple movement buffer.'
+        : isLookahead
+          ? 'Week shape changes what today should protect.'
+          : 'Calendar has usable open time today.',
+    section: isLookahead || isMeal ? 'Context' : 'Active',
   }
 }
 
@@ -1739,7 +1775,11 @@ function SuggestionCard({
   const feedbackLabel = feedbackEntry ? INSIGHT_FEEDBACK_LABELS[feedbackEntry.value] : ''
   const FeedbackSelectedIcon = commonIconMap.handled
   const displayTitle = template?.title || cleanDisplayTitle(suggestion)
-  const hasLiveScheduleSubtitle = isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule' && getAiScheduleBlock(suggestion)
+  const hasLiveScheduleSubtitle = Boolean(
+    getAiScheduleBlock(suggestion) &&
+    ((isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule') ||
+      suggestion.sourcePayload?.scheduleCandidateBlock),
+  )
   const compactSubtitle = template?.subtitle || getCompactSubtitle(suggestion, scheduleSubtitleNow)
   const sourceFreshness = template?.source || getSourceFreshness(suggestion)
   const tags = template?.visibleTags?.slice(0, 2) || getSuggestionTags(suggestion)

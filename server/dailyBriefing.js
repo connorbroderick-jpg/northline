@@ -8,6 +8,7 @@ import { getGoogleSheetsSnapshot } from './googleSheets.js'
 import { getTodoistTasksSnapshot } from './todoistTasks.js'
 import { getWhoopSnapshot } from './whoop.js'
 import { getRuntimeDataPath } from './runtimePaths.js'
+import { buildScheduleEngine } from './scheduleEngine.js'
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000
 const BRIEFING_MAX_OUTPUT_TOKENS = 2200
@@ -34,9 +35,12 @@ const AI_BRIEFING_V2_TYPES = [
   'plan',
   'focus',
   'risk',
+  'review',
   'progress',
   'schedule',
+  'workout',
   'recovery',
+  'event',
   'food',
   'ignore',
   'conflict',
@@ -46,9 +50,12 @@ const AI_BRIEFING_V2_LABELS = {
   plan: 'Plan',
   focus: 'Focus',
   risk: 'Risk',
+  review: 'Review',
   progress: 'Progress',
   schedule: 'Schedule',
+  workout: 'Workout',
   recovery: 'Recovery',
+  event: 'Event',
   food: 'Food',
   ignore: 'Ignore',
   conflict: 'Conflict',
@@ -59,9 +66,12 @@ const AI_BRIEFING_V2_CARD_ORDER = [
   'focus',
   'schedule',
   'risk',
+  'review',
   'conflict',
   'progress',
+  'workout',
   'recovery',
+  'event',
   'food',
   'ignore',
   'cleanup',
@@ -2017,7 +2027,21 @@ function getBlockStatus(block, now) {
 }
 
 function buildPreplannedUsableBlocks(context, { now, timezone, sleepCutoffDate }) {
-  return (context.googleCalendar?.usableWindowsToday ?? [])
+  const scheduleBlocks = context.schedule?.todaySchedule?.candidateWorkBlocks
+  const sourceBlocks = Array.isArray(scheduleBlocks) && scheduleBlocks.length
+    ? scheduleBlocks.map((block) => ({
+        ...block,
+        suggestedUse: block.recommendedUse,
+        estimatedMinutes: block.durationMinutes,
+        warning: [
+          block.travelRisk?.summary,
+          block.overlapsMeal ? 'Meal overlap. Use a lighter pass or split the block.' : '',
+          block.isBeforeSleepCutoff === false ? 'This block is late. Use a shorter pass or reschedule.' : '',
+        ].filter(Boolean).join(' ') || null,
+      }))
+    : (context.googleCalendar?.usableWindowsToday ?? [])
+
+  return sourceBlocks
     .map((block) => {
       const start = parseDate(block.start)
       const end = parseDate(block.end)
@@ -2039,11 +2063,15 @@ function buildPreplannedUsableBlocks(context, { now, timezone, sleepCutoffDate }
         end,
         effectiveStart,
         effectiveEnd,
-        startLocal: formatLocalTime(effectiveStart, timezone),
-        endLocal: formatLocalTime(effectiveEnd, timezone),
+        startLocal: block.startLocal ?? formatLocalTime(effectiveStart, timezone),
+        endLocal: block.endLocal ?? formatLocalTime(effectiveEnd, timezone),
         durationMinutes,
         isBeforeSleepCutoff: effectiveEnd <= sleepCutoffDate,
         status: getBlockStatus({ start, end }, now),
+        travelRisk: block.travelRisk ?? null,
+        overlapsMeal: Boolean(block.overlapsMeal),
+        recommendedUse: block.recommendedUse ?? block.suggestedUse ?? null,
+        warning: block.warning ?? null,
       }
     })
     .filter(Boolean)
@@ -2083,9 +2111,16 @@ function buildSelectedWorkBlock(usableBlocks, topPriority, sleepCutoffDate, time
       durationMinutes: candidateBlock.durationMinutes,
       isBeforeSleepCutoff: candidateBlock.isBeforeSleepCutoff,
       status: candidateBlock.status,
-      warning: 'This block is late. Use a shorter pass or reschedule.',
+      warning: candidateBlock.warning || 'This block is late. Use a shorter pass or reschedule.',
     }
   }
+
+  const warning = [
+    candidateBlock.warning,
+    candidateBlock.travelRisk?.summary,
+    candidateBlock.overlapsMeal ? 'Meal overlap. Use a lighter pass or split the block.' : '',
+    plannedEnd > sleepCutoffDate ? 'This block is late. Use a shorter pass or reschedule.' : '',
+  ].filter(Boolean).join(' ') || null
 
   return {
     start: candidateBlock.effectiveStart.toISOString(),
@@ -2095,7 +2130,7 @@ function buildSelectedWorkBlock(usableBlocks, topPriority, sleepCutoffDate, time
     durationMinutes,
     isBeforeSleepCutoff: plannedEnd <= sleepCutoffDate,
     status: candidateBlock.status,
-    warning: plannedEnd > sleepCutoffDate ? 'This block is late. Use a shorter pass or reschedule.' : null,
+    warning,
   }
 }
 
@@ -2170,12 +2205,88 @@ function buildDeterministicPrePlan(context, historyEntries = [], now = new Date(
     localTime: formatLocalTime(now, timezone, { round: false }),
     timezone,
     sleepCutoff: sleepCutoff.label,
+    wakeTime: context.schedule?.todaySchedule?.wakeTimeLocal ?? null,
+    mealWindows: (context.schedule?.todaySchedule?.mealWindows ?? []).map((meal) => ({
+      meal: meal.meal,
+      label: meal.label,
+      startLocal: meal.startLocal,
+      endLocal: meal.endLocal,
+      localRange: meal.localRange,
+    })),
+    todaySchedule: context.schedule?.todaySchedule
+      ? {
+          eventCount: context.schedule.todaySchedule.fixedCalendarEvents?.length ?? 0,
+          workloadLevel: context.schedule.todaySchedule.workloadLevel,
+          fixedCalendarEvents: (context.schedule.todaySchedule.fixedCalendarEvents ?? []).slice(0, 5).map((event) => ({
+            title: event.title,
+            localRange: event.localRange,
+            location: event.location || null,
+          })),
+          deadlinesTodayTomorrow: (context.schedule.todaySchedule.deadlinesTodayTomorrow ?? []).slice(0, 5).map((item) => ({
+            type: item.type,
+            title: item.title,
+            timing: item.timing,
+            estimatedMinutes: item.estimatedMinutes ?? null,
+          })),
+          examsTodayTomorrowSoon: (context.schedule.todaySchedule.examsTodayTomorrowSoon ?? []).slice(0, 5).map((item) => ({
+            title: item.title,
+            timing: item.timing,
+            course: item.course ?? null,
+          })),
+          travelWarnings: (context.schedule.todaySchedule.travelWarnings ?? []).slice(0, 3),
+          workoutStatus: context.schedule.todaySchedule.workoutStatus,
+          sourceFreshness: context.schedule.todaySchedule.sourceFreshness,
+        }
+      : null,
+    lookAheadSchedule: context.schedule?.lookAheadSchedule
+      ? {
+          summary: context.schedule.lookAheadSchedule.summary,
+          days: (context.schedule.lookAheadSchedule.days ?? []).map((day) => ({
+            label: day.label,
+            date: day.date,
+            workloadLevel: day.workloadLevel,
+            exams: (day.exams ?? []).map((item) => item.title).slice(0, 2),
+            assignments: (day.assignments ?? []).map((item) => item.title).slice(0, 2),
+            adminDeadlines: (day.adminDeadlines ?? []).map((item) => item.title).slice(0, 2),
+            projectDeadlines: (day.majorProjectDeadlines ?? []).map((item) => item.title).slice(0, 1),
+            events: (day.calendarEvents ?? []).map((event) => event.title).slice(0, 2),
+          })),
+        }
+      : null,
     usableBlocks: usableBlocks.map((block) => ({
       startLocal: block.startLocal,
       endLocal: block.endLocal,
       durationMinutes: block.durationMinutes,
       isBeforeSleepCutoff: block.isBeforeSleepCutoff,
       status: block.status,
+      overlapsMeal: block.overlapsMeal,
+      travelRisk: block.travelRisk,
+      recommendedUse: block.recommendedUse,
+    })),
+    validCandidateBlocks: usableBlocks.map((block) => ({
+      start: block.effectiveStart.toISOString(),
+      end: block.effectiveEnd.toISOString(),
+      startLocal: block.startLocal,
+      endLocal: block.endLocal,
+      durationMinutes: block.durationMinutes,
+      status: block.status,
+      type: block.recommendedUse ?? 'work',
+      isBeforeSleepCutoff: block.isBeforeSleepCutoff,
+      overlapsMeal: block.overlapsMeal,
+      travelRisk: block.travelRisk,
+      recommendedUse: block.recommendedUse,
+    })),
+    validWorkoutBlocks: (context.schedule?.todaySchedule?.candidateWorkoutBlocks ?? []).slice(0, 3).map((block) => ({
+      start: block.start,
+      end: block.end,
+      startLocal: block.startLocal,
+      endLocal: block.endLocal,
+      durationMinutes: block.durationMinutes,
+      status: block.status,
+      isBeforeSleepCutoff: block.isBeforeSleepCutoff,
+      overlapsMeal: block.overlapsMeal,
+      travelRisk: block.travelRisk,
+      recommendedUse: block.recommendedUse,
     })),
     selectedWorkBlock: selectedWorkBlock
       ? {
@@ -2493,6 +2604,33 @@ function applyBriefingContextBudget(compactContext) {
   trimmedContext.googleCalendar.importantEventsWithin7Days = stripNotes(
     trimmedContext.googleCalendar.importantEventsWithin7Days.slice(0, 2),
   )
+  if (trimmedContext.schedule?.todaySchedule) {
+    trimmedContext.schedule.todaySchedule.fixedCalendarEvents =
+      stripNotes((trimmedContext.schedule.todaySchedule.fixedCalendarEvents ?? []).slice(0, 5))
+    trimmedContext.schedule.todaySchedule.openBlocks =
+      (trimmedContext.schedule.todaySchedule.openBlocks ?? []).slice(0, 4)
+    trimmedContext.schedule.todaySchedule.candidateWorkBlocks =
+      (trimmedContext.schedule.todaySchedule.candidateWorkBlocks ?? []).slice(0, 4)
+    trimmedContext.schedule.todaySchedule.candidateWorkoutBlocks =
+      (trimmedContext.schedule.todaySchedule.candidateWorkoutBlocks ?? []).slice(0, 2)
+    trimmedContext.schedule.todaySchedule.deadlinesTodayTomorrow =
+      stripNotes((trimmedContext.schedule.todaySchedule.deadlinesTodayTomorrow ?? []).slice(0, 4))
+    trimmedContext.schedule.todaySchedule.examsTodayTomorrowSoon =
+      stripNotes((trimmedContext.schedule.todaySchedule.examsTodayTomorrowSoon ?? []).slice(0, 4))
+    trimmedContext.schedule.todaySchedule.travelWarnings =
+      (trimmedContext.schedule.todaySchedule.travelWarnings ?? []).slice(0, 2)
+  }
+  if (trimmedContext.schedule?.lookAheadSchedule?.days) {
+    trimmedContext.schedule.lookAheadSchedule.days = trimmedContext.schedule.lookAheadSchedule.days.map((day) => ({
+      ...day,
+      calendarEvents: stripNotes((day.calendarEvents ?? []).slice(0, 3)),
+      assignments: stripNotes((day.assignments ?? []).slice(0, 2)),
+      exams: stripNotes((day.exams ?? []).slice(0, 2)),
+      adminDeadlines: stripNotes((day.adminDeadlines ?? []).slice(0, 2)),
+      applicationFollowUps: stripNotes((day.applicationFollowUps ?? []).slice(0, 1)),
+      majorProjectDeadlines: stripNotes((day.majorProjectDeadlines ?? []).slice(0, 1)),
+    }))
+  }
   trimmedContext.riskCandidates = trimmedContext.riskCandidates.slice(0, 6)
   trimmedContext.brownEvents.relevantEvents = stripNotes(
     trimmedContext.brownEvents.relevantEvents.slice(0, 2),
@@ -2518,6 +2656,20 @@ function applyBriefingContextBudget(compactContext) {
   trimmedContext.googleCalendar.usableWindowsToday = trimmedContext.googleCalendar.usableWindowsToday.slice(0, 2)
   trimmedContext.googleCalendar.importantEventsWithin7Days =
     trimmedContext.googleCalendar.importantEventsWithin7Days.slice(0, 1)
+  if (trimmedContext.schedule?.todaySchedule) {
+    trimmedContext.schedule.todaySchedule.fixedCalendarEvents =
+      (trimmedContext.schedule.todaySchedule.fixedCalendarEvents ?? []).slice(0, 3)
+    trimmedContext.schedule.todaySchedule.openBlocks =
+      (trimmedContext.schedule.todaySchedule.openBlocks ?? []).slice(0, 2)
+    trimmedContext.schedule.todaySchedule.candidateWorkBlocks =
+      (trimmedContext.schedule.todaySchedule.candidateWorkBlocks ?? []).slice(0, 3)
+    trimmedContext.schedule.todaySchedule.candidateWorkoutBlocks =
+      (trimmedContext.schedule.todaySchedule.candidateWorkoutBlocks ?? []).slice(0, 1)
+    trimmedContext.schedule.todaySchedule.deadlinesTodayTomorrow =
+      (trimmedContext.schedule.todaySchedule.deadlinesTodayTomorrow ?? []).slice(0, 3)
+    trimmedContext.schedule.todaySchedule.examsTodayTomorrowSoon =
+      (trimmedContext.schedule.todaySchedule.examsTodayTomorrowSoon ?? []).slice(0, 3)
+  }
   trimmedContext.riskCandidates = trimmedContext.riskCandidates.slice(0, 4)
   trimmedContext.brownEvents.relevantEvents = trimmedContext.brownEvents.relevantEvents.slice(0, 1)
   trimmedContext.brownDining.lunch = trimmedContext.brownDining.lunch.slice(0, 2)
@@ -2581,6 +2733,15 @@ export function buildCompactBriefingContext({ body = {}, sourceSnapshots = {}, n
   const brownDining = sourceSnapshots['Brown Dining']?.snapshot ?? {}
   const whoop = sourceSnapshots.WHOOP?.snapshot ?? {}
   const compactWhoopSnapshot = compactWhoop(whoop)
+  const scheduleEngine = buildScheduleEngine({
+    calendarSnapshot: googleCalendar,
+    sheetsTabs: { ...(googleSheets.tabs ?? {}), syncedAt: googleSheets.syncedAt ?? null },
+    settings: googleSheets.tabs?.settings ?? body.settings ?? {},
+    diningSnapshot: brownDining,
+    whoopSnapshot: whoop,
+    brownEventsSnapshot: brownEvents,
+    now,
+  })
   const aiPreferenceSummary =
     compactAiPreferenceSummary(body.aiPreferenceSummary) ||
     compactFeedbackSummary(body.feedbackSummary)
@@ -2598,6 +2759,7 @@ export function buildCompactBriefingContext({ body = {}, sourceSnapshots = {}, n
     },
     brownDining: compactDining(brownDining, now),
     whoop: compactWhoopSnapshot,
+    schedule: scheduleEngine,
     weather: compactWeather(body.weather),
     focus: compactFocus(body.focus),
     manualReadiness: compactManualReadiness(body.manualReadiness),
@@ -4593,9 +4755,12 @@ function getAiBriefingV2Urgency(type, confidence = 'medium') {
     plan: 4,
     focus: 4,
     risk: 4,
+    review: 4,
     progress: 3,
     schedule: 3,
+    workout: 2,
     recovery: 2,
+    event: 2,
     food: 2,
     ignore: 1,
     conflict: 4,
@@ -4763,6 +4928,24 @@ function hasUnsafeWorkoutRecommendation(text) {
     /\banother\s+(normal\s+|full\s+|hard\s+)?workout\b/i.test(text)
 }
 
+function hasGenericScheduleFallbackText(text) {
+  return /start or reschedule this block/i.test(text)
+}
+
+function isWorkoutRecommendationCard(card, text) {
+  if (/\b(do not|don't|no more|avoid|skip|without|not)\b.{0,50}\b(workout|training block|gym|run|lift)\b/i.test(text)) {
+    return card.cardType === 'workout'
+  }
+
+  return card.cardType === 'workout' ||
+    /\b(workout|training block|gym|run|lift)\b/i.test(text)
+}
+
+function isEventRecommendationCard(card, text) {
+  return card.cardType === 'event' ||
+    /\b(campus event|optional event|attend)\b/i.test(text)
+}
+
 function combinesMainAndSecondary(text, topPriority, secondaryPriority) {
   if (!topPriority?.title || !secondaryPriority?.title) {
     return false
@@ -4803,6 +4986,10 @@ function validateCardsAgainstPlan(cards, plan) {
       throw new Error('Daily AI Briefing v2 returned legacy non-AI card copy.')
     }
 
+    if (hasGenericScheduleFallbackText(text)) {
+      throw new Error('Daily AI Briefing v2 returned generic schedule fallback text.')
+    }
+
     if (combinesMainAndSecondary(text, topPriority, secondaryPriority)) {
       throw new Error('Daily AI Briefing v2 combined competing priorities in one card.')
     }
@@ -4813,6 +5000,22 @@ function validateCardsAgainstPlan(cards, plan) {
 
     if (plan?.workoutLoggedToday && hasUnsafeWorkoutRecommendation(text)) {
       throw new Error('Daily AI Briefing v2 recommended a workout after WHOOP already logged one today.')
+    }
+
+    if (
+      !plan?.workoutLoggedToday &&
+      isWorkoutRecommendationCard(card, text) &&
+      (!(plan?.validWorkoutBlocks ?? []).length || plan?.todaySchedule?.workloadLevel === 'heavy')
+    ) {
+      throw new Error('Daily AI Briefing v2 recommended a workout without a valid workout block.')
+    }
+
+    if (isEventRecommendationCard(card, text) && plan?.todaySchedule?.workloadLevel === 'heavy') {
+      throw new Error('Daily AI Briefing v2 recommended an optional event on a heavy workload day.')
+    }
+
+    if (card.cardType === 'schedule' && plan?.selectedWorkBlock?.warning && !/conflict|late|shorter|reschedule|meal|travel|buffer/i.test(text)) {
+      throw new Error('Daily AI Briefing v2 used a conflicted schedule block without warning.')
     }
 
     if (card.cardType === 'recovery') {
@@ -5120,6 +5323,53 @@ function buildRecoveryFallbackCard(context, workoutLoggedToday) {
   }
 }
 
+function buildScheduleContextFallbackCard(context, prePlan) {
+  const workloadLevel = prePlan?.todaySchedule?.workloadLevel
+  const workoutBlock = prePlan?.validWorkoutBlocks?.[0]
+  const event = context.brownEvents?.relevantEvents?.[0]
+
+  if (!prePlan?.workoutLoggedToday && workoutBlock && workloadLevel !== 'heavy') {
+    return {
+      type: 'workout',
+      title: 'Get a workout in today',
+      subtitle: `Best window: ${workoutBlock.startLocal}-${workoutBlock.endLocal}.`,
+      recommendation: `Use ${workoutBlock.startLocal}-${workoutBlock.endLocal} for a workout if the main priority has moved.`,
+      reason: 'No workout is logged today and Schedule Engine found a valid block outside protected meal and sleep windows.',
+      nextStep: 'Keep it to this block and do not let it replace urgent work.',
+      sourcesUsed: ['Calendar', 'WHOOP'],
+      confidence: 'medium',
+    }
+  }
+
+  if (event && workloadLevel === 'light') {
+    return {
+      type: 'event',
+      title: 'One optional event can fit',
+      subtitle: `${event.title} is optional because workload is light.`,
+      recommendation: `Consider ${event.title} only after the main priority is handled.`,
+      reason: 'The lookahead schedule is light enough for one campus event if it still interests you.',
+      nextStep: 'Pick one event or skip all of them; do not browse the whole list.',
+      sourcesUsed: ['Brown Events', 'Calendar'],
+      confidence: 'low',
+    }
+  }
+
+  if (event && workloadLevel === 'heavy') {
+    return {
+      type: 'ignore',
+      title: 'Skip optional events today',
+      subtitle: 'Deadline load is too high.',
+      recommendation: 'Keep optional campus events out of today unless one is already committed.',
+      reason: 'Schedule Engine marked today as heavy, so optional context should not compete with deadlines.',
+      nextStep: 'Ignore event browsing and protect the next valid work block.',
+      sourcesUsed: ['Brown Events', 'Calendar'],
+      confidence: 'high',
+    }
+  }
+
+  return null
+}
+
 function buildFallbackV2RawOutput(context, historyEntries = [], plan = null) {
   const prePlan = plan ?? buildDeterministicPrePlan(context, historyEntries, parseDate(context.currentDate) ?? new Date())
   const topPriority = prePlan.topPriority
@@ -5154,15 +5404,17 @@ function buildFallbackV2RawOutput(context, historyEntries = [], plan = null) {
     historyPattern,
   })
   const recoveryCard = buildRecoveryFallbackCard(context, workoutLoggedToday)
+  const scheduleContextCard = buildScheduleContextFallbackCard(context, prePlan)
   const cards = [
     planCard,
     riskCard,
     progressCard,
     recoveryCard,
+    scheduleContextCard,
   ].filter(Boolean)
 
   return {
-    cards: cards.slice(0, recoveryCard ? 4 : 3),
+    cards: cards.slice(0, 4),
     scheduleBlocks: [],
     ignoreToday: prePlan.ignoreToday ?? ['optional events', 'raw dining scan', 'low-priority source noise'],
   }
@@ -5345,13 +5597,18 @@ function getBriefingV2Instructions() {
     'Create 2 to 4 synthesized planning cards, not one card per source item.',
     'Use only plan and evidence from the compact context. Do not invent schedule windows, deadlines, events, WHOOP data, meals, tasks, or status.',
     'The plan object is deterministic and authoritative. Do not override its topPriority, secondaryPriority, selectedWorkBlock, timezone, sleepCutoff, recoveryGuidance, or ignoreToday.',
+    'Schedule Engine v1 is authoritative for time math. Use only plan.validCandidateBlocks, plan.validWorkoutBlocks, plan.mealWindows, plan.todaySchedule, and plan.lookAheadSchedule for schedule reasoning.',
+    'Do not invent new time windows. Do not schedule through sleep unless plan.selectedWorkBlock.warning already flags a conflict. Do not schedule deep work through meal windows unless the candidate block explicitly says overlapsMeal and you explain the tradeoff.',
     'Answer what matters most today, what changed or stayed stuck, the realistic work plan, the main risk, what should be ignored, and how WHOOP/workout context constrains the plan.',
-    'Card types must be only: plan, focus, risk, progress, schedule, recovery, food, ignore, conflict, cleanup.',
+    'Card types must be only: plan, focus, risk, review, progress, schedule, workout, recovery, event, food, ignore, conflict, cleanup.',
     'Do not use generic tags like Info or Task.',
-    'Prefer these card roles when useful: Plan, Focus/Schedule, Risk/Progress, Recovery/Ignore.',
+    'Prefer these card roles when useful: Plan, Schedule, Risk/Review, Recovery/Workout/Event/Ignore.',
     'It does not need all four roles every time.',
     'There must be one clear main priority: plan.topPriority. plan.secondaryPriority may be mentioned only as next after the main priority.',
     'Never recommend doing topPriority and secondaryPriority in the same block.',
+    'If an exam or quiz is today or tomorrow, keep it visible as Risk/Review even when an overdue assignment is the main plan.',
+    'If the selected block is shorter than the task estimate, recommend triage or visible progress, not completion.',
+    'Optional campus events are allowed only when plan.todaySchedule.workloadLevel is light; when workload is heavy, frame optional events as ignore/skip.',
     'Keep title and subtitle short. recommendation and reason must be 1 to 2 sentences. nextStep must be one concrete next step.',
     'Use sourcesUsed as source names such as Assignments, Projects, Calendar, WHOOP, Dining, AI History.',
     'Do not create schedule windows from scratch. If you return scheduleBlocks, echo only plan.selectedWorkBlock or return an empty array. Do not mention UTC or raw ISO times in user-facing text.',
@@ -5361,6 +5618,8 @@ function getBriefingV2Instructions() {
     'WHOOP is only for readiness, recovery, training context, and schedule adjustment.',
     'Do not prescribe calories, give diet advice, give medical advice, fake missing WHOOP data, or recommend another normal workout if workoutLoggedToday is true.',
     'If workoutLoggedToday is true, next steps may include mobility, stretching, walking, or rest only.',
+    'If workoutLoggedToday is false, suggest a workout only when plan.validWorkoutBlocks has a valid block and workload is not heavy.',
+    'If a workout is already logged, recovery suggestions may include mobility, stretching, walking, or rest only.',
     'Food may be a friction-reducing planning note, but do not prescribe calories or nutrition targets. Do not create separate lunch and dinner cards unless food is genuinely part of the plan.',
     'Use plan.progressPatterns to identify stale patterns: repeated overdue assignments, unchanged project next steps, deadline approach without status change, or repeated missed blocks when available.',
     'Be direct and human: name exact tasks/projects/blocks when available and make tradeoffs explicit.',

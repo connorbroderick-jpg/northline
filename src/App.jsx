@@ -1903,9 +1903,16 @@ function App() {
     () => buildGoogleCalendarSuggestionCards(
       googleCalendarState,
       now,
-      { syncedAt: googleCalendarState.syncedAt },
+      {
+        syncedAt: googleCalendarState.syncedAt,
+        sheetsTabs: { ...googleSheetsState.tabs, syncedAt: googleSheetsState.syncedAt },
+        settings: googleSheetsState.tabs.settings,
+        diningSnapshot: brownDiningState,
+        whoopSnapshot: whoopState,
+        brownEventsSnapshot: brownEventsState,
+      },
     ),
-    [googleCalendarState, now],
+    [brownDiningState, brownEventsState, googleCalendarState, googleSheetsState.syncedAt, googleSheetsState.tabs, now, whoopState],
   )
   const brownEventsSuggestions = useMemo(
     () => buildBrownEventsSuggestionCards(

@@ -1,0 +1,789 @@
+const DAY_IN_MS = 24 * 60 * 60 * 1000
+const DEFAULTS = {
+  wakeTime: '7:00 AM',
+  sleepTime: '10:30 PM',
+  minimumUsefulWorkBlock: 30,
+  idealDeepWorkBlock: 90,
+  dailyFocusGoalMinutes: 90,
+  preferredWorkoutTime: '',
+  lunchWindow: { label: 'Lunch window', start: '11:30 AM', end: '1:30 PM', meal: 'lunch' },
+  dinnerWindow: { label: 'Dinner window', start: '5:30 PM', end: '7:30 PM', meal: 'dinner' },
+}
+
+function cleanText(value, maxLength = 160) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+  return text.length > maxLength ? `${text.slice(0, maxLength - 3).trimEnd()}...` : text
+}
+
+function parseDate(value) {
+  if (!value) {
+    return null
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value
+  }
+
+  const text = String(value).trim()
+  const dateOnly = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/)
+
+  if (dateOnly) {
+    const date = new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+    return Number.isNaN(date.getTime()) ? null : date
+  }
+
+  const slash = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)?$/i)
+
+  if (slash) {
+    const year = slash[3].length === 2 ? Number(`20${slash[3]}`) : Number(slash[3])
+    const date = new Date(year, Number(slash[1]) - 1, Number(slash[2]))
+    return Number.isNaN(date.getTime()) ? null : date
+  }
+
+  const date = new Date(text)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function startOfLocalDay(date = new Date()) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate())
+}
+
+function addDays(date, days) {
+  const next = new Date(date)
+  next.setDate(next.getDate() + days)
+  return next
+}
+
+function getDateKey(date = new Date()) {
+  return [
+    String(date.getFullYear()).padStart(4, '0'),
+    String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0'),
+  ].join('-')
+}
+
+function isSameLocalDay(value, date) {
+  const parsed = parseDate(value)
+  return Boolean(parsed && startOfLocalDay(parsed).getTime() === startOfLocalDay(date).getTime())
+}
+
+function getDaysUntil(value, now) {
+  const parsed = parseDate(value)
+  if (!parsed) {
+    return null
+  }
+
+  return Math.ceil((startOfLocalDay(parsed).getTime() - startOfLocalDay(now).getTime()) / DAY_IN_MS)
+}
+
+function parseClockTime(value, fallbackValue = '7:00 AM') {
+  const text = cleanText(value || fallbackValue, 40)
+  const match = text.match(/^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?$/i)
+
+  if (!match) {
+    return parseClockTime(fallbackValue, '7:00 AM')
+  }
+
+  let hour = Number(match[1])
+  const minute = Number(match[2] ?? 0)
+  const meridiem = String(match[3] ?? '').toLowerCase()
+
+  if (meridiem === 'pm' && hour < 12) {
+    hour += 12
+  } else if (meridiem === 'am' && hour === 12) {
+    hour = 0
+  }
+
+  if (!Number.isFinite(hour) || hour < 0 || hour > 23 || !Number.isFinite(minute) || minute < 0 || minute > 59) {
+    return parseClockTime(fallbackValue, '7:00 AM')
+  }
+
+  return { hour, minute }
+}
+
+function dateAtClock(day, value, fallbackValue) {
+  const { hour, minute } = parseClockTime(value, fallbackValue)
+  const date = new Date(day)
+  date.setHours(hour, minute, 0, 0)
+  return date
+}
+
+function roundDateForDisplay(date) {
+  const rounded = new Date(date)
+  const minutes = rounded.getMinutes()
+  const roundedMinutes = Math.round(minutes / 10) * 10
+  rounded.setMinutes(roundedMinutes, 0, 0)
+  return rounded
+}
+
+export function formatScheduleTime(value) {
+  const date = parseDate(value)
+  if (!date) {
+    return ''
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(roundDateForDisplay(date))
+}
+
+export function formatScheduleRange(start, end) {
+  const startLabel = formatScheduleTime(start)
+  const endLabel = formatScheduleTime(end)
+  return startLabel && endLabel ? `${startLabel}-${endLabel}` : startLabel || endLabel
+}
+
+function normalizeSettings(settingsInput = {}) {
+  const rows = Array.isArray(settingsInput)
+    ? settingsInput
+    : Array.isArray(settingsInput?.rows)
+      ? settingsInput.rows
+      : []
+  const objectSettings = settingsInput && typeof settingsInput === 'object' && !Array.isArray(settingsInput)
+    ? settingsInput
+    : {}
+  const findRow = (patterns) => {
+    const match = rows.find((row) => {
+      const name = cleanText(row?.setting ?? row?.name ?? row?.key, 100).toLowerCase()
+      return patterns.every((pattern) => name.includes(pattern))
+    })
+    return cleanText(match?.value ?? match?.settingValue ?? '', 120)
+  }
+  const numberFrom = (value, fallback) => {
+    const match = String(value ?? '').match(/\d+/)
+    const number = match ? Number(match[0]) : Number(value)
+    return Number.isFinite(number) && number > 0 ? number : fallback
+  }
+
+  return {
+    timezone: objectSettings.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York',
+    wakeTime:
+      objectSettings.wakeTime ||
+      objectSettings.preferredWakeTime ||
+      findRow(['wake']) ||
+      DEFAULTS.wakeTime,
+    sleepTime:
+      objectSettings.sleepTime ||
+      objectSettings.preferredSleepTime ||
+      findRow(['sleep']) ||
+      DEFAULTS.sleepTime,
+    dailyFocusGoalMinutes: numberFrom(
+      objectSettings.dailyFocusGoalMinutes || objectSettings.focusGoal || findRow(['focus', 'goal']),
+      DEFAULTS.dailyFocusGoalMinutes,
+    ),
+    minimumUsefulWorkBlock: numberFrom(
+      objectSettings.minimumUsefulWorkBlock || findRow(['minimum', 'work', 'block']),
+      DEFAULTS.minimumUsefulWorkBlock,
+    ),
+    idealDeepWorkBlock: numberFrom(
+      objectSettings.idealDeepWorkBlock || findRow(['deep', 'work', 'block']),
+      DEFAULTS.idealDeepWorkBlock,
+    ),
+    preferredWorkoutTime:
+      objectSettings.preferredWorkoutTime ||
+      findRow(['workout', 'time']) ||
+      DEFAULTS.preferredWorkoutTime,
+    planningStyle: objectSettings.planningStyle || findRow(['planning', 'style']) || null,
+    riskTolerance: objectSettings.riskTolerance || findRow(['risk']) || null,
+    diningPriorities: objectSettings.diningPriorities || findRow(['dining']) || null,
+    campusEventInterests: objectSettings.campusEventInterests || findRow(['event']) || null,
+  }
+}
+
+function isOpenStatus(status) {
+  const text = cleanText(status, 80).toLowerCase()
+  return !['done', 'complete', 'completed', 'submitted', 'closed', 'archived'].some((closed) => text.includes(closed))
+}
+
+function getPriorityValue(item) {
+  const numeric = Number(item?.priorityValue ?? item?.priority)
+  if (Number.isFinite(numeric)) {
+    return numeric
+  }
+
+  const text = cleanText(item?.priority, 40).toLowerCase()
+  if (['urgent', 'critical', 'high'].includes(text)) {
+    return 3
+  }
+  if (['medium', 'normal'].includes(text)) {
+    return 2
+  }
+  return 1
+}
+
+function normalizeAssignments(tabs = {}, now = new Date()) {
+  return (Array.isArray(tabs.assignments) ? tabs.assignments : [])
+    .filter((item) => item?.assignment && isOpenStatus(item.status))
+    .map((item) => {
+      const daysUntilDue = item.daysUntilDue ?? getDaysUntil(item.dueDate, now)
+      return {
+        id: item.id ?? item.assignment,
+        title: cleanText(item.assignment, 100),
+        course: cleanText(item.course, 60) || null,
+        status: cleanText(item.status, 60) || null,
+        dueDate: item.dueDate || null,
+        daysUntilDue,
+        priority: getPriorityValue(item),
+        estimatedMinutes: inferMinutes(item.estimatedTimeCommitment || item.estimatedTime || item.timeLeft, 90),
+        source: 'Assignments',
+      }
+    })
+}
+
+function normalizeExams(tabs = {}, now = new Date()) {
+  return (Array.isArray(tabs.exams) ? tabs.exams : [])
+    .filter((item) => (item?.title || item?.exam || item?.name) && isOpenStatus(item.status))
+    .map((item) => {
+      const date = item.date || item.dueDate
+      const daysUntilExam = item.daysUntilExam ?? getDaysUntil(date, now)
+      return {
+        id: item.id ?? item.title ?? item.exam,
+        title: cleanText(item.title || item.exam || item.name, 100),
+        course: cleanText(item.course, 60) || null,
+        type: cleanText(item.type, 40) || 'Exam',
+        date,
+        daysUntilExam,
+        status: cleanText(item.status, 60) || null,
+        priority: getPriorityValue(item),
+        source: 'Exams',
+      }
+    })
+}
+
+function normalizeProjects(tabs = {}, now = new Date()) {
+  return (Array.isArray(tabs.projects) ? tabs.projects : [])
+    .filter((item) => item?.project && isOpenStatus(item.status))
+    .map((item) => ({
+      id: item.id ?? item.project,
+      title: cleanText(item.project, 100),
+      status: cleanText(item.status, 60) || null,
+      deadline: item.deadline || null,
+      daysUntilDeadline: item.daysUntilDeadline ?? getDaysUntil(item.deadline, now),
+      priority: getPriorityValue(item),
+      nextStep: cleanText(item.nextStep, 120) || null,
+      source: 'Projects',
+    }))
+}
+
+function normalizeAdmin(tabs = {}, now = new Date()) {
+  return (Array.isArray(tabs.admin) ? tabs.admin : [])
+    .filter((item) => item?.item && isOpenStatus(item.status))
+    .map((item) => ({
+      id: item.id ?? item.item,
+      title: cleanText(item.item, 100),
+      area: cleanText(item.area, 60) || null,
+      deadline: item.deadline || null,
+      daysUntilDeadline: item.daysUntilDeadline ?? getDaysUntil(item.deadline, now),
+      priority: getPriorityValue(item),
+      source: 'Admin',
+    }))
+}
+
+function normalizeApplications(tabs = {}, now = new Date()) {
+  return (Array.isArray(tabs.applications) ? tabs.applications : [])
+    .filter((item) => item?.company && isOpenStatus(item.status))
+    .map((item) => ({
+      id: item.id ?? `${item.company}-${item.position}`,
+      title: cleanText([item.company, item.position].filter(Boolean).join(' '), 100),
+      company: cleanText(item.company, 80),
+      position: cleanText(item.position, 80) || null,
+      status: cleanText(item.status, 60) || null,
+      deadline: item.deadline || null,
+      daysUntilDeadline: item.daysUntilDeadline ?? getDaysUntil(item.deadline, now),
+      source: 'Applications',
+    }))
+}
+
+function inferMinutes(value, fallback = 60) {
+  const text = cleanText(value, 80).toLowerCase()
+  const number = Number(text.match(/\d+/)?.[0])
+  if (!Number.isFinite(number) || number <= 0) {
+    return fallback
+  }
+  if (text.includes('hour') || text.includes('hr')) {
+    return number * 60
+  }
+  return number
+}
+
+function normalizeEvents(calendarSnapshot = {}) {
+  return (Array.isArray(calendarSnapshot.events) ? calendarSnapshot.events : [])
+    .map((event) => {
+      const start = parseDate(event.start)
+      const end = parseDate(event.end)
+      if (!start || !end) {
+        return null
+      }
+      return {
+        id: event.id ?? `${event.title}-${event.start}`,
+        title: cleanText(event.title || event.summary || 'Untitled event', 100),
+        start: start.toISOString(),
+        end: end.toISOString(),
+        startLocal: formatScheduleTime(start),
+        endLocal: formatScheduleTime(end),
+        localRange: formatScheduleRange(start, end),
+        durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
+        isAllDay: Boolean(event.isAllDay),
+        location: cleanText(event.location, 100) || '',
+        source: 'Google Calendar',
+      }
+    })
+    .filter(Boolean)
+}
+
+function overlapMinutes(left, right) {
+  const start = Math.max(left.start.getTime(), right.start.getTime())
+  const end = Math.min(left.end.getTime(), right.end.getTime())
+  return Math.max(0, Math.round((end - start) / 60000))
+}
+
+function mergeBusyBlocks(blocks) {
+  const sorted = blocks
+    .filter((block) => block.start < block.end)
+    .sort((left, right) => left.start.getTime() - right.start.getTime())
+  const merged = []
+
+  for (const block of sorted) {
+    const last = merged.at(-1)
+    if (last && block.start <= last.end) {
+      last.end = new Date(Math.max(last.end.getTime(), block.end.getTime()))
+    } else {
+      merged.push({ start: new Date(block.start), end: new Date(block.end) })
+    }
+  }
+
+  return merged
+}
+
+function computeOpenBlocks({ dayStart, dayEnd, busyBlocks, now, minMinutes }) {
+  const openBlocks = []
+  const mergedBusy = mergeBusyBlocks(busyBlocks)
+  let cursor = new Date(Math.max(dayStart.getTime(), now.getTime()))
+
+  for (const busy of mergedBusy) {
+    if (busy.end <= cursor) {
+      continue
+    }
+    if (busy.start > cursor) {
+      const durationMinutes = Math.floor((busy.start.getTime() - cursor.getTime()) / 60000)
+      if (durationMinutes >= minMinutes) {
+        openBlocks.push(normalizeBlock(cursor, busy.start, openBlocks.length))
+      }
+    }
+    cursor = new Date(Math.max(cursor.getTime(), busy.end.getTime()))
+  }
+
+  if (dayEnd > cursor) {
+    const durationMinutes = Math.floor((dayEnd.getTime() - cursor.getTime()) / 60000)
+    if (durationMinutes >= minMinutes) {
+      openBlocks.push(normalizeBlock(cursor, dayEnd, openBlocks.length))
+    }
+  }
+
+  return openBlocks
+}
+
+function normalizeBlock(start, end, index) {
+  return {
+    id: `schedule-block-${index + 1}-${start.getTime()}`,
+    start: start.toISOString(),
+    end: end.toISOString(),
+    startLocal: formatScheduleTime(start),
+    endLocal: formatScheduleTime(end),
+    localRange: formatScheduleRange(start, end),
+    durationMinutes: Math.max(0, Math.floor((end.getTime() - start.getTime()) / 60000)),
+  }
+}
+
+function getBlockStatus(start, end, now) {
+  if (end <= now) {
+    return 'passed'
+  }
+  if (start <= now && end > now) {
+    return 'active'
+  }
+  return 'upcoming'
+}
+
+function getDeterministicUse(durationMinutes, type = 'work') {
+  if (type === 'workout') {
+    return durationMinutes >= 45 ? 'Workout window' : 'Short movement window'
+  }
+  if (durationMinutes > 90) {
+    return 'Deep work block'
+  }
+  if (durationMinutes >= 45) {
+    return 'Focused progress'
+  }
+  if (durationMinutes >= 15) {
+    return 'Small task or status update'
+  }
+  return 'Wrap up or reschedule'
+}
+
+function getMealWindows(day, settings) {
+  return [DEFAULTS.lunchWindow, DEFAULTS.dinnerWindow].map((mealWindow) => {
+    const start = dateAtClock(day, mealWindow.start, mealWindow.start)
+    const end = dateAtClock(day, mealWindow.end, mealWindow.end)
+    return {
+      ...mealWindow,
+      start: start.toISOString(),
+      end: end.toISOString(),
+      startLocal: formatScheduleTime(start),
+      endLocal: formatScheduleTime(end),
+      localRange: formatScheduleRange(start, end),
+      durationMinutes: Math.round((end.getTime() - start.getTime()) / 60000),
+      diningPriorities: settings.diningPriorities || null,
+    }
+  })
+}
+
+function getTravelBufferMinutes(leftLocation, rightLocation) {
+  const left = cleanText(leftLocation, 80).toLowerCase()
+  const right = cleanText(rightLocation, 80).toLowerCase()
+  if (!left || !right || left === right) {
+    return left && right ? 5 : 0
+  }
+  const offCampus = /\b(downtown|airport|station|boston|train|bus|off campus|off-campus|cafe|coffee)\b/
+  const campus = /\b(campus|center|hall|lab|lecture|library|engineering|science|brown)\b/
+  if ((offCampus.test(left) && campus.test(right)) || (campus.test(left) && offCampus.test(right))) {
+    return 30
+  }
+  return 15
+}
+
+function buildTravelWarnings(events) {
+  const timed = events.filter((event) => !event.isAllDay).sort((left, right) => parseDate(left.start) - parseDate(right.start))
+  const warnings = []
+
+  for (let index = 0; index < timed.length - 1; index += 1) {
+    const current = timed[index]
+    const next = timed[index + 1]
+    const currentEnd = parseDate(current.end)
+    const nextStart = parseDate(next.start)
+    if (!currentEnd || !nextStart) {
+      continue
+    }
+    const gapMinutes = Math.round((nextStart.getTime() - currentEnd.getTime()) / 60000)
+    const requiredBufferMinutes = getTravelBufferMinutes(current.location, next.location)
+    if (gapMinutes >= 0 && gapMinutes < requiredBufferMinutes) {
+      warnings.push({
+        id: `travel-${current.id}-${next.id}`,
+        title: 'Tight move between events',
+        from: current.title,
+        to: next.title,
+        gapMinutes,
+        requiredBufferMinutes,
+        start: current.end,
+        end: next.start,
+        summary: `Only ${gapMinutes} min between different locations`,
+      })
+    }
+  }
+
+  return warnings
+}
+
+function blockHasTravelRisk(block, travelWarnings) {
+  const start = parseDate(block.start)
+  const end = parseDate(block.end)
+  return travelWarnings.find((warning) => {
+    const warningStart = parseDate(warning.start)
+    const warningEnd = parseDate(warning.end)
+    return warningStart && warningEnd && start < warningEnd && end > warningStart
+  }) ?? null
+}
+
+function buildCandidateBlocks({ openBlocks, mealWindows, travelWarnings, sleepTime, now, settings, type = 'work' }) {
+  return openBlocks
+    .map((block) => {
+      const start = parseDate(block.start)
+      const end = parseDate(block.end)
+      if (!start || !end) {
+        return null
+      }
+
+      const overlapsMeal = mealWindows.some((meal) => {
+        const mealStart = parseDate(meal.start)
+        const mealEnd = parseDate(meal.end)
+        return mealStart && mealEnd && overlapMinutes({ start, end }, { start: mealStart, end: mealEnd }) > 0
+      })
+      const travelWarning = blockHasTravelRisk(block, travelWarnings)
+      const durationMinutes = block.durationMinutes
+      const candidateType = type === 'workout'
+        ? 'workout'
+        : durationMinutes >= settings.idealDeepWorkBlock
+          ? 'work'
+          : durationMinutes >= 45
+            ? 'review'
+            : 'admin'
+
+      return {
+        ...block,
+        status: getBlockStatus(start, end, now),
+        type: candidateType,
+        isBeforeSleepCutoff: end <= sleepTime,
+        overlapsMeal,
+        travelRisk: travelWarning
+          ? {
+              gapMinutes: travelWarning.gapMinutes,
+              requiredBufferMinutes: travelWarning.requiredBufferMinutes,
+              summary: travelWarning.summary,
+            }
+          : null,
+        label: `${getDeterministicUse(durationMinutes, candidateType)} ${block.localRange}`,
+        recommendedUse: getDeterministicUse(durationMinutes, candidateType),
+      }
+    })
+    .filter(Boolean)
+}
+
+function splitBlocksAroundMeals(openBlocks, mealWindows, minMinutes) {
+  const mealBusy = mealWindows
+    .map((meal) => ({ start: parseDate(meal.start), end: parseDate(meal.end) }))
+    .filter((meal) => meal.start && meal.end)
+  const split = []
+
+  for (const block of openBlocks) {
+    const start = parseDate(block.start)
+    const end = parseDate(block.end)
+    if (!start || !end) {
+      continue
+    }
+    const pieces = computeOpenBlocks({
+      dayStart: start,
+      dayEnd: end,
+      busyBlocks: mealBusy,
+      now: start,
+      minMinutes,
+    })
+    split.push(...(pieces.length ? pieces : [block]))
+  }
+
+  return split.map((block, index) => ({ ...block, id: `meal-protected-${index + 1}-${block.start}` }))
+}
+
+function itemTimingLabel(days) {
+  if (days === null || days === undefined) {
+    return 'soon'
+  }
+  if (days < 0) {
+    return 'overdue'
+  }
+  if (days === 0) {
+    return 'today'
+  }
+  if (days === 1) {
+    return 'tomorrow'
+  }
+  return `in ${days} days`
+}
+
+function getWorkoutStatus(whoopSnapshot = {}) {
+  const workouts = whoopSnapshot.workouts ?? {}
+  const workoutLoggedToday = Boolean(workouts.loggedToday)
+  return {
+    workoutLoggedToday,
+    label: workoutLoggedToday ? 'Workout logged today' : 'No workout logged today',
+    recoveryOnly: workoutLoggedToday,
+    latestWorkoutToday: workouts.latestWorkoutToday ?? null,
+    readiness: whoopSnapshot.readiness ?? null,
+    recovery: whoopSnapshot.recovery ?? null,
+  }
+}
+
+function classifyWorkload(day) {
+  const hardItems =
+    day.assignments.filter((item) => item.daysUntilDue !== null && item.daysUntilDue <= 1).length +
+    day.exams.filter((item) => item.daysUntilExam !== null && item.daysUntilExam <= 1).length +
+    day.adminDeadlines.filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline <= 1).length +
+    day.majorProjectDeadlines.filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline <= 3).length
+  const eventMinutes = day.calendarEvents.reduce((total, event) => total + (event.isAllDay ? 0 : event.durationMinutes), 0)
+
+  if (hardItems >= 3 || eventMinutes >= 360 || (hardItems >= 1 && eventMinutes >= 240)) {
+    return 'heavy'
+  }
+  if (hardItems === 0 && eventMinutes < 120 && day.assignments.length <= 1 && day.exams.length === 0) {
+    return 'light'
+  }
+  return 'normal'
+}
+
+function buildLookAhead({ now, events, assignments, exams, projects, adminDeadlines, applications }) {
+  const today = startOfLocalDay(now)
+  const days = Array.from({ length: 7 }, (_, index) => {
+    const date = addDays(today, index)
+    const dateKey = getDateKey(date)
+    const day = {
+      date: dateKey,
+      label: new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(date),
+      calendarEvents: events.filter((event) => isSameLocalDay(event.start, date)).slice(0, 5),
+      assignments: assignments.filter((item) => item.daysUntilDue === index),
+      exams: exams.filter((item) => item.daysUntilExam === index),
+      adminDeadlines: adminDeadlines.filter((item) => item.daysUntilDeadline === index),
+      applicationFollowUps: applications.filter((item) => item.daysUntilDeadline === index),
+      majorProjectDeadlines: projects.filter((item) => item.daysUntilDeadline === index),
+      workloadLevel: 'normal',
+    }
+    day.workloadLevel = classifyWorkload(day)
+    return day
+  })
+
+  const heavyDays = days.filter((day) => day.workloadLevel === 'heavy')
+  const lightDays = days.filter((day) => day.workloadLevel === 'light')
+  const tomorrowExam = days[1]?.exams?.[0]
+
+  return {
+    days,
+    summary: [
+      tomorrowExam ? `${tomorrowExam.title} tomorrow` : '',
+      `${adminDeadlines.filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline >= 0 && item.daysUntilDeadline <= 7).length} admin deadline${adminDeadlines.length === 1 ? '' : 's'}`,
+      heavyDays.length ? `${heavyDays.length} heavy day${heavyDays.length === 1 ? '' : 's'}` : '',
+      lightDays.length ? `${lightDays[0].label} looks light` : '',
+    ].filter(Boolean).join(' - ') || 'No major load spike found.',
+  }
+}
+
+export function buildScheduleEngine({
+  calendarSnapshot = {},
+  sheetsTabs = {},
+  settings: rawSettings = null,
+  diningSnapshot = {},
+  whoopSnapshot = {},
+  brownEventsSnapshot = {},
+  now = new Date(),
+} = {}) {
+  const settings = normalizeSettings(rawSettings ?? sheetsTabs.settings ?? {})
+  const today = startOfLocalDay(now)
+  const wakeTime = dateAtClock(today, settings.wakeTime, DEFAULTS.wakeTime)
+  const sleepTime = dateAtClock(today, settings.sleepTime, DEFAULTS.sleepTime)
+  if (sleepTime <= wakeTime) {
+    sleepTime.setDate(sleepTime.getDate() + 1)
+  }
+
+  const events = normalizeEvents(calendarSnapshot)
+  const fixedCalendarEvents = events.filter((event) => isSameLocalDay(event.start, now)).sort((left, right) => parseDate(left.start) - parseDate(right.start))
+  const mealWindows = getMealWindows(today, settings)
+  const travelWarnings = buildTravelWarnings(fixedCalendarEvents)
+  const busyBlocks = fixedCalendarEvents
+    .filter((event) => !event.isAllDay)
+    .map((event) => ({ start: parseDate(event.start), end: parseDate(event.end) }))
+    .filter((block) => block.start && block.end)
+  const openBlocks = computeOpenBlocks({
+    dayStart: wakeTime,
+    dayEnd: sleepTime,
+    busyBlocks,
+    now,
+    minMinutes: settings.minimumUsefulWorkBlock,
+  })
+  const mealProtectedOpenBlocks = splitBlocksAroundMeals(openBlocks, mealWindows, settings.minimumUsefulWorkBlock)
+  const assignments = normalizeAssignments(sheetsTabs, now)
+  const exams = normalizeExams(sheetsTabs, now)
+  const projects = normalizeProjects(sheetsTabs, now)
+  const adminDeadlines = normalizeAdmin(sheetsTabs, now)
+  const applications = normalizeApplications(sheetsTabs, now)
+  const lookAheadSchedule = buildLookAhead({
+    now,
+    events,
+    assignments,
+    exams,
+    projects,
+    adminDeadlines,
+    applications,
+  })
+  const todayLookahead = lookAheadSchedule.days[0] ?? { workloadLevel: 'normal' }
+  const workoutStatus = getWorkoutStatus(whoopSnapshot)
+  const candidateWorkBlocks = buildCandidateBlocks({
+    openBlocks: mealProtectedOpenBlocks,
+    mealWindows,
+    travelWarnings,
+    sleepTime,
+    now,
+    settings,
+    type: 'work',
+  })
+  const workoutAllowed = !workoutStatus.workoutLoggedToday && todayLookahead.workloadLevel !== 'heavy'
+  const candidateWorkoutBlocks = workoutAllowed
+    ? buildCandidateBlocks({
+        openBlocks: mealProtectedOpenBlocks.filter((block) => block.durationMinutes >= 30),
+        mealWindows,
+        travelWarnings,
+        sleepTime,
+        now,
+        settings,
+        type: 'workout',
+      }).slice(0, 3)
+    : []
+
+  const deadlinesTodayTomorrow = [
+    ...assignments
+      .filter((item) => item.daysUntilDue === 0 || item.daysUntilDue === 1 || item.daysUntilDue < 0)
+      .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDue), type: 'assignment' })),
+    ...adminDeadlines
+      .filter((item) => item.daysUntilDeadline === 0 || item.daysUntilDeadline === 1 || item.daysUntilDeadline < 0)
+      .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDeadline), type: 'admin' })),
+  ].slice(0, 6)
+  const examsTodayTomorrowSoon = exams
+    .filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 7)
+    .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilExam), type: 'exam' }))
+    .slice(0, 6)
+
+  return {
+    todaySchedule: {
+      date: getDateKey(today),
+      timezone: settings.timezone,
+      wakeTime: wakeTime.toISOString(),
+      sleepTime: sleepTime.toISOString(),
+      wakeTimeLocal: formatScheduleTime(wakeTime),
+      sleepTimeLocal: formatScheduleTime(sleepTime),
+      settings,
+      mealWindows,
+      fixedCalendarEvents,
+      openBlocks,
+      candidateWorkBlocks,
+      candidateWorkoutBlocks,
+      deadlinesTodayTomorrow,
+      examsTodayTomorrowSoon,
+      travelWarnings,
+      workoutStatus,
+      workloadLevel: todayLookahead.workloadLevel,
+      sourceFreshness: {
+        calendar: calendarSnapshot.syncedAt ?? null,
+        sheets: sheetsTabs.syncedAt ?? null,
+        dining: diningSnapshot.syncedAt ?? null,
+        whoop: whoopSnapshot.syncedAt ?? null,
+        brownEvents: brownEventsSnapshot.syncedAt ?? null,
+      },
+    },
+    lookAheadSchedule,
+  }
+}
+
+export function getLiveScheduleSubtitle(blockInput, now = new Date()) {
+  const block = blockInput?.sourcePayload?.scheduleCandidateBlock ??
+    blockInput?.sourcePayload?.aiScheduleBlock ??
+    blockInput
+  const start = parseDate(block?.start)
+  const end = parseDate(block?.end)
+
+  if (!start || !end || end <= start) {
+    return ''
+  }
+
+  const durationMinutes = Math.max(1, Math.round((end.getTime() - start.getTime()) / 60000))
+  const startsInMinutes = Math.ceil((start.getTime() - now.getTime()) / 60000)
+  const minutesLeft = Math.ceil((end.getTime() - now.getTime()) / 60000)
+  const workLabel = getDeterministicUse(startsInMinutes > 0 ? durationMinutes : minutesLeft)
+
+  if (startsInMinutes > 0) {
+    return `Starts in ${startsInMinutes} min - ${durationMinutes} min planned`
+  }
+  if (minutesLeft > 10 && minutesLeft <= 15) {
+    return `${minutesLeft} min left - wrap up or record progress`
+  }
+  if (minutesLeft > 0) {
+    return `${minutesLeft} min left - ${workLabel.toLowerCase()}`
+  }
+  return 'Block passed - reschedule or mark progress'
+}

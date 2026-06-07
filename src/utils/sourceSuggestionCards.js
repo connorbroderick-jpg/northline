@@ -1,3 +1,8 @@
+import {
+  buildScheduleEngine,
+  getLiveScheduleSubtitle,
+} from '../../server/scheduleEngine.js'
+
 const DAY_IN_MS = 24 * 60 * 60 * 1000
 const SOON_DAYS = 3
 const STALE_TASK_DAYS = 7
@@ -2093,22 +2098,27 @@ function getTimedEventsToday(events, now) {
     .sort((left, right) => new Date(left.start).getTime() - new Date(right.start).getTime())
 }
 
-function getBlockStart(block, offsetMinutes = 0) {
-  const start = new Date(block.start)
-  start.setMinutes(start.getMinutes() + offsetMinutes)
-  return start
+function buildScheduleMetadata({ sourceDetail, groupName, inclusionReason, evidenceFields, metadataOptions, calendarSourceUrl, snapshot }, now) {
+  return buildSourceMetadata({
+    sourceType: 'calendar',
+    sourceName: 'Google Calendar',
+    sourceDetail,
+    groupName,
+    lastRefreshedAt: getOptionTimestamp(metadataOptions, snapshot.syncedAt),
+    mode: snapshot.status,
+    sourceUrl: calendarSourceUrl,
+    inclusionReason,
+    evidenceFields,
+  }, now)
 }
 
-function makeSuggestedScheduleBlock(label, block, durationMinutes, offsetMinutes = 0) {
-  if (!block || block.durationMinutes < durationMinutes + offsetMinutes) {
-    return ''
-  }
+function getNextMealWindow(mealWindows, now) {
+  const upcoming = mealWindows.find((meal) => {
+    const end = new Date(meal.end)
+    return !Number.isNaN(end.getTime()) && end > now
+  })
 
-  const start = getBlockStart(block, offsetMinutes)
-  const end = new Date(start)
-  end.setMinutes(end.getMinutes() + durationMinutes)
-
-  return `${label}: ${formatRange(start, end)}`
+  return upcoming ?? mealWindows[0] ?? null
 }
 
 export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) {
@@ -2124,6 +2134,17 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   const summary = snapshot.summary ?? {}
   const bestFreeBlock = getBestFreeBlock(freeBlocksToday, summary)
   const timedEventsToday = getTimedEventsToday(events, now)
+  const scheduleEngine = buildScheduleEngine({
+    calendarSnapshot: snapshot,
+    sheetsTabs: options.sheetsTabs ?? {},
+    settings: options.settings ?? options.sheetsTabs?.settings ?? {},
+    diningSnapshot: options.diningSnapshot ?? {},
+    whoopSnapshot: options.whoopSnapshot ?? {},
+    brownEventsSnapshot: options.brownEventsSnapshot ?? {},
+    now,
+  })
+  const todaySchedule = scheduleEngine.todaySchedule
+  const lookAheadSchedule = scheduleEngine.lookAheadSchedule
   const eventLines = timedEventsToday
     .slice(0, 6)
     .map((event) =>
@@ -2135,74 +2156,306 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
         .filter(Boolean)
         .join(' '),
     )
-  const suggestedBlocks = [
-    makeSuggestedScheduleBlock('Deep work', bestFreeBlock, Math.min(120, Math.max(60, bestFreeBlock?.durationMinutes ?? 0))),
-    makeSuggestedScheduleBlock('Workout', bestFreeBlock, 60, bestFreeBlock?.durationMinutes >= 210 ? 150 : 0),
-    makeSuggestedScheduleBlock('Admin', bestFreeBlock, 30, bestFreeBlock?.durationMinutes >= 300 ? 240 : 0),
-  ].filter(Boolean)
-  const blockSummary = suggestedBlocks[0] || 'No clear open block found.'
+  const candidateBlock = todaySchedule.candidateWorkBlocks.find((block) => block.status === 'active') ??
+    todaySchedule.candidateWorkBlocks.find((block) => block.status === 'upcoming') ??
+    todaySchedule.candidateWorkBlocks[0] ??
+    null
+  const suggestedBlocks = todaySchedule.candidateWorkBlocks
+    .slice(0, 4)
+    .map((block) => `${block.recommendedUse}: ${block.localRange} (${block.durationMinutes} min)`)
   const summaryText = timedEventsToday.length
-    ? `${timedEventsToday.length} timed event${timedEventsToday.length === 1 ? '' : 's'} today; ${blockSummary}.`
-    : `No timed events today; ${blockSummary}.`
+    ? `${timedEventsToday.length} event${timedEventsToday.length === 1 ? '' : 's'} - ${todaySchedule.candidateWorkBlocks.length} usable block${todaySchedule.candidateWorkBlocks.length === 1 ? '' : 's'}.`
+    : `No timed events - ${todaySchedule.candidateWorkBlocks.length} usable block${todaySchedule.candidateWorkBlocks.length === 1 ? '' : 's'}.`
   const inclusionReason =
     "Included because calendar events affect today's schedule or available work blocks."
   const evidenceFields = [
     { label: 'Timed events today', value: timedEventsToday.length },
-    { label: 'Free blocks today', value: freeBlocksToday.length },
+    { label: 'Usable blocks today', value: todaySchedule.candidateWorkBlocks.length },
     bestFreeBlock ? { label: 'Largest open span', value: formatRange(bestFreeBlock.start, bestFreeBlock.end) } : null,
   ].filter(Boolean)
   const calendarSourceUrl = getSafeSourceUrl(
     timedEventsToday.find((event) => event.htmlLink)?.htmlLink,
   )
-
-  return [
+  const cards = [
     buildCard({
-      id: `calendar-schedule-${now.toISOString().slice(0, 10)}`,
+      id: `schedule-today-${now.toISOString().slice(0, 10)}`,
       category: 'Calendar',
       tone: 'Schedule',
-      urgency: timedEventsToday.length >= 4 ? 3 : 2,
-      title: 'Open focus block',
+      urgency: timedEventsToday.length >= 4 || todaySchedule.workloadLevel === 'heavy' ? 3 : 2,
+      title: "Today's schedule",
       summary: summaryText,
       detailSections: [
-        { title: 'Why flagged', items: ['Today schedule context shapes the useful source feed.'] },
+        { title: 'Status', items: [`${timedEventsToday.length} event${timedEventsToday.length === 1 ? '' : 's'} and ${todaySchedule.candidateWorkBlocks.length} usable block${todaySchedule.candidateWorkBlocks.length === 1 ? '' : 's'} today.`] },
         {
           title: 'Key details',
-          items: eventLines.length ? eventLines : ['No timed calendar events today.'],
+          items: [
+            ...eventLines,
+            ...todaySchedule.mealWindows.map((meal) => `${meal.label}: ${meal.localRange}`),
+          ].slice(0, 8),
         },
         {
           title: 'Suggested action',
-          items: suggestedBlocks.length ? suggestedBlocks : ['Keep the day flexible; no strong block recommendation.'],
+          items: suggestedBlocks.length ? suggestedBlocks : ['No usable work block remains before sleep cutoff.'],
         },
         {
           title: 'Source',
           items: [
             'Google Calendar read-only events',
-            bestFreeBlock ? `Largest open span: ${formatRange(bestFreeBlock.start, bestFreeBlock.end)}` : '',
+            `Wake/sleep: ${todaySchedule.wakeTimeLocal}-${todaySchedule.sleepTimeLocal}`,
           ],
         },
       ],
       actionLabel: 'Review schedule',
       source: 'Google Calendar',
       sourceStatus,
-      estimatedTime: bestFreeBlock ? `${Math.min(bestFreeBlock.durationMinutes, 120)} min available today` : 'Today',
-      dueDate: null,
+      estimatedTime: candidateBlock ? `${candidateBlock.durationMinutes} min usable` : 'Today',
+      dueDate: candidateBlock?.start ?? null,
       createdAt,
       sourceUrl: calendarSourceUrl,
       inclusionReason,
       evidenceFields,
-      sourceMetadata: buildSourceMetadata({
-        sourceType: 'calendar',
-        sourceName: 'Google Calendar',
+      sourceMetadata: buildScheduleMetadata({
         sourceDetail: 'Calendar',
         groupName: "Today's Schedule",
-        lastRefreshedAt: getOptionTimestamp(metadataOptions, snapshot.syncedAt),
-        mode: snapshot.status,
-        sourceUrl: calendarSourceUrl,
         inclusionReason,
         evidenceFields,
+        metadataOptions,
+        calendarSourceUrl,
+        snapshot,
       }, now),
+      sourcePayload: {
+        scheduleKind: 'today',
+        todayScheduleSummary: {
+          eventCount: timedEventsToday.length,
+          usableBlockCount: todaySchedule.candidateWorkBlocks.length,
+          workloadLevel: todaySchedule.workloadLevel,
+        },
+      },
     }),
   ]
+
+  if (candidateBlock) {
+    const blockSubtitle = getLiveScheduleSubtitle(candidateBlock, now) ||
+      `${candidateBlock.localRange} - ${candidateBlock.durationMinutes} min usable`
+
+    cards.push(buildCard({
+      id: `schedule-focus-${candidateBlock.id}`,
+      category: 'Calendar',
+      tone: 'Focus Block',
+      urgency: candidateBlock.travelRisk || !candidateBlock.isBeforeSleepCutoff ? 4 : 3,
+      title: 'Open work block',
+      summary: blockSubtitle,
+      detailSections: [
+        { title: 'Status', items: [`${candidateBlock.localRange} - ${candidateBlock.durationMinutes} min usable.`] },
+        {
+          title: 'Suggested action',
+          items: [
+            candidateBlock.recommendedUse,
+            candidateBlock.overlapsMeal ? 'Meal overlap: keep this lighter or split it.' : '',
+            candidateBlock.travelRisk ? candidateBlock.travelRisk.summary : '',
+            !candidateBlock.isBeforeSleepCutoff ? 'Past sleep cutoff: use a shorter pass or reschedule.' : '',
+          ].filter(Boolean),
+        },
+        { title: 'Source', items: ['Calendar open space with meal, sleep, and travel checks.'] },
+      ],
+      actionLabel: 'Use this block',
+      source: 'Google Calendar',
+      sourceStatus,
+      estimatedTime: `${candidateBlock.durationMinutes} min`,
+      dueDate: candidateBlock.start,
+      createdAt,
+      sourceUrl: calendarSourceUrl,
+      inclusionReason,
+      evidenceFields: [
+        { label: 'Open block', value: candidateBlock.localRange },
+        { label: 'Duration', value: `${candidateBlock.durationMinutes} min` },
+      ],
+      sourceMetadata: buildScheduleMetadata({
+        sourceDetail: 'Open Block',
+        groupName: "Today's Schedule",
+        inclusionReason,
+        evidenceFields: [
+          { label: 'Open block', value: candidateBlock.localRange },
+          { label: 'Duration', value: `${candidateBlock.durationMinutes} min` },
+        ],
+        metadataOptions,
+        calendarSourceUrl,
+        snapshot,
+      }, now),
+      sourcePayload: {
+        scheduleKind: 'candidate-block',
+        scheduleCandidateBlock: candidateBlock,
+      },
+    }))
+  }
+
+  const nextMeal = getNextMealWindow(todaySchedule.mealWindows, now)
+
+  if (nextMeal) {
+    cards.push(buildCard({
+      id: `schedule-meal-${nextMeal.meal}-${now.toISOString().slice(0, 10)}`,
+      category: 'Calendar',
+      tone: 'Meal',
+      urgency: 1,
+      title: nextMeal.label,
+      summary: `${nextMeal.localRange} - keep flexible`,
+      detailSections: [
+        { title: 'Status', items: [`${nextMeal.label}: ${nextMeal.localRange}.`] },
+        { title: 'Suggested action', items: ['Keep deep work out of this window unless there is no better block.'] },
+        { title: 'Source', items: ['Default meal protection window.'] },
+      ],
+      actionLabel: 'Keep flexible',
+      source: 'Google Calendar',
+      sourceStatus,
+      estimatedTime: `${nextMeal.durationMinutes} min`,
+      dueDate: nextMeal.start,
+      createdAt,
+      inclusionReason: 'Included because meal windows protect realistic schedule blocks.',
+      evidenceFields: [{ label: 'Meal window', value: nextMeal.localRange }],
+      sourceMetadata: buildScheduleMetadata({
+        sourceDetail: 'Meal Window',
+        groupName: "Today's Schedule",
+        inclusionReason: 'Included because meal windows protect realistic schedule blocks.',
+        evidenceFields: [{ label: 'Meal window', value: nextMeal.localRange }],
+        metadataOptions,
+        calendarSourceUrl,
+        snapshot,
+      }, now),
+    }))
+  }
+
+  const lookaheadExam = todaySchedule.examsTodayTomorrowSoon.find((exam) => exam.daysUntilExam === 1) ??
+    todaySchedule.examsTodayTomorrowSoon.find((exam) => exam.daysUntilExam === 0) ??
+    todaySchedule.examsTodayTomorrowSoon[0]
+
+  if (lookaheadExam) {
+    cards.push(buildCard({
+      id: `schedule-exam-${lookaheadExam.id}-${now.toISOString().slice(0, 10)}`,
+      category: 'Exam',
+      tone: 'Lookahead',
+      urgency: lookaheadExam.daysUntilExam <= 1 ? 4 : 3,
+      title: lookaheadExam.title,
+      summary: `${lookaheadExam.timing} - review needed`,
+      detailSections: [
+        { title: 'Status', items: [`Exam or quiz is ${lookaheadExam.timing}.`] },
+        { title: 'Suggested action', items: ['Keep review visible after the main assignment status update.'] },
+        { title: 'Source', items: ['Google Sheets Exams plus schedule lookahead.'] },
+      ],
+      actionLabel: 'Protect review',
+      source: 'Google Calendar',
+      sourceStatus,
+      estimatedTime: '45 min review',
+      dueDate: lookaheadExam.date,
+      createdAt,
+      inclusionReason: 'Included because exams today, tomorrow, or soon affect schedule risk.',
+      evidenceFields: [
+        lookaheadExam.course ? { label: 'Course', value: lookaheadExam.course } : null,
+        { label: 'Timing', value: lookaheadExam.timing },
+      ].filter(Boolean),
+      sourceMetadata: buildScheduleMetadata({
+        sourceDetail: 'Lookahead',
+        groupName: 'Exams',
+        inclusionReason: 'Included because exams today, tomorrow, or soon affect schedule risk.',
+        evidenceFields: [{ label: 'Timing', value: lookaheadExam.timing }],
+        metadataOptions,
+        calendarSourceUrl,
+        snapshot,
+      }, now),
+      sourcePayload: {
+        scheduleKind: 'exam-lookahead',
+        course: lookaheadExam.course,
+      },
+    }))
+  }
+
+  const travelWarning = todaySchedule.travelWarnings[0]
+
+  if (travelWarning) {
+    cards.push(buildCard({
+      id: `schedule-travel-${travelWarning.id}`,
+      category: 'Calendar',
+      tone: 'Travel',
+      urgency: 4,
+      title: travelWarning.title,
+      summary: travelWarning.summary,
+      detailSections: [
+        { title: 'Status', items: [travelWarning.summary] },
+        { title: 'Suggested action', items: ['Treat the gap as a conflict unless the locations are actually the same.'] },
+        { title: 'Source', items: ['Calendar event locations with simple travel buffers.'] },
+      ],
+      actionLabel: 'Check movement',
+      source: 'Google Calendar',
+      sourceStatus,
+      estimatedTime: `${travelWarning.gapMinutes} min gap`,
+      dueDate: travelWarning.start,
+      createdAt,
+      inclusionReason: 'Included because the gap between calendar events is tighter than the travel buffer.',
+      evidenceFields: [
+        { label: 'Gap', value: `${travelWarning.gapMinutes} min` },
+        { label: 'Needed', value: `${travelWarning.requiredBufferMinutes} min` },
+      ],
+      sourceMetadata: buildScheduleMetadata({
+        sourceDetail: 'Travel',
+        groupName: "Today's Schedule",
+        inclusionReason: 'Included because the gap between calendar events is tighter than the travel buffer.',
+        evidenceFields: [{ label: 'Gap', value: `${travelWarning.gapMinutes} min` }],
+        metadataOptions,
+        calendarSourceUrl,
+        snapshot,
+      }, now),
+    }))
+  }
+
+  cards.push(buildCard({
+    id: `schedule-lookahead-${now.toISOString().slice(0, 10)}`,
+    category: 'Calendar',
+    tone: 'Look Ahead',
+    urgency: lookAheadSchedule.days.some((day) => day.workloadLevel === 'heavy') ? 3 : 2,
+    title: 'Next 7 days',
+    summary: lookAheadSchedule.summary,
+    detailSections: [
+      { title: 'Status', items: [lookAheadSchedule.summary] },
+      {
+        title: 'Key details',
+        items: lookAheadSchedule.days.map((day) => {
+          const lead = `${day.label}:`
+          const items = [
+            day.exams[0]?.title,
+            day.assignments[0]?.title,
+            day.adminDeadlines[0]?.title,
+            day.calendarEvents[0]?.title,
+            day.workloadLevel === 'light' ? 'Light workload' : '',
+            day.workloadLevel === 'heavy' ? 'Heavy workload' : '',
+          ].filter(Boolean)
+          return `${lead} ${items.slice(0, 2).join(', ') || 'No major schedule load'}`
+        }),
+      },
+      { title: 'Source', items: ['Calendar plus assignments, exams, admin, applications, and projects.'] },
+    ],
+    actionLabel: 'Review week',
+    source: 'Google Calendar',
+    sourceStatus,
+    estimatedTime: 'Next 7 days',
+    dueDate: null,
+    createdAt,
+    inclusionReason: 'Included because the next week changes what today should protect.',
+    evidenceFields: [{ label: 'Week workload', value: lookAheadSchedule.summary }],
+    sourceMetadata: buildScheduleMetadata({
+      sourceDetail: 'Lookahead',
+      groupName: "Today's Schedule",
+      inclusionReason: 'Included because the next week changes what today should protect.',
+      evidenceFields: [{ label: 'Week workload', value: lookAheadSchedule.summary }],
+      metadataOptions,
+      calendarSourceUrl,
+      snapshot,
+    }, now),
+    sourcePayload: {
+      scheduleKind: 'lookahead',
+      lookAheadSchedule,
+    },
+  }))
+
+  return cards
 }
 
 function getWeatherUrgency(weather) {
