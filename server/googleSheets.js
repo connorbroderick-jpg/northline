@@ -395,6 +395,7 @@ function getValueRangeDiagnostics(valueRange) {
   const rows = Array.isArray(valueRange?.values) ? valueRange.values : []
 
   return {
+    headers: Array.isArray(rows[0]) ? rows[0].map(normalizeCell).filter(Boolean) : [],
     rawRowCount: rows.length,
     rawDataRowCount: rows.slice(1).filter((row) => row.some(hasMeaningfulRowCell)).length,
   }
@@ -642,10 +643,17 @@ function isMissingOptionalSheetError(error, definition) {
 
 async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
   const tabNames = await fetchSpreadsheetTabNames(spreadsheetId, accessToken)
+  const requiredRanges = await fetchValueRanges(
+    spreadsheetId,
+    accessToken,
+    SHEET_DEFINITIONS,
+    { includeDiagnostics: true },
+  )
   const tabs = {
     ...buildEmptyTabs(),
-    ...(await fetchValueRanges(spreadsheetId, accessToken, SHEET_DEFINITIONS)),
+    ...requiredRanges.tabs,
   }
+  const rangeDiagnostics = { ...requiredRanges.diagnostics }
   const tabErrors = {}
 
   for (const definition of OPTIONAL_SHEET_DEFINITIONS) {
@@ -659,6 +667,11 @@ async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
         { includeDiagnostics: true },
       )
       tabs[definition.key] = optionalTabs[definition.key] ?? []
+      rangeDiagnostics[definition.key] = diagnostics?.[definition.key] ?? {
+        headers: [],
+        rawRowCount: 0,
+        rawDataRowCount: 0,
+      }
       if (
         definition.key === 'exams' &&
         diagnostics?.[definition.key]?.rawDataRowCount > 0 &&
@@ -675,6 +688,11 @@ async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
       }
     } catch (error) {
       tabs[definition.key] = []
+      rangeDiagnostics[definition.key] = {
+        headers: [],
+        rawRowCount: 0,
+        rawDataRowCount: 0,
+      }
       if (!tabExists && isMissingOptionalSheetError(error, definition)) {
         continue
       }
@@ -684,7 +702,28 @@ async function fetchLiveSheetsTabs(spreadsheetId, accessToken) {
     }
   }
 
-  return { tabs, tabErrors }
+  return {
+    tabs,
+    tabErrors,
+    tabDiagnostics: buildTabDiagnostics(tabNames, rangeDiagnostics, tabErrors),
+  }
+}
+
+function buildTabDiagnostics(tabNames, rangeDiagnostics = {}, tabErrors = {}) {
+  return ALL_SHEET_DEFINITIONS.reduce((diagnostics, definition) => {
+    const tabRangeDiagnostics = rangeDiagnostics[definition.key] ?? {}
+
+    diagnostics[definition.key] = {
+      tabName: definition.tabName,
+      exists: tabNames.has(normalizeTabName(definition.tabName)),
+      headers: Array.isArray(tabRangeDiagnostics.headers) ? tabRangeDiagnostics.headers : [],
+      rawRowCount: Number(tabRangeDiagnostics.rawRowCount) || 0,
+      rawDataRowCount: Number(tabRangeDiagnostics.rawDataRowCount) || 0,
+      ...(tabErrors[definition.key] ? { error: tabErrors[definition.key] } : {}),
+    }
+
+    return diagnostics
+  }, {})
 }
 
 function ensureKnownTabs(tabs) {
@@ -717,12 +756,13 @@ export async function getGoogleSheetsSnapshot() {
 
   try {
     const accessToken = await getGoogleAccessToken(GOOGLE_SHEETS_SCOPE)
-    const { tabs, tabErrors } = await fetchLiveSheetsTabs(spreadsheetId, accessToken)
+    const { tabs, tabErrors, tabDiagnostics } = await fetchLiveSheetsTabs(spreadsheetId, accessToken)
 
     return {
       mode: 'live',
       tabs: ensureKnownTabs(tabs),
       tabErrors,
+      tabDiagnostics,
       syncedAt: new Date().toISOString(),
     }
   } catch (error) {

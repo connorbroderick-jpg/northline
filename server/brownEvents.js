@@ -574,6 +574,28 @@ function getTopCategory(events) {
   )
 }
 
+function buildDiagnosticEventSample(event) {
+  const startDate = event.start ? new Date(event.start) : null
+
+  return {
+    title: event.title || 'Brown event',
+    date:
+      startDate && !Number.isNaN(startDate.getTime())
+        ? startDate.toISOString().slice(0, 10)
+        : null,
+    time:
+      startDate && !Number.isNaN(startDate.getTime())
+        ? new Intl.DateTimeFormat('en-US', {
+            hour: 'numeric',
+            minute: '2-digit',
+          }).format(startDate)
+        : null,
+    start: event.start ?? null,
+    end: event.end ?? null,
+    location: event.location || '',
+  }
+}
+
 function buildSnapshot({
   mode,
   events,
@@ -627,6 +649,14 @@ function buildSnapshot({
     .slice()
     .sort((left, right) => new Date(left.start).getTime() - new Date(right.start).getTime())[0] ?? null
   const snapshotWindow = getSnapshotWindow(now)
+  const next7DaysEnd = addDays(snapshotWindow.startsAt, 8)
+  const next7DaysEventCount = diagnosticEvents.filter((event) => {
+    const startDate = event.start ? new Date(event.start) : null
+
+    return startDate && !Number.isNaN(startDate.getTime()) &&
+      startDate >= snapshotWindow.startsAt &&
+      startDate < next7DaysEnd
+  }).length
 
   return {
     mode,
@@ -654,6 +684,12 @@ function buildSnapshot({
       nextRelevantEvent,
       nextAthleticEvent,
       topCategory: getTopCategory(events),
+    },
+    diagnostics: {
+      rawEventCount,
+      windowEventCount,
+      next7DaysEventCount,
+      samples: diagnosticEvents.slice(0, 5).map(buildDiagnosticEventSample),
     },
   }
 }

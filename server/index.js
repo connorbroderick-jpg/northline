@@ -16,6 +16,7 @@ const [
   dailyBriefing,
   googleCalendar,
   googleSheets,
+  sourceSnapshotDiagnostic,
   todoistTasks,
   weekAheadForecast,
   whoop,
@@ -27,6 +28,7 @@ const [
   import('./dailyBriefing.js'),
   import('./googleCalendar.js'),
   import('./googleSheets.js'),
+  import('./sourceSnapshotDiagnostic.js'),
   import('./todoistTasks.js'),
   import('./weekAheadForecast.js'),
   import('./whoop.js'),
@@ -44,6 +46,11 @@ const { getBrownEventsSnapshot } = brownEvents
 const { generateDailyBriefing } = dailyBriefing
 const { getGoogleCalendarSnapshot } = googleCalendar
 const { getGoogleSheetsSnapshot } = googleSheets
+const {
+  buildSourceSnapshotDiagnostic,
+  isSourceSnapshotDiagnosticEnabled,
+  renderSourceSnapshotDiagnostic,
+} = sourceSnapshotDiagnostic
 const { getTodoistTasksSnapshot } = todoistTasks
 const { generateWeekAheadForecast } = weekAheadForecast
 const {
@@ -136,6 +143,16 @@ function getQueryStringValue(query, name) {
   }
 
   return String(value ?? '').trim()
+}
+
+function sanitizeDiagnosticErrorMessage(value) {
+  return String(value ?? '')
+    .replace(/\b(authorization|access_token|refresh_token|client_secret|api_key|token|secret)\b\s*[:=]\s*[^,\s}]+/gi, '$1=[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240)
 }
 
 function renderWhoopPage({ title, heading, paragraphs = [], details = [] }) {
@@ -313,6 +330,38 @@ app.get('/api/health', (_request, response) => {
 
 app.get('/api/config/status', (_request, response) => {
   response.json(getConfigStatus())
+})
+
+app.get('/api/dev/source-snapshot-diagnostic', async (request, response) => {
+  if (!isSourceSnapshotDiagnosticEnabled()) {
+    response.status(404).json({
+      error: 'Source snapshot diagnostics are available only in development.',
+    })
+    return
+  }
+
+  try {
+    const diagnostic = await buildSourceSnapshotDiagnostic({
+      weatherLocation:
+        getQueryStringValue(request.query, 'weatherLocation') ||
+        getQueryStringValue(request.query, 'location'),
+    })
+    const format = getQueryStringValue(request.query, 'format').toLowerCase()
+
+    if (format === 'text') {
+      response.type('text/plain').send(renderSourceSnapshotDiagnostic(diagnostic))
+      return
+    }
+
+    response.json(diagnostic)
+  } catch (error) {
+    response.status(500).json({
+      error:
+        error instanceof Error
+          ? sanitizeDiagnosticErrorMessage(error.message)
+          : 'Unable to build source snapshot diagnostic.',
+    })
+  }
 })
 
 app.get('/api/background/today', async (_request, response) => {
