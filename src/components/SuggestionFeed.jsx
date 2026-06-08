@@ -20,6 +20,8 @@ const suggestionTabs = [
 const GROUP_COLLAPSE_STORAGE_KEY = 'northline-all-source-group-collapse-v1'
 const defaultCollapsedGroups = new Set(['Context'])
 const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
+const notificationSections = new Set(['Active', 'Needs Review', 'Context', 'Hidden'])
+let lastNotificationRoutingDiagnosticsKey = ''
 
 function getStatusTagClasses(tag) {
   if (['Overdue', 'Issue'].includes(tag)) {
@@ -580,13 +582,19 @@ function getScheduleCandidateSubtitle(suggestion, now = new Date()) {
 
   const startsInMinutes = Math.ceil((block.start.getTime() - now.getTime()) / 60000)
   const minutesLeft = Math.ceil((block.end.getTime() - now.getTime()) / 60000)
+  const suggestedUse = cleanDisplayText(
+    suggestion.sourcePayload?.scheduleFocusUse ||
+      block.suggestedUse ||
+      block.recommendedUse ||
+      'choose one focused task',
+  )
 
   if (startsInMinutes > 0) {
     return `${block.localRange || ''}${block.localRange ? ' \u00b7 ' : ''}${formatBlockMinutes(block.durationMinutes)} usable`
   }
 
   if (minutesLeft > 0) {
-    return `${formatBlockMinutes(minutesLeft)} left \u00b7 ${getAiScheduleWorkLabel(minutesLeft, block)}`
+    return `${formatBlockMinutes(minutesLeft)} left \u00b7 ${suggestedUse || getAiScheduleWorkLabel(minutesLeft, block)}`
   }
 
   return 'Block passed \u00b7 reschedule if still needed'
@@ -937,7 +945,10 @@ function getDaysFromToday(value) {
     return null
   }
 
-  const date = new Date(value)
+  const dateOnlyMatch = String(value).trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/)
+  const date = dateOnlyMatch
+    ? new Date(Number(dateOnlyMatch[1]), Number(dateOnlyMatch[2]) - 1, Number(dateOnlyMatch[3]))
+    : new Date(value)
 
   if (Number.isNaN(date.getTime())) {
     return null
@@ -948,6 +959,71 @@ function getDaysFromToday(value) {
   const startTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
 
   return Math.round((startTarget - startToday) / (24 * 60 * 60 * 1000))
+}
+
+function hasPinnedSignal(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  return Boolean(suggestion.sourcePayload?.pinned) || /\b(pinned|pin)\b/i.test(searchText)
+}
+
+function hasTodaySelectedSignal(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const payload = suggestion.sourcePayload ?? {}
+
+  return Boolean(
+    payload.todayFocus ||
+      payload.currentMainProject ||
+      payload.recommendedToday ||
+      payload.selectedForCurrentBlock ||
+      payload.selectedToday ||
+      payload.recommendedUseForCurrentBlock ||
+      searchText.includes("today's focus") ||
+      searchText.includes('today focus') ||
+      searchText.includes('current main project') ||
+      searchText.includes('selected for current block') ||
+      searchText.includes('recommended use for current block'),
+  )
+}
+
+function hasFollowUpDueSignal(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  return /\b(follow up|follow-up)\b/i.test(searchText) &&
+    /\b(overdue|due today|due now|follow up now|follow-up now|follow up due|follow-up due)\b/i.test(searchText)
+}
+
+function hasSourceDueTodaySignal(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  return /\b(action due today|due today|dated today|do today|follow up due|follow-up due)\b/i.test(searchText) ||
+    getDueDaysFromToday(suggestion.dueDate) === 0
+}
+
+function getDueDaysFromToday(value) {
+  return getDaysFromToday(value)
+}
+
+function isProjectAllowedIntoActive(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const payload = suggestion.sourcePayload ?? {}
+  const daysUntilDeadline =
+    typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDueDaysFromToday(suggestion.dueDate)
+
+  return Boolean(
+    hasPinnedSignal(suggestion, searchText) ||
+      hasTodaySelectedSignal(suggestion, searchText) ||
+      (daysUntilDeadline !== null && daysUntilDeadline <= 7) ||
+      hasSourceDueTodaySignal(suggestion, searchText),
+  )
+}
+
+function isTodoistTaskAllowedIntoActive(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const daysUntilDue = getDueDaysFromToday(suggestion.dueDate)
+
+  return Boolean(
+    hasPinnedSignal(suggestion, searchText) ||
+      hasFollowUpDueSignal(suggestion, searchText) ||
+      (daysUntilDue !== null && daysUntilDue <= 0) ||
+      hasSourceDueTodaySignal(suggestion, searchText),
+  )
+}
+
+function isCriticalDataIssue(suggestion) {
+  return getSafeUrgency(suggestion.urgency) >= 4 ||
+    /\b(critical|failed to load|sync failed)\b/i.test(getSuggestionSearchText(suggestion))
 }
 
 function getSourceTemplateBase(suggestion) {
@@ -1371,10 +1447,8 @@ function getNotificationTemplate(suggestion) {
   }
 }
 
-function getSuggestionGroupName(suggestion) {
-  const template = getNotificationTemplate(suggestion)
-
-  if (template.section) {
+function getTemplateFallbackSection(suggestion, template) {
+  if (template?.section && notificationSections.has(template.section)) {
     return template.section
   }
 
@@ -1411,92 +1485,229 @@ function getSuggestionGroupName(suggestion) {
   return 'Context'
 }
 
-function getSourceCardSectionPriority(suggestion, sectionName) {
+function routeNotificationCard(suggestion, template = getNotificationTemplate(suggestion)) {
   const explicitKind = getExplicitCardKind(suggestion)
   const categoryTag = getCategoryTag(suggestion)
   const statusTag = getStatusTag(suggestion)
+  const searchText = getSuggestionSearchText(suggestion)
+  const fallbackSection = getTemplateFallbackSection(suggestion, template)
+  const daysUntilDue = getDueDaysFromToday(suggestion.dueDate)
+  let section = fallbackSection
+  let rank = 100
+  let role = 'context'
+  let demoted = false
+  let visibleTags = template.visibleTags
+  let title = template.title
 
-  if (sectionName === 'Active') {
-    if (explicitKind === 'today_schedule') {
-      return 0
-    }
-
-    if (explicitKind === 'focus_block') {
-      return 10
-    }
-
-    if (categoryTag === 'Exam' && statusTag === 'Today') {
-      return 20
-    }
-
-    if (categoryTag === 'Exam' && statusTag === 'Tomorrow') {
-      return 30
-    }
-
-    if (categoryTag === 'Assignment' && ['Overdue', 'Today', 'Tomorrow'].includes(statusTag)) {
-      return 40
-    }
-
-    if (categoryTag === 'Data') {
-      return 50
-    }
-
-    if (categoryTag === 'Project') {
-      return 70
-    }
-
-    return 90
-  }
-
-  if (sectionName === 'Needs Review') {
-    if (explicitKind === 'lookahead_schedule') {
-      return 0
-    }
-
-    if (explicitKind === 'exam_conflict' || explicitKind === 'travel_conflict' || statusTag === 'Conflict') {
-      return 10
-    }
-
-    if (categoryTag === 'Data' || statusTag === 'Issue') {
-      return 20
-    }
-
-    if (['Waiting', 'Stale', 'Blocked', 'Submitted'].includes(statusTag)) {
-      return 40
-    }
-
-    return 80
-  }
-
-  if (sectionName === 'Context') {
-    if (categoryTag === 'Event') {
-      return 20
-    }
-
-    if (categoryTag === 'Dining') {
-      return 30
-    }
-
-    if (categoryTag === 'Weather') {
-      return 40
-    }
-
-    if (categoryTag === 'Health') {
-      return 50
-    }
-
-    if (categoryTag === 'Project') {
-      return 70
+  if (explicitKind === 'today_schedule') {
+    return {
+      section: 'Active',
+      rank: 0,
+      role: 'system',
+      demoted: fallbackSection !== 'Active',
+      visibleTags: ['Schedule', 'Today'],
+      title: "Today's schedule",
     }
   }
 
-  return 100
+  if (explicitKind === 'focus_block') {
+    const blockStatus = String(suggestion.sourcePayload?.scheduleCandidateBlock?.status ?? '').toLowerCase()
+
+    if (blockStatus === 'passed') {
+      return {
+        section: 'Context',
+        rank: 90,
+        role: 'context',
+        demoted: fallbackSection === 'Active',
+        visibleTags: ['Focus Block', 'Schedule'],
+        title,
+      }
+    }
+
+    return {
+      section: 'Active',
+      rank: 1,
+      role: 'system',
+      demoted: fallbackSection !== 'Active',
+      visibleTags: ['Focus Block', 'Schedule'],
+      title,
+    }
+  }
+
+  if (explicitKind === 'lookahead_schedule') {
+    return {
+      section: 'Needs Review',
+      rank: 0,
+      role: 'system',
+      demoted: fallbackSection !== 'Needs Review',
+      visibleTags: ['Look Ahead', 'Week'],
+      title: 'Next 7 days',
+    }
+  }
+
+  if (explicitKind === 'exam_conflict') {
+    return {
+      section: 'Needs Review',
+      rank: 10,
+      role: 'review',
+      demoted: fallbackSection !== 'Needs Review',
+      visibleTags: ['Conflict', 'Exam'],
+      title,
+    }
+  }
+
+  if (explicitKind === 'travel_conflict' || statusTag === 'Conflict') {
+    return {
+      section: 'Needs Review',
+      rank: 12,
+      role: 'review',
+      demoted: fallbackSection !== 'Needs Review',
+      visibleTags: explicitKind === 'travel_conflict' ? ['Conflict', 'Schedule'] : template.visibleTags,
+      title,
+    }
+  }
+
+  if (categoryTag === 'Exam') {
+    if (statusTag === 'Today') {
+      section = 'Active'
+      rank = 20
+      role = 'action'
+    } else if (statusTag === 'Tomorrow') {
+      section = 'Active'
+      rank = 30
+      role = 'action'
+    } else if (statusTag === 'Needs Review') {
+      section = 'Needs Review'
+      rank = 60
+      role = 'review'
+    } else {
+      section = 'Context'
+      rank = 20
+      role = 'context'
+    }
+  } else if (categoryTag === 'Assignment') {
+    if (['Overdue', 'Today', 'Tomorrow'].includes(statusTag) || (daysUntilDue !== null && daysUntilDue <= 1)) {
+      section = 'Active'
+      rank = 40
+      role = 'action'
+    } else {
+      section = 'Context'
+      rank = 60
+      role = 'context'
+    }
+  } else if (categoryTag === 'Data') {
+    if (isCriticalDataIssue(suggestion)) {
+      section = 'Active'
+      rank = 50
+      role = 'action'
+    } else {
+      section = 'Needs Review'
+      rank = 60
+      role = 'review'
+    }
+  } else if (categoryTag === 'Project') {
+    if (isProjectAllowedIntoActive(suggestion, searchText)) {
+      section = 'Active'
+      rank = 60
+      role = 'action'
+    } else {
+      section = 'Context'
+      rank = 70
+      role = 'context'
+      demoted = fallbackSection === 'Active'
+    }
+  } else if (categoryTag === 'Task') {
+    if (hasFollowUpDueSignal(suggestion, searchText)) {
+      section = 'Needs Review'
+      rank = 20
+      role = 'review'
+    } else if (statusTag === 'Stale') {
+      section = 'Needs Review'
+      rank = 50
+      role = 'review'
+    } else if (isTodoistTaskAllowedIntoActive(suggestion, searchText)) {
+      section = 'Active'
+      rank = 70
+      role = 'action'
+    } else {
+      section = 'Context'
+      rank = 90
+      role = 'context'
+      demoted = fallbackSection === 'Active'
+    }
+  } else if (categoryTag === 'Admin' || categoryTag === 'Application') {
+    if (statusTag === 'Waiting') {
+      section = 'Needs Review'
+      rank = 30
+      role = 'review'
+    } else if (statusTag === 'Submitted') {
+      section = 'Needs Review'
+      rank = 40
+      role = 'review'
+    } else if (['Overdue', 'Today'].includes(statusTag) || (daysUntilDue !== null && daysUntilDue <= 0)) {
+      section = 'Active'
+      rank = 80
+      role = 'action'
+    } else {
+      section = 'Context'
+      rank = 65
+      role = 'context'
+    }
+  } else if (['Dining', 'Weather', 'Event', 'Health'].includes(categoryTag)) {
+    section = 'Context'
+    rank = categoryTag === 'Event' ? 20 : categoryTag === 'Dining' ? 30 : categoryTag === 'Weather' ? 40 : 50
+    role = 'context'
+    demoted = fallbackSection === 'Active'
+  } else if (fallbackSection === 'Needs Review') {
+    section = 'Needs Review'
+    rank = ['Waiting', 'Blocked'].includes(statusTag) ? 30 : ['Submitted'].includes(statusTag) ? 40 : statusTag === 'Stale' ? 50 : 80
+    role = 'review'
+  } else if (fallbackSection === 'Active') {
+    section = 'Context'
+    rank = 90
+    role = 'context'
+    demoted = true
+  }
+
+  if (!notificationSections.has(section)) {
+    section = 'Context'
+  }
+
+  if (section === 'Needs Review' && explicitKind === 'lookahead_schedule') {
+    visibleTags = ['Look Ahead', 'Week']
+    title = 'Next 7 days'
+  }
+
+  return {
+    section,
+    rank,
+    role,
+    demoted,
+    visibleTags,
+    title,
+  }
 }
 
-function sortSourceGroupSuggestions(groupName, suggestions) {
+function getRoutedNotificationTemplate(suggestion) {
+  const template = getNotificationTemplate(suggestion)
+  const route = routeNotificationCard(suggestion, template)
+
+  return {
+    ...template,
+    visibleTags: (route.visibleTags ?? template.visibleTags).slice(0, 2),
+    title: route.title || template.title,
+    section: route.section,
+    routeRank: route.rank,
+    routeRole: route.role,
+    routeDemoted: route.demoted,
+  }
+}
+
+function sortSourceGroupSuggestions(suggestions) {
   return [...suggestions].sort((left, right) => {
-    const priorityDifference =
-      getSourceCardSectionPriority(left, groupName) - getSourceCardSectionPriority(right, groupName)
+    const leftRoute = routeNotificationCard(left)
+    const rightRoute = routeNotificationCard(right)
+    const priorityDifference = leftRoute.rank - rightRoute.rank
 
     if (priorityDifference !== 0) {
       return priorityDifference
@@ -1512,11 +1723,81 @@ function sortSourceGroupSuggestions(groupName, suggestions) {
   })
 }
 
+function getNotificationRoutingDiagnostics(originalSuggestions, routedEntries) {
+  const sourceCategoryCounts = originalSuggestions.reduce((counts, suggestion) => {
+    const key = [
+      String(suggestion.source ?? 'Unknown').slice(0, 28),
+      String(suggestion.category ?? getCategoryTag(suggestion) ?? 'Unknown').slice(0, 28),
+    ].join(' / ')
+    counts[key] = (counts[key] ?? 0) + 1
+    return counts
+  }, {})
+  const finalCounts = routedEntries.reduce((counts, entry) => {
+    counts[entry.route.section] = (counts[entry.route.section] ?? 0) + 1
+    return counts
+  }, {})
+  const activeEntries = routedEntries
+    .filter((entry) => entry.route.section === 'Active')
+    .sort((left, right) => left.route.rank - right.route.rank)
+  const reviewEntries = routedEntries
+    .filter((entry) => entry.route.section === 'Needs Review')
+    .sort((left, right) => left.route.rank - right.route.rank)
+
+  return {
+    totalBeforeRouting: originalSuggestions.length,
+    sourceCategoryCounts,
+    finalActiveCount: finalCounts.Active ?? 0,
+    finalNeedsReviewCount: finalCounts['Needs Review'] ?? 0,
+    finalContextCount: finalCounts.Context ?? 0,
+    finalHiddenCount: finalCounts.Hidden ?? 0,
+    demotedProjectCount: routedEntries.filter((entry) =>
+      entry.route.demoted && getCategoryTag(entry.suggestion) === 'Project',
+    ).length,
+    todaySchedulePinnedFirst: getExplicitCardKind(activeEntries[0]?.suggestion) === 'today_schedule',
+    lookAheadPinnedFirst: getExplicitCardKind(reviewEntries[0]?.suggestion) === 'lookahead_schedule',
+  }
+}
+
+function maybeLogNotificationRoutingDiagnostics(originalSuggestions, routedEntries) {
+  if (!import.meta.env?.DEV) {
+    return
+  }
+
+  const diagnostics = getNotificationRoutingDiagnostics(originalSuggestions, routedEntries)
+  const diagnosticsKey = JSON.stringify({
+    totalBeforeRouting: diagnostics.totalBeforeRouting,
+    finalActiveCount: diagnostics.finalActiveCount,
+    finalNeedsReviewCount: diagnostics.finalNeedsReviewCount,
+    finalContextCount: diagnostics.finalContextCount,
+    demotedProjectCount: diagnostics.demotedProjectCount,
+    todaySchedulePinnedFirst: diagnostics.todaySchedulePinnedFirst,
+    lookAheadPinnedFirst: diagnostics.lookAheadPinnedFirst,
+  })
+
+  if (diagnosticsKey === lastNotificationRoutingDiagnosticsKey) {
+    return
+  }
+
+  lastNotificationRoutingDiagnosticsKey = diagnosticsKey
+  console.debug('Northline Notification Router v1 diagnostics', diagnostics)
+}
+
 function groupSourceSuggestions(suggestions) {
   const groupMap = new Map()
+  const routedEntries = suggestions.map((suggestion, index) => ({
+    suggestion,
+    index,
+    route: routeNotificationCard(suggestion),
+  }))
 
-  for (const suggestion of suggestions) {
-    const groupName = getSuggestionGroupName(suggestion)
+  maybeLogNotificationRoutingDiagnostics(suggestions, routedEntries)
+
+  for (const { suggestion, route } of routedEntries) {
+    if (route.section === 'Hidden') {
+      continue
+    }
+
+    const groupName = route.section
     const currentGroup = groupMap.get(groupName) ?? {
       name: groupName,
       suggestions: [],
@@ -1528,7 +1809,7 @@ function groupSourceSuggestions(suggestions) {
 
   return Array.from(groupMap.values()).map((group) => ({
     ...group,
-    suggestions: sortSourceGroupSuggestions(group.name, group.suggestions),
+    suggestions: sortSourceGroupSuggestions(group.suggestions),
   })).sort((left, right) => {
     const leftIndex = sourceGroupOrder.indexOf(left.name)
     const rightIndex = sourceGroupOrder.indexOf(right.name)
@@ -2055,7 +2336,7 @@ function SuggestionCard({
   const MoreIcon = commonIconMap.more
   const SourceIcon = commonIconMap.source
   const isAiInsight = isAiInsightCard(suggestion)
-  const template = isAiInsight ? null : getNotificationTemplate(suggestion)
+  const template = isAiInsight ? null : getRoutedNotificationTemplate(suggestion)
   const CategoryIcon = template?.icon || getSuggestionIcon(suggestion)
   const sourceUrl = getCardSourceUrl(suggestion)
   const showStartFocus = expanded && canStartFocusFromCard(suggestion)

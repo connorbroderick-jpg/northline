@@ -2160,6 +2160,30 @@ function getLookaheadDetailLines(scheduleContext) {
   return [...dayLines, ...adminLines].slice(0, 8)
 }
 
+function getFocusUseTitle(value, maxLength = 38) {
+  return cleanText(value, maxLength)
+    .replace(/^(project|assignment|review|exam|quiz)\s*:\s*/i, '')
+    .trim()
+}
+
+function getFocusBlockUseLabel(scheduleContext) {
+  const deadlines = scheduleContext.today.deadlines ?? []
+  const exams = scheduleContext.today.exams ?? []
+  const assignment = deadlines.find((item) => item.type === 'assignment') ?? deadlines[0]
+  const exam = exams.find((item) => item.daysUntilExam === 0) ?? exams.find((item) => item.daysUntilExam === 1) ?? exams[0]
+  const parts = []
+
+  if (assignment?.title) {
+    parts.push(`${getFocusUseTitle(assignment.title)} first`)
+  }
+
+  if (exam?.title) {
+    parts.push(`${getFocusUseTitle(exam.title)} review next`)
+  }
+
+  return parts.slice(0, 2).join(', ') || 'choose one focused task'
+}
+
 function buildCalendarSourceWarningCard(snapshot, now, options = {}) {
   const createdAt = new Date().toISOString()
   const sourceStatus = getSourceStatus(snapshot.status, 'Live read-only sync')
@@ -2409,6 +2433,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     todaySchedule.openBlocks.find((block) => block.status === 'upcoming') ??
     todaySchedule.openBlocks[0] ??
     null
+  const focusUseLabel = getFocusBlockUseLabel(scheduleContext)
   const suggestedBlocks = todaySchedule.openBlocks
     .slice(0, 4)
     .map(formatOpenBlockSummary)
@@ -2511,7 +2536,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
         {
           title: 'Suggested action',
           items: [
-            candidateBlock.recommendedUse,
+            focusUseLabel,
             candidateBlock.overlapsMeal ? 'Meal overlap: keep this lighter or split it.' : '',
             !candidateBlock.isBeforeSleepCutoff ? 'Past sleep cutoff: use a shorter pass or reschedule.' : '',
           ].filter(Boolean),
@@ -2545,6 +2570,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       sourcePayload: {
         scheduleKind: 'candidate-block',
         scheduleCandidateBlock: candidateBlock,
+        scheduleFocusUse: focusUseLabel,
       },
     }))
   }
