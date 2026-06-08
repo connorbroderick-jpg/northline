@@ -63,11 +63,11 @@ const AI_BRIEFING_V2_LABELS = {
 }
 const AI_BRIEFING_V2_CARD_ORDER = [
   'plan',
-  'focus',
   'schedule',
+  'focus',
   'risk',
-  'review',
   'conflict',
+  'review',
   'progress',
   'workout',
   'recovery',

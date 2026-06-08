@@ -132,10 +132,13 @@ const SOURCE_CACHE_KEYS = {
 }
 const requiredBriefingCardOrder = [
   'plan',
-  'focus',
   'schedule',
+  'focus',
   'risk',
   'conflict',
+  'review',
+  'lookahead',
+  'lookahead_schedule',
   'progress',
   'recovery',
   'food',
@@ -350,8 +353,8 @@ function sortBriefingInsightCards(cards) {
       return leftGroupRank - rightGroupRank
     }
 
-    const leftTypeRank = requiredBriefingCardOrder.indexOf(left.cardType)
-    const rightTypeRank = requiredBriefingCardOrder.indexOf(right.cardType)
+    const leftTypeRank = requiredBriefingCardOrder.indexOf(normalizeInsightCardType(left))
+    const rightTypeRank = requiredBriefingCardOrder.indexOf(normalizeInsightCardType(right))
     const safeLeftTypeRank =
       leftTypeRank === -1 ? requiredBriefingCardOrder.length : leftTypeRank
     const safeRightTypeRank =
@@ -405,6 +408,15 @@ function sortAllSuggestions(suggestions) {
 
     return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
   })
+}
+
+function getSuppressedSourceCardIds(cards) {
+  return new Set(
+    cards
+      .flatMap((card) => card.sourcePayload?.suppressedCardIds ?? [])
+      .map((id) => String(id ?? '').trim())
+      .filter(Boolean),
+  )
 }
 
 function getLatestIsoTimestamp(timestamps) {
@@ -896,6 +908,13 @@ function normalizeInsightCardType(card) {
 
   if (rawType === 'daily_schedule' || title.includes('daily schedule') || decisionLabel === 'daily plan') {
     return 'daily_schedule'
+  }
+
+  if (
+    (rawType === 'schedule' || rawType === 'lookahead' || rawType === 'lookahead_schedule') &&
+    /\b(look ahead|lookahead|next 7 days|week)\b/i.test(title)
+  ) {
+    return 'lookahead'
   }
 
   if (rawType === 'week_shape' || title.includes('week shape')) {
@@ -2934,12 +2953,16 @@ function App() {
   ])
 
   const sourceEvidenceSuggestions = useMemo(() => {
+    const suppressedSourceCardIds = getSuppressedSourceCardIds(googleCalendarSuggestions)
+    const visibleGoogleSheetsSuggestions = googleSheetsSuggestions.filter(
+      (suggestion) => !suppressedSourceCardIds.has(suggestion.id),
+    )
     const liveSourceCards = [
       ...todoistSuggestions,
       ...googleCalendarSuggestions,
       ...brownEventsSuggestions,
       ...brownDiningSuggestions,
-      ...googleSheetsSuggestions,
+      ...visibleGoogleSheetsSuggestions,
       ...dataIssueSuggestions,
       ...weatherSuggestions,
       ...whoopSuggestions,
@@ -2947,7 +2970,9 @@ function App() {
     const liveSourceIds = new Set(liveSourceCards.map((suggestion) => suggestion.id))
     const availableSuggestions = [
       ...liveSourceCards,
-      ...restoredSourceCards.filter((card) => !liveSourceIds.has(card.id)),
+      ...restoredSourceCards.filter(
+        (card) => !liveSourceIds.has(card.id) && !suppressedSourceCardIds.has(card.id),
+      ),
     ].filter((suggestion) => !dismissedSourceIds.includes(suggestion.id))
 
     return sortAllSuggestions(availableSuggestions)

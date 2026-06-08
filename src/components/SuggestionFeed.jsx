@@ -78,12 +78,80 @@ const allowedCategories = new Set([
   'Task',
 ])
 
+function normalizeCardKind(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+
+function getExplicitCardKind(suggestion) {
+  const cardType = normalizeCardKind(suggestion.cardType)
+
+  if (cardType === 'daily_schedule' || cardType === 'today_schedule') {
+    return 'today_schedule'
+  }
+
+  if (cardType === 'lookahead' || cardType === 'lookahead_schedule') {
+    return 'lookahead_schedule'
+  }
+
+  if (cardType === 'best_block' || cardType === 'work_schedule_plan' || cardType === 'focus_block') {
+    return 'focus_block'
+  }
+
+  if (cardType === 'exam_conflict' || cardType === 'travel_conflict') {
+    return cardType
+  }
+
+  if (cardType === 'schedule' && !isDailyAiBriefingV2Card(suggestion)) {
+    return 'focus_block'
+  }
+
+  const scheduleKind = normalizeCardKind(suggestion.sourcePayload?.scheduleKind)
+
+  if (scheduleKind === 'today') {
+    return 'today_schedule'
+  }
+
+  if (scheduleKind === 'candidate_block') {
+    return 'focus_block'
+  }
+
+  if (scheduleKind === 'lookahead') {
+    return 'lookahead_schedule'
+  }
+
+  if (scheduleKind === 'travel_warning') {
+    return 'travel_conflict'
+  }
+
+  if (scheduleKind === 'exam_conflict') {
+    return 'exam_conflict'
+  }
+
+  if (scheduleKind === 'exam_lookahead') {
+    return 'exam'
+  }
+
+  return ''
+}
+
 function getCategoryTag(suggestion) {
+  const explicitKind = getExplicitCardKind(suggestion)
   const searchText = getSuggestionSearchText(suggestion)
   const title = String(suggestion.title ?? '')
   const category = String(suggestion.category ?? '')
   const metadataGroup = String(suggestion.sourceMetadata?.groupName ?? '')
   const source = String(suggestion.source ?? '').toLowerCase()
+
+  if (['today_schedule', 'lookahead_schedule', 'focus_block', 'travel_conflict'].includes(explicitKind)) {
+    return 'Schedule'
+  }
+
+  if (explicitKind === 'exam_conflict' || explicitKind === 'exam') {
+    return 'Exam'
+  }
 
   if (searchText.includes('sync failed') || searchText.includes('failed to load') || searchText.includes('assignments did not load')) {
     return 'Data'
@@ -165,6 +233,15 @@ function getDailyAiBriefingV2Tag(suggestion) {
     ignore: 'Ignore',
     conflict: 'Conflict',
     cleanup: 'Cleanup',
+    lookahead: 'Look Ahead',
+    lookahead_schedule: 'Look Ahead',
+  }
+
+  if (
+    normalizedType === 'schedule' &&
+    /\b(look ahead|lookahead|next 7 days|week)\b/i.test(String(suggestion.title ?? ''))
+  ) {
+    return 'Look Ahead'
   }
 
   return labels[normalizedType] || 'Plan'
@@ -179,10 +256,27 @@ function isTimeBoundSuggestion(suggestion) {
 }
 
 function getStatusTag(suggestion) {
+  const explicitKind = getExplicitCardKind(suggestion)
   const searchText = getSuggestionSearchText(suggestion)
   const dueDateLabel = formatDueDate(suggestion.dueDate)
   const categoryTag = getCategoryTag(suggestion)
   const decisionLabel = String(suggestion.decisionLabel ?? '')
+
+  if (explicitKind === 'today_schedule') {
+    return 'Schedule'
+  }
+
+  if (explicitKind === 'lookahead_schedule') {
+    return 'Look Ahead'
+  }
+
+  if (explicitKind === 'focus_block') {
+    return 'Focus Block'
+  }
+
+  if (explicitKind === 'travel_conflict' || explicitKind === 'exam_conflict') {
+    return 'Conflict'
+  }
 
   if (['Today', 'Tomorrow', 'Upcoming', 'Needs Review'].includes(decisionLabel)) {
     return decisionLabel
@@ -238,6 +332,28 @@ function getStatusTag(suggestion) {
 function getSuggestionTags(suggestion) {
   if (isDailyAiBriefingV2Card(suggestion)) {
     return [getDailyAiBriefingV2Tag(suggestion)]
+  }
+
+  const explicitKind = getExplicitCardKind(suggestion)
+
+  if (explicitKind === 'today_schedule') {
+    return ['Schedule', 'Today']
+  }
+
+  if (explicitKind === 'lookahead_schedule') {
+    return ['Look Ahead', 'Week']
+  }
+
+  if (explicitKind === 'focus_block') {
+    return ['Focus Block', 'Schedule']
+  }
+
+  if (explicitKind === 'travel_conflict') {
+    return ['Conflict', 'Schedule']
+  }
+
+  if (explicitKind === 'exam_conflict') {
+    return ['Conflict', 'Exam']
   }
 
   return [getStatusTag(suggestion), getCategoryTag(suggestion)]
@@ -869,9 +985,33 @@ function getProjectTemplate(suggestion, base) {
   const daysUntilDeadline =
     typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDaysFromToday(suggestion.dueDate)
   const isOverdue = daysUntilDeadline !== null && daysUntilDeadline < 0
+  const hasSoonDeadline = daysUntilDeadline !== null && daysUntilDeadline <= 7
   const isStale = searchText.includes('stale')
   const isPriority = Number.isFinite(priority) && priority >= 3
-  const stateTag = isOverdue ? 'Overdue' : isStale ? 'Stale' : isPriority ? 'Priority' : normalizedWeeklyMinimum || nextStep ? 'Current' : 'Maintenance'
+  const isPinned = Boolean(payload.pinned) || searchText.includes('pinned')
+  const isTodayFocus = Boolean(
+    payload.todayFocus ||
+      payload.currentMainProject ||
+      payload.recommendedToday ||
+      payload.selectedForCurrentBlock ||
+      searchText.includes("today's focus") ||
+      searchText.includes('current main project') ||
+      searchText.includes('selected for current block'),
+  )
+  const shouldPromoteProject = isOverdue || hasSoonDeadline || isPinned || isTodayFocus
+  const stateTag = isOverdue
+    ? 'Overdue'
+    : isTodayFocus || isPinned
+      ? 'Current'
+      : hasSoonDeadline
+        ? 'Upcoming'
+        : isStale
+          ? 'Stale'
+          : isPriority
+            ? 'Priority'
+            : normalizedWeeklyMinimum || nextStep
+              ? 'Maintenance'
+              : 'Maintenance'
   const overdueLabel = isOverdue ? `${Math.abs(daysUntilDeadline)} day${Math.abs(daysUntilDeadline) === 1 ? '' : 's'} overdue` : ''
   const subtitle = isOverdue && nextStep
     ? joinDisplayParts([overdueLabel, `Next: ${nextStep}`])
@@ -887,8 +1027,10 @@ function getProjectTemplate(suggestion, base) {
     status: 'In progress.',
     lastStep: cleanDisplayText(payload.lastWork || getEvidenceValue(suggestion, 'Last work') || payload.status || getEvidenceValue(suggestion, 'Status')) || 'No recent work recorded.',
     nextStep: nextStep || 'Choose the next concrete task.',
-    whyShown: 'Active project with priority, overdue status, weekly goal, or clear next step.',
-    section: stateTag === 'Stale' ? 'Needs Review' : stateTag === 'Maintenance' ? 'Context' : 'Active',
+    whyShown: shouldPromoteProject
+      ? 'Project is pinned, selected for today, overdue, or has a deadline within 7 days.'
+      : 'Ongoing project context; not promoted above schedule, exams, or due work.',
+    section: isStale && !shouldPromoteProject ? 'Needs Review' : shouldPromoteProject ? 'Active' : 'Context',
   }
 }
 
@@ -1001,22 +1143,32 @@ function getScheduleTemplate(suggestion, base) {
     : block
       ? getAiScheduleSubtitle(suggestion, new Date())
       : ''
-  const payloadKind = suggestion.sourcePayload?.scheduleKind
+  const explicitKind = getExplicitCardKind(suggestion)
   const searchText = getSuggestionSearchText(suggestion)
-  const isMeal = payloadKind === 'meal' || searchText.includes('meal window') || searchText.includes('lunch window') || searchText.includes('dinner window')
-  const isLookahead = payloadKind === 'lookahead' || String(suggestion.title ?? '').toLowerCase().includes('next 7 days')
-  const isTravel = payloadKind === 'travel-warning' || String(suggestion.title ?? '').toLowerCase().includes('tight move between events')
+  const isTodaySchedule = explicitKind === 'today_schedule'
+  const isFocusBlock = explicitKind === 'focus_block'
+  const isMeal = explicitKind === 'meal' || searchText.includes('meal window') || searchText.includes('lunch window') || searchText.includes('dinner window')
+  const isLookahead = explicitKind === 'lookahead_schedule' || String(suggestion.title ?? '').toLowerCase().includes('next 7 days')
+  const isTravel = explicitKind === 'travel_conflict' || String(suggestion.title ?? '').toLowerCase().includes('tight move between events')
   const subtitle = liveSubtitle || timeLabel || suggestion.summary || (suggestion.estimatedTime ? `${suggestion.estimatedTime} available today` : 'Open time available today')
+  const visibleTags = isTodaySchedule
+    ? ['Schedule', 'Today']
+    : isLookahead
+      ? ['Look Ahead', 'Week']
+      : isTravel
+        ? ['Conflict', 'Schedule']
+        : isMeal
+          ? ['Meal', 'Schedule']
+          : ['Focus Block', 'Schedule']
 
   return {
     ...base,
-    visibleTags: [
-      isTravel ? 'Travel' : isMeal ? 'Meal' : isLookahead ? 'Look Ahead' : 'Focus Block',
-      isTravel ? 'Conflict' : 'Schedule',
-    ],
+    visibleTags,
     title: cleanDisplayTitle(suggestion),
     subtitle: cleanDisplayText(subtitle),
-    status: isMeal
+    status: isTodaySchedule
+      ? "Today's schedule is summarized."
+      : isMeal
       ? 'Meal window is protected.'
       : isTravel
         ? 'Travel buffer may be too tight.'
@@ -1026,21 +1178,25 @@ function getScheduleTemplate(suggestion, base) {
     lastStep: block
       ? `${block.localRange || timeLabel} is open.`
       : 'Calendar checked successfully.',
-    nextStep: isMeal
+    nextStep: isTodaySchedule
+      ? 'Use the next usable block for the highest real priority.'
+      : isMeal
       ? 'Keep this flexible.'
       : isTravel
         ? 'Check whether the locations are actually the same.'
         : isLookahead
           ? 'Use heavy days to protect review and lighter days for optional items.'
           : 'Use this block for one concrete priority.',
-    whyShown: isMeal
+    whyShown: isTodaySchedule
+      ? "Calendar events and open blocks determine today's plan."
+      : isMeal
       ? 'Meal protection keeps schedule blocks realistic.'
       : isTravel
         ? 'Calendar locations need a simple movement buffer.'
         : isLookahead
           ? 'Week shape changes what today should protect.'
           : 'Calendar has usable open time today.',
-    section: isLookahead || isMeal ? 'Context' : 'Active',
+    section: isLookahead || isTravel ? 'Needs Review' : isMeal ? 'Context' : isFocusBlock || isTodaySchedule ? 'Active' : 'Active',
   }
 }
 
@@ -1117,7 +1273,7 @@ function getTodoistTemplate(suggestion, base) {
 }
 
 function getExamTemplate(suggestion, base) {
-  const stateTag = ['Today', 'Tomorrow', 'Upcoming', 'Needs Review'].includes(getStatusTag(suggestion))
+  const stateTag = ['Today', 'Tomorrow', 'Upcoming', 'Needs Review', 'Conflict'].includes(getStatusTag(suggestion))
     ? getStatusTag(suggestion)
     : 'Upcoming'
   const payload = suggestion.sourcePayload ?? {}
@@ -1138,7 +1294,7 @@ function getExamTemplate(suggestion, base) {
     lastStep: lastStepItem || 'No study detail recorded.',
     nextStep: nextStepItem || base.nextStep,
     whyShown: whyShownItem || 'Exam timing, priority, or missing data.',
-    section: stateTag === 'Needs Review'
+    section: stateTag === 'Needs Review' || stateTag === 'Conflict'
       ? 'Needs Review'
       : ['Today', 'Tomorrow'].includes(stateTag) || payload.highPriorityWithin7
         ? 'Active'
@@ -1255,6 +1411,107 @@ function getSuggestionGroupName(suggestion) {
   return 'Context'
 }
 
+function getSourceCardSectionPriority(suggestion, sectionName) {
+  const explicitKind = getExplicitCardKind(suggestion)
+  const categoryTag = getCategoryTag(suggestion)
+  const statusTag = getStatusTag(suggestion)
+
+  if (sectionName === 'Active') {
+    if (explicitKind === 'today_schedule') {
+      return 0
+    }
+
+    if (explicitKind === 'focus_block') {
+      return 10
+    }
+
+    if (categoryTag === 'Exam' && statusTag === 'Today') {
+      return 20
+    }
+
+    if (categoryTag === 'Exam' && statusTag === 'Tomorrow') {
+      return 30
+    }
+
+    if (categoryTag === 'Assignment' && ['Overdue', 'Today', 'Tomorrow'].includes(statusTag)) {
+      return 40
+    }
+
+    if (categoryTag === 'Data') {
+      return 50
+    }
+
+    if (categoryTag === 'Project') {
+      return 70
+    }
+
+    return 90
+  }
+
+  if (sectionName === 'Needs Review') {
+    if (explicitKind === 'lookahead_schedule') {
+      return 0
+    }
+
+    if (explicitKind === 'exam_conflict' || explicitKind === 'travel_conflict' || statusTag === 'Conflict') {
+      return 10
+    }
+
+    if (categoryTag === 'Data' || statusTag === 'Issue') {
+      return 20
+    }
+
+    if (['Waiting', 'Stale', 'Blocked', 'Submitted'].includes(statusTag)) {
+      return 40
+    }
+
+    return 80
+  }
+
+  if (sectionName === 'Context') {
+    if (categoryTag === 'Event') {
+      return 20
+    }
+
+    if (categoryTag === 'Dining') {
+      return 30
+    }
+
+    if (categoryTag === 'Weather') {
+      return 40
+    }
+
+    if (categoryTag === 'Health') {
+      return 50
+    }
+
+    if (categoryTag === 'Project') {
+      return 70
+    }
+  }
+
+  return 100
+}
+
+function sortSourceGroupSuggestions(groupName, suggestions) {
+  return [...suggestions].sort((left, right) => {
+    const priorityDifference =
+      getSourceCardSectionPriority(left, groupName) - getSourceCardSectionPriority(right, groupName)
+
+    if (priorityDifference !== 0) {
+      return priorityDifference
+    }
+
+    const urgencyDifference = getSafeUrgency(right.urgency) - getSafeUrgency(left.urgency)
+
+    if (urgencyDifference !== 0) {
+      return urgencyDifference
+    }
+
+    return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
+  })
+}
+
 function groupSourceSuggestions(suggestions) {
   const groupMap = new Map()
 
@@ -1269,7 +1526,10 @@ function groupSourceSuggestions(suggestions) {
     groupMap.set(groupName, currentGroup)
   }
 
-  return Array.from(groupMap.values()).sort((left, right) => {
+  return Array.from(groupMap.values()).map((group) => ({
+    ...group,
+    suggestions: sortSourceGroupSuggestions(group.name, group.suggestions),
+  })).sort((left, right) => {
     const leftIndex = sourceGroupOrder.indexOf(left.name)
     const rightIndex = sourceGroupOrder.indexOf(right.name)
     const safeLeftIndex = leftIndex === -1 ? sourceGroupOrder.length : leftIndex

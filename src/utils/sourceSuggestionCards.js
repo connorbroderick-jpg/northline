@@ -884,6 +884,7 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
 
       return buildCard({
         id: `sheets-exam-${exam.id}`,
+        cardType: 'exam',
         category: 'Exam',
         decisionLabel: timingLabel,
         tone: 'Exam',
@@ -924,6 +925,8 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
           options: metadataOptions,
         }, now),
         sourcePayload: {
+          sheetExamId: exam.id,
+          title,
           dateOnly: exam.date,
           course: exam.course,
           location: exam.locationLabel,
@@ -956,6 +959,7 @@ function buildDetailText(sections) {
 
 function buildCard({
   id,
+  cardType = null,
   category,
   tone,
   urgency,
@@ -1004,6 +1008,7 @@ function buildCard({
 
   return {
     id,
+    cardType,
     category,
     decisionLabel,
     tone,
@@ -2198,6 +2203,177 @@ function buildCalendarSourceWarningCard(snapshot, now, options = {}) {
   })
 }
 
+function normalizeExamMatchText(value) {
+  return cleanText(value, 140)
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\b(exam|quiz|test|midterm|final|assessment)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function getExamDateKey(value) {
+  const date = parseLocalDate(value)
+  return date ? formatLocalDateOnly(date) : ''
+}
+
+function getRelativeDateSourceLabel(dateKey, now) {
+  const date = parseLocalDate(dateKey)
+  const days = date ? getDaysUntil(date, now) : null
+
+  if (days === 0) {
+    return 'today'
+  }
+
+  if (days === 1) {
+    return 'tomorrow'
+  }
+
+  if (days === -1) {
+    return 'yesterday'
+  }
+
+  return date ? formatDate(date) : 'unknown date'
+}
+
+function getExamTokenOverlap(left, right) {
+  const leftTokens = new Set(normalizeExamMatchText(left).split(' ').filter((token) => token.length > 2))
+  const rightTokens = normalizeExamMatchText(right).split(' ').filter((token) => token.length > 2)
+
+  return rightTokens.filter((token) => leftTokens.has(token)).length
+}
+
+function isCalendarEventExamLike(event) {
+  return /\b(exam|quiz|test|midterm|final|assessment)\b/i.test(`${event?.title ?? ''} ${event?.location ?? ''}`)
+}
+
+function isSimilarCalendarAndSheetExam(event, exam) {
+  const eventText = normalizeExamMatchText([event.title, event.location].filter(Boolean).join(' '))
+  const sheetTitle = normalizeExamMatchText(exam.title || exam.exam || exam.name)
+  const courseText = normalizeExamMatchText(exam.course)
+
+  if (!eventText) {
+    return false
+  }
+
+  if (sheetTitle && (eventText.includes(sheetTitle) || sheetTitle.includes(eventText))) {
+    return true
+  }
+
+  if (courseText && eventText.includes(courseText)) {
+    return true
+  }
+
+  return sheetTitle ? getExamTokenOverlap(eventText, sheetTitle) >= 2 : false
+}
+
+function buildExamConflictCards({ scheduleContext, sheetsTabs, sourceStatus, metadataOptions, calendarSourceUrl, snapshot, now, createdAt }) {
+  const sheetExams = (Array.isArray(sheetsTabs?.exams) ? sheetsTabs.exams : [])
+    .filter((exam) => exam?.title || exam?.exam || exam?.name)
+    .map((exam) => ({
+      ...exam,
+      title: cleanText(exam.title || exam.exam || exam.name, 80),
+      dateKey: getExamDateKey(exam.date || exam.dueDate),
+    }))
+    .filter((exam) => exam.dateKey)
+  const calendarExamEvents = [
+    ...(scheduleContext.today.fixedEvents ?? []),
+    ...(scheduleContext.lookahead.days ?? []).flatMap((day) => day.calendarEvents ?? []),
+  ]
+    .filter(isCalendarEventExamLike)
+  const conflicts = []
+  const seenKeys = new Set()
+
+  for (const event of calendarExamEvents) {
+    const eventDateKey = getExamDateKey(event.start)
+
+    if (!eventDateKey) {
+      continue
+    }
+
+    const sheetExam = sheetExams.find((exam) =>
+      exam.dateKey !== eventDateKey && isSimilarCalendarAndSheetExam(event, exam),
+    )
+
+    if (!sheetExam) {
+      continue
+    }
+
+    const conflictKey = `${event.id || event.title}:${sheetExam.id || sheetExam.title}:${eventDateKey}:${sheetExam.dateKey}`
+
+    if (seenKeys.has(conflictKey)) {
+      continue
+    }
+
+    seenKeys.add(conflictKey)
+    conflicts.push({ event, sheetExam, eventDateKey, sheetDateKey: sheetExam.dateKey, conflictKey })
+  }
+
+  return conflicts.slice(0, 2).map(({ event, sheetExam, eventDateKey, sheetDateKey, conflictKey }) => {
+    const calendarLabel = getRelativeDateSourceLabel(eventDateKey, now)
+    const sheetsLabel = getRelativeDateSourceLabel(sheetDateKey, now)
+    const examTitle = cleanText(sheetExam.title || event.title || 'Exam', 56)
+    const summary = `Calendar says ${calendarLabel} \u00b7 Sheets says ${sheetsLabel}`
+    const inclusionReason =
+      'Included because Calendar and Google Sheets appear to refer to the same exam with different dates.'
+
+    return buildCard({
+      id: `exam-conflict-${conflictKey.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 96)}`,
+      cardType: 'exam_conflict',
+      category: 'Exam',
+      decisionLabel: 'Conflict',
+      tone: 'Exam conflict',
+      urgency: 4,
+      title: `${examTitle} date mismatch`,
+      summary,
+      detailSections: [
+        { title: 'Status', items: [summary] },
+        {
+          title: 'Key details',
+          items: [
+            `Calendar: ${cleanText(event.title, 80)} - ${calendarLabel}${event.startLocal ? ` at ${event.startLocal}` : ''}`,
+            `Sheets: ${examTitle} - ${sheetsLabel}`,
+          ],
+        },
+        { title: 'Suggested action', items: ['Fix one source before treating either date as authoritative.'] },
+        { title: 'Source', items: ['Google Calendar and Google Sheets Exams tab'] },
+      ],
+      actionLabel: 'Resolve exam date',
+      source: 'Google Calendar',
+      sourceStatus,
+      estimatedTime: 'Needs review',
+      dueDate: event.start,
+      createdAt,
+      sourceUrl: calendarSourceUrl,
+      issueKey: `exam-conflict:${conflictKey}`,
+      inclusionReason,
+      evidenceFields: [
+        { label: 'Calendar date', value: calendarLabel },
+        { label: 'Sheets date', value: sheetsLabel },
+      ],
+      sourceMetadata: buildScheduleMetadata({
+        sourceDetail: 'Exam Conflict',
+        groupName: 'Exams',
+        inclusionReason,
+        evidenceFields: [
+          { label: 'Calendar date', value: calendarLabel },
+          { label: 'Sheets date', value: sheetsLabel },
+        ],
+        metadataOptions,
+        calendarSourceUrl,
+        snapshot,
+      }, now),
+      sourcePayload: {
+        scheduleKind: 'exam-conflict',
+        calendarEventId: event.id ?? null,
+        sheetExamId: sheetExam.id ?? null,
+        suppressedCardIds: [`sheets-exam-${sheetExam.id}`],
+      },
+    })
+  })
+}
+
 export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) {
   if (snapshot.status !== 'live') {
     return [buildCalendarSourceWarningCard(snapshot, now, options)]
@@ -2250,6 +2426,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   const cards = [
     buildCard({
       id: `schedule-today-${now.toISOString().slice(0, 10)}`,
+      cardType: 'today_schedule',
       category: 'Calendar',
       tone: 'Schedule',
       urgency: timedEventsToday.length >= 4 || todaySchedule.workloadLevel === 'heavy' ? 3 : 2,
@@ -2307,12 +2484,23 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       },
     }),
   ]
+  const examConflictCards = buildExamConflictCards({
+    scheduleContext,
+    sheetsTabs: options.sheetsTabs ?? {},
+    sourceStatus,
+    metadataOptions,
+    calendarSourceUrl,
+    snapshot,
+    now,
+    createdAt,
+  })
 
   if (candidateBlock) {
     const blockSubtitle = formatOpenBlockSummary(candidateBlock)
 
     cards.push(buildCard({
       id: `schedule-focus-${candidateBlock.id}`,
+      cardType: 'focus_block',
       category: 'Calendar',
       tone: 'Focus Block',
       urgency: !candidateBlock.isBeforeSleepCutoff ? 4 : 3,
@@ -2361,55 +2549,14 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     }))
   }
 
-  const lookaheadExam = todaySchedule.exams.find((exam) => exam.daysUntilExam === 0) ??
-    todaySchedule.exams.find((exam) => exam.daysUntilExam === 1) ??
-    null
-
-  if (lookaheadExam) {
-    cards.push(buildCard({
-      id: `schedule-exam-${lookaheadExam.id}-${now.toISOString().slice(0, 10)}`,
-      category: 'Exam',
-      tone: 'Lookahead',
-      urgency: lookaheadExam.daysUntilExam <= 1 ? 4 : 3,
-      title: lookaheadExam.title,
-      summary: `${lookaheadExam.timing} - review needed`,
-      detailSections: [
-        { title: 'Status', items: [`Exam or quiz is ${lookaheadExam.timing}.`] },
-        { title: 'Suggested action', items: ['Keep review visible after the main assignment status update.'] },
-        { title: 'Source', items: ['Google Sheets Exams plus schedule lookahead.'] },
-      ],
-      actionLabel: 'Protect review',
-      source: 'Google Calendar',
-      sourceStatus,
-      estimatedTime: '45 min review',
-      dueDate: lookaheadExam.date,
-      createdAt,
-      inclusionReason: 'Included because exams today, tomorrow, or soon affect schedule risk.',
-      evidenceFields: [
-        lookaheadExam.course ? { label: 'Course', value: lookaheadExam.course } : null,
-        { label: 'Timing', value: lookaheadExam.timing },
-      ].filter(Boolean),
-      sourceMetadata: buildScheduleMetadata({
-        sourceDetail: 'Lookahead',
-        groupName: 'Exams',
-        inclusionReason: 'Included because exams today, tomorrow, or soon affect schedule risk.',
-        evidenceFields: [{ label: 'Timing', value: lookaheadExam.timing }],
-        metadataOptions,
-        calendarSourceUrl,
-        snapshot,
-      }, now),
-      sourcePayload: {
-        scheduleKind: 'exam-lookahead',
-        course: lookaheadExam.course,
-      },
-    }))
-  }
+  cards.push(...examConflictCards)
 
   const travelWarning = todaySchedule.travelWarnings[0]
 
   if (travelWarning) {
     cards.push(buildCard({
       id: `schedule-travel-${travelWarning.id}`,
+      cardType: 'travel_conflict',
       category: 'Calendar',
       tone: 'Travel',
       urgency: 4,
@@ -2451,6 +2598,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
 
   cards.push(buildCard({
     id: `schedule-lookahead-${now.toISOString().slice(0, 10)}`,
+    cardType: 'lookahead_schedule',
     category: 'Calendar',
     tone: 'Look Ahead',
     urgency: lookahead.days.some((day) => day.workloadLevel === 'heavy') ? 3 : 2,
