@@ -6,6 +6,7 @@ import { getTodoistTasksSnapshot } from './todoistTasks.js'
 import { getWhoopConfiguration, getWhoopSnapshot } from './whoop.js'
 
 const MAX_SAMPLE_COUNT = 5
+const DAY_IN_MS = 24 * 60 * 60 * 1000
 const SOURCE_STALE_MS = 6 * 60 * 60 * 1000
 const WHOOP_STALE_MS = 24 * 60 * 60 * 1000
 const WEATHER_STALE_MS = 2 * 60 * 60 * 1000
@@ -40,7 +41,7 @@ const EXPECTED_SHEET_TABS = [
     titleKey: 'project',
     dateKeys: ['deadline', 'lastWork'],
     statusKeys: ['status'],
-    sampleKeys: ['project', 'category', 'status', 'deadline', 'priority', 'nextStep'],
+    sampleKeys: ['project', 'category', 'status', 'deadline', 'lastWork', 'priority', 'nextStep'],
   },
   {
     key: 'applications',
@@ -221,6 +222,42 @@ function parseDate(value) {
   return Number.isNaN(parsedDate.getTime()) ? null : parsedDate
 }
 
+function parseLocalDate(value) {
+  if (!value) {
+    return null
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value
+  }
+
+  const normalizedValue = String(value).trim()
+  const isoDateParts = normalizedValue.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/)
+
+  if (isoDateParts) {
+    const date = new Date(
+      Number(isoDateParts[1]),
+      Number(isoDateParts[2]) - 1,
+      Number(isoDateParts[3]),
+    )
+
+    return Number.isNaN(date.getTime()) ? null : date
+  }
+
+  const slashParts = normalizedValue.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)?$/i)
+
+  if (slashParts) {
+    const year = slashParts[3].length === 2 ? Number(`20${slashParts[3]}`) : Number(slashParts[3])
+    const date = new Date(year, Number(slashParts[1]) - 1, Number(slashParts[2]))
+
+    return Number.isNaN(date.getTime()) ? null : date
+  }
+
+  const parsedDate = new Date(normalizedValue)
+
+  return Number.isNaN(parsedDate.getTime()) ? null : parsedDate
+}
+
 function startOfLocalDay(date = new Date()) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate())
 }
@@ -232,7 +269,7 @@ function addDays(date, days) {
 }
 
 function getLocalDateKey(value) {
-  const date = parseDate(value)
+  const date = parseLocalDate(value)
 
   if (!date) {
     return ''
@@ -259,7 +296,7 @@ function formatLocalTime(value) {
 }
 
 function isSameLocalDay(value, referenceDate = new Date()) {
-  const date = parseDate(value)
+  const date = parseLocalDate(value)
 
   return Boolean(date && startOfLocalDay(date).getTime() === startOfLocalDay(referenceDate).getTime())
 }
@@ -434,9 +471,27 @@ function normalizeValueForDiagnostic(value) {
   return sanitizeText(value, 120)
 }
 
+function isUnusableActionValue(value) {
+  const normalizedValue = String(value ?? '').trim().toLowerCase()
+
+  return !normalizedValue || ['-', 'n/a', 'na', 'none', 'null', 'todo', 'tbd', 'unknown'].includes(normalizedValue)
+}
+
+function getDiagnosticCellValue(row, key) {
+  if (key === 'nextStep' || key === 'nextAction') {
+    return isUnusableActionValue(row[key]) ? 'Clarify next action' : row[key]
+  }
+
+  if (key === 'lastWork') {
+    return parseLocalDate(row[key]) ? row[key] : 'No recent update'
+  }
+
+  return row[key]
+}
+
 function buildSheetSample(row, definition) {
   return definition.sampleKeys.reduce((sample, key) => {
-    const value = normalizeValueForDiagnostic(row[key])
+    const value = normalizeValueForDiagnostic(getDiagnosticCellValue(row, key))
 
     if (value !== '') {
       sample[key] = value
@@ -509,8 +564,9 @@ function buildSheetsDiagnostic(result, warnings) {
       for (const dateKey of definition.dateKeys) {
         const value = row[dateKey]
 
-        if (value && !parseDate(value)) {
-          appendWarning(warnings, `Google Sheets ${definition.key}: row "${title || row.rowNumber || '?'}" has malformed ${dateKey}.`)
+        if (value && !parseLocalDate(value)) {
+          const fallbackNote = dateKey === 'lastWork' ? '; using No recent update' : ''
+          appendWarning(warnings, `Google Sheets ${definition.key}: row "${title || row.rowNumber || '?'}" has malformed ${dateKey}${fallbackNote}.`)
         }
       }
     }
@@ -573,6 +629,49 @@ function isWaitingOrFollowUpTask(task) {
   return /\b(waiting|follow[-\s]?up|blocked|waiting on)\b/.test(searchText)
 }
 
+function getTodoistDueDate(task) {
+  return task.dueDate || task.due?.date || task.due?.datetime || null
+}
+
+function getTodoistDateState(task, now = new Date()) {
+  const dueDate = getTodoistDueDate(task)
+  const parsedDueDate = parseLocalDate(dueDate)
+
+  if (!dueDate || !parsedDueDate) {
+    return {
+      dueDate: dueDate ?? null,
+      isToday: false,
+      dueToday: false,
+      overdue: false,
+      upcoming: false,
+      malformedDueDate: Boolean(dueDate),
+    }
+  }
+
+  const todayStart = startOfLocalDay(now)
+  const dueStart = startOfLocalDay(parsedDueDate)
+  const dayDelta = Math.round((dueStart.getTime() - todayStart.getTime()) / DAY_IN_MS)
+
+  return {
+    dueDate,
+    isToday: dayDelta === 0,
+    dueToday: dayDelta === 0,
+    overdue: dayDelta < 0,
+    upcoming: dayDelta > 0,
+    malformedDueDate: false,
+  }
+}
+
+function hasActionableTodoistLabels(task) {
+  return normalizeLabelsForDiagnostic(task).some((label) =>
+    /\b(waiting|wait|follow[-\s]?up|blocked|quick|today|next|action|call|email)\b/i.test(label),
+  )
+}
+
+function normalizeLabelsForDiagnostic(task) {
+  return Array.isArray(task.labels) ? task.labels.map((label) => sanitizeText(label, 80)).filter(Boolean) : []
+}
+
 function buildTodoistDiagnostic(result, warnings, now = new Date()) {
   const snapshot = result.snapshot ?? {}
   const mode = result.mode
@@ -588,12 +687,30 @@ function buildTodoistDiagnostic(result, warnings, now = new Date()) {
     appendWarning(warnings, 'Todoist: live snapshot returned zero active tasks; verify if that is expected.')
   }
 
-  for (const task of tasks.slice(0, 20)) {
+  const enrichedTasks = tasks.map((task) => {
+    const dateState = getTodoistDateState(task, now)
+    const waitingOrFollowUp = isWaitingOrFollowUpTask(task)
+    const isActionable =
+      dateState.dueToday ||
+      dateState.overdue ||
+      dateState.upcoming ||
+      waitingOrFollowUp ||
+      hasActionableTodoistLabels(task)
+
+    return {
+      ...task,
+      diagnosticDateState: dateState,
+      diagnosticWaitingOrFollowUp: waitingOrFollowUp,
+      diagnosticIsActionable: isActionable,
+    }
+  })
+
+  for (const task of enrichedTasks.slice(0, 20)) {
     if (!task.content) {
       appendWarning(warnings, 'Todoist: a task is missing a title/content field.')
     }
 
-    if (task.dueDate && !parseDate(task.dueDate)) {
+    if (task.diagnosticDateState.malformedDueDate) {
       appendWarning(warnings, `Todoist: task "${sanitizeText(task.content || 'untitled', 80)}" has malformed due date/time.`)
     }
   }
@@ -606,16 +723,23 @@ function buildTodoistDiagnostic(result, warnings, now = new Date()) {
     fetchSucceeded: mode === 'live',
     syncedAt: snapshot.syncedAt ?? null,
     message: sanitizeText(result.error || snapshot.message || '', 220),
-    totalTaskCount: tasks.length,
-    dueTodayCount: tasks.filter((task) => task.dueDate && isSameLocalDay(task.dueDate, now)).length,
-    overdueCount: tasks.filter((task) => task.isOverdue).length,
-    waitingFollowUpCount: tasks.filter(isWaitingOrFollowUpTask).length,
+    totalTaskCount: enrichedTasks.length,
+    dueTodayCount: enrichedTasks.filter((task) => task.diagnosticDateState.dueToday).length,
+    overdueCount: enrichedTasks.filter((task) => task.diagnosticDateState.overdue).length,
+    upcomingCount: enrichedTasks.filter((task) => task.diagnosticDateState.upcoming).length,
+    waitingFollowUpCount: enrichedTasks.filter((task) => task.diagnosticWaitingOrFollowUp).length,
+    actionableCount: enrichedTasks.filter((task) => task.diagnosticIsActionable).length,
     projectNames,
     labels,
-    samples: tasks.slice(0, MAX_SAMPLE_COUNT).map((task) => ({
+    samples: enrichedTasks.slice(0, MAX_SAMPLE_COUNT).map((task) => ({
       title: sanitizeText(task.content || 'Untitled task', 120),
-      due: task.dueDate ?? null,
-      labels: Array.isArray(task.labels) ? sanitizeList(task.labels, 8, 80) : [],
+      due: task.diagnosticDateState.dueDate,
+      isToday: task.diagnosticDateState.isToday,
+      dueToday: task.diagnosticDateState.dueToday,
+      overdue: task.diagnosticDateState.overdue,
+      upcoming: task.diagnosticDateState.upcoming,
+      isActionable: task.diagnosticIsActionable,
+      labels: normalizeLabelsForDiagnostic(task).slice(0, 8),
       projectName: task.projectName ? sanitizeText(task.projectName, 100) : null,
       priority: Number.isFinite(Number(task.priority)) ? Number(task.priority) : null,
       status: sanitizeText(task.status || 'active', 40),
@@ -1413,10 +1537,19 @@ export function renderSourceSnapshotDiagnostic(diagnostic) {
     `totalTasks: ${formatCount(sources.todoist.totalTaskCount)}`,
     `dueToday: ${formatCount(sources.todoist.dueTodayCount)}`,
     `overdue: ${formatCount(sources.todoist.overdueCount)}`,
+    `upcoming: ${formatCount(sources.todoist.upcomingCount)}`,
     `waitingFollowUp: ${formatCount(sources.todoist.waitingFollowUpCount)}`,
+    `actionable: ${formatCount(sources.todoist.actionableCount)}`,
     ...renderSamples(
       sources.todoist.samples,
-      (sample) => formatSampleLine([sample.title, sample.due, sample.projectName, sample.labels.join(', ')]),
+      (sample) => formatSampleLine([
+        sample.title,
+        sample.due,
+        sample.dueToday ? 'dueToday' : sample.overdue ? 'overdue' : sample.upcoming ? 'upcoming' : '',
+        sample.isActionable ? 'actionable' : '',
+        sample.projectName,
+        sample.labels.join(', '),
+      ]),
     ),
     '',
     'Weather',

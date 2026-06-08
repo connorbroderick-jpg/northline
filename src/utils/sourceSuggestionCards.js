@@ -6,6 +6,8 @@ const DAY_IN_MS = 24 * 60 * 60 * 1000
 const SOON_DAYS = 3
 const STALE_TASK_DAYS = 7
 const SOURCE_STALE_AFTER_MS = 6 * 60 * 60 * 1000
+const NEXT_ACTION_FALLBACK = 'Clarify next action'
+const LAST_WORK_FALLBACK = 'No recent update'
 
 const SOURCE_URL_DENYLIST_HOSTS = new Set([
   'api.openai.com',
@@ -33,6 +35,20 @@ function cleanText(value, maxLength = null) {
   }
 
   return `${text.slice(0, maxLength - 3).trimEnd()}...`
+}
+
+function isUnusableActionText(value) {
+  const normalizedValue = cleanText(value).toLowerCase()
+
+  return !normalizedValue || ['-', 'n/a', 'na', 'none', 'null', 'todo', 'tbd', 'unknown'].includes(normalizedValue)
+}
+
+function getNextActionText(value) {
+  return isUnusableActionText(value) ? NEXT_ACTION_FALLBACK : cleanText(value, 120)
+}
+
+function getLastWorkText(value) {
+  return parseLocalDate(value) ? cleanText(value, 80) : LAST_WORK_FALLBACK
 }
 
 function shortenTitle(value, maxLength = 60) {
@@ -1289,7 +1305,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
           items: [
             task.isStale
               ? 'Clarify, defer, or close the task.'
-              : 'Choose the next concrete action and decide whether it belongs today.',
+              : NEXT_ACTION_FALLBACK,
           ],
         },
         { title: 'Source', items: ['Todoist read-only task sync'] },
@@ -1736,6 +1752,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       const daysUntilDeadline = getDaysUntil(deadline, now)
       const daysSinceWork = lastWork ? Math.max(0, -getDaysUntil(lastWork, now)) : null
       const priority = getPriorityValue(project)
+      const hasExplicitNextStep = !isUnusableActionText(project.nextStep)
 
       return {
         ...project,
@@ -1743,11 +1760,14 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         daysUntilDeadline,
         daysSinceWork,
         priority,
+        displayLastWork: getLastWorkText(project.lastWork),
+        displayNextStep: getNextActionText(project.nextStep),
+        hasExplicitNextStep,
         riskScore:
           priority * 5 +
           (daysUntilDeadline !== null ? Math.max(0, 14 - daysUntilDeadline) : 0) +
           (daysSinceWork ?? 0) +
-          (project.nextStep ? 2 : 0),
+          (hasExplicitNextStep ? 2 : 0),
       }
     })
     .sort((left, right) => right.riskScore - left.riskScore)
@@ -1758,7 +1778,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         project.priority >= 3 ? `priority ${project.priority}` : '',
         project.daysUntilDeadline !== null ? formatDaysPhrase(project.daysUntilDeadline) : '',
         typeof project.daysSinceWork === 'number' ? `last worked ${project.daysSinceWork} days ago` : '',
-        project.nextStep ? 'clear next step' : 'next step missing',
+        project.hasExplicitNextStep ? 'clear next step' : 'next step missing',
       ]
         .filter(Boolean)
         .join(', ')
@@ -1771,8 +1791,8 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         project.status ? { label: 'Status', value: project.status } : null,
         weeklyMinimum ? { label: 'Weekly minimum', value: weeklyMinimum } : null,
         project.deadlineObject ? { label: 'Deadline', value: formatDate(project.deadlineObject) } : null,
-        project.lastWork ? { label: 'Last work', value: project.lastWork } : null,
-        project.nextStep ? { label: 'Next step', value: project.nextStep } : null,
+        { label: 'Last work', value: project.displayLastWork },
+        { label: 'Next step', value: project.displayNextStep },
         { label: 'Priority', value: project.priority },
       ].filter(Boolean)
 
@@ -1795,14 +1815,14 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
               items: [
                 project.status ? `Status: ${project.status}` : '',
                 project.deadlineObject ? `Deadline: ${formatDate(project.deadlineObject)}` : '',
-                project.lastWork ? `Last work: ${project.lastWork}` : '',
+                `Last work: ${project.displayLastWork}`,
                 weeklyMinimum ? `Weekly minimum: ${weeklyMinimum}` : '',
                 `Priority: ${project.priority}`,
               ],
             },
             {
               title: 'Suggested action',
-              items: [project.nextStep ? project.nextStep : 'Write the next visible project step.'],
+              items: [project.displayNextStep],
             },
             { title: 'Source', items: ['Google Sheets Projects tab'] },
           ],
@@ -1827,8 +1847,8 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
             weeklyMinimum,
             deadline: project.deadlineObject?.toISOString() ?? null,
             daysUntilDeadline: project.daysUntilDeadline,
-            lastWork: project.lastWork,
-            nextStep: project.nextStep,
+            lastWork: project.displayLastWork,
+            nextStep: project.displayNextStep,
             priority: project.priority,
           },
         }),
@@ -1980,7 +2000,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       const deadline = parseSheetDate(application.deadline)
       const daysUntilDeadline = getDaysUntil(deadline, now)
       const priority = getPriorityValue(application)
-      const hasNextAction = Boolean(cleanText(application.nextAction))
+      const hasNextAction = !isUnusableActionText(application.nextAction)
       const isActive = isActiveApplicationStatus(application.status)
 
       return {
@@ -1990,6 +2010,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         priority,
         hasNextAction,
         isActive,
+        displayNextAction: getNextActionText(application.nextAction),
       }
     })
     .filter(
@@ -2026,7 +2047,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       applicationRisk.type ? { label: 'Type', value: applicationRisk.type } : null,
       applicationRisk.deadlineObject ? { label: 'Deadline', value: formatDate(applicationRisk.deadlineObject) } : null,
       applicationRisk.status ? { label: 'Status', value: applicationRisk.status } : null,
-      applicationRisk.nextAction ? { label: 'Next action', value: applicationRisk.nextAction } : null,
+      { label: 'Next action', value: applicationRisk.displayNextAction },
     ].filter(Boolean)
 
     cards.push(
@@ -2048,11 +2069,11 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
               applicationRisk.location ? `Location: ${applicationRisk.location}` : '',
               applicationRisk.deadlineObject ? `Deadline: ${formatDate(applicationRisk.deadlineObject)}` : '',
               applicationRisk.status ? `Status: ${applicationRisk.status}` : '',
-              applicationRisk.nextAction ? `Next action: ${applicationRisk.nextAction}` : '',
+              `Next action: ${applicationRisk.displayNextAction}`,
               applicationRisk.notes ? `Notes: ${cleanText(applicationRisk.notes, 120)}` : '',
             ],
           },
-          { title: 'Suggested action', items: ['Decide the next follow-up step.'] },
+          { title: 'Suggested action', items: [applicationRisk.displayNextAction] },
           { title: 'Source', items: ['Google Sheets Applications tab'] },
         ],
         actionLabel: 'Review application',
