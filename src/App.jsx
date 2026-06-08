@@ -1504,6 +1504,68 @@ function compactPromptFreeBlock(block) {
   }
 }
 
+function compactPromptWeather(weather) {
+  if (!weather || typeof weather !== 'object') {
+    return null
+  }
+
+  const current = weather.current && typeof weather.current === 'object' ? weather.current : weather
+  const hourly = Array.isArray(weather.hourly) ? weather.hourly : []
+  const daily = Array.isArray(weather.daily) ? weather.daily : []
+  const riskHourly = hourly
+    .filter((entry) => {
+      const condition = `${entry.condition ?? ''} ${entry.precipitationType ?? ''}`.toLowerCase()
+      const precipitationChance = Number(entry.precipitationChance)
+      const windSpeed = Number(entry.windSpeed)
+
+      return (
+        (Number.isFinite(precipitationChance) && precipitationChance >= 50) ||
+        (Number.isFinite(windSpeed) && windSpeed >= 20) ||
+        /(rain|drizzle|shower|storm|snow|ice|freezing|wind)/.test(condition)
+      )
+    })
+    .slice(0, 6)
+
+  return {
+    location: weather.location || null,
+    updatedAt: weather.updatedAt || null,
+    current: {
+      condition: current.condition || null,
+      temperature: Number.isFinite(Number(current.temperature)) ? Number(current.temperature) : null,
+      feelsLike: Number.isFinite(Number(current.feelsLike)) ? Number(current.feelsLike) : null,
+      high: Number.isFinite(Number(current.high)) ? Number(current.high) : null,
+      low: Number.isFinite(Number(current.low)) ? Number(current.low) : null,
+      precipitationChance: Number.isFinite(Number(current.precipitationChance))
+        ? Number(current.precipitationChance)
+        : null,
+      windSpeed: Number.isFinite(Number(current.windSpeed)) ? Number(current.windSpeed) : null,
+    },
+    hourlyRisks: riskHourly.map((entry) => ({
+      timeLocal: entry.timeLocal || null,
+      condition: entry.condition || null,
+      precipitationChance: Number.isFinite(Number(entry.precipitationChance))
+        ? Number(entry.precipitationChance)
+        : null,
+      precipitationType: entry.precipitationType || null,
+      windSpeed: Number.isFinite(Number(entry.windSpeed)) ? Number(entry.windSpeed) : null,
+    })),
+    daily: daily.slice(0, 7).map((entry) => ({
+      date: entry.date || null,
+      label: entry.label || null,
+      condition: entry.condition || null,
+      high: Number.isFinite(Number(entry.high)) ? Number(entry.high) : null,
+      low: Number.isFinite(Number(entry.low)) ? Number(entry.low) : null,
+      precipitationChance: Number.isFinite(Number(entry.precipitationChance))
+        ? Number(entry.precipitationChance)
+        : null,
+      precipitationType: entry.precipitationType || null,
+      windSpeed: Number.isFinite(Number(entry.windSpeed)) ? Number(entry.windSpeed) : null,
+      summary: entry.summary || null,
+    })),
+    impacts: weather.impacts ?? { today: [], next24Hours: [], next7Days: [] },
+  }
+}
+
 function getWhoopStateFromSnapshot(snapshot = {}) {
   const status = normalizeSnapshotStatus(snapshot.mode)
 
@@ -3630,6 +3692,7 @@ function App() {
                   .join(': ')
               : null,
           },
+          weather: compactPromptWeather(weather),
           whoop: compactPromptWhoop(whoopState),
         }
         const aiPreferenceSummary = buildAiPreferenceSummary({
@@ -3641,7 +3704,7 @@ function App() {
 
         const responseCard = await fetchAiSuggestion({
           currentDate: now.toISOString(),
-          weatherSummary: `${weather.location}: ${weather.condition}, ${weather.temperature} degrees`,
+          weatherSummary: `${weather.location}: ${weather.current?.condition ?? weather.condition}, ${weather.current?.temperature ?? weather.temperature} degrees`,
           focusTotal: focus.minutesComplete,
           visibleSuggestions: sourceEvidenceSuggestions
             .filter((suggestion) => !suggestion.isUserGenerated)

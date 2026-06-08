@@ -892,6 +892,10 @@ function getTemplateSource(suggestion, fallbackTimestamp = null) {
 }
 
 function makeExpandedSections(template) {
+  if (Array.isArray(template.expandedSections)) {
+    return template.expandedSections.filter((section) => section.items?.some(Boolean))
+  }
+
   return [
     { title: 'Status', items: [template.status] },
     { title: 'Last step', items: [template.lastStep] },
@@ -1171,11 +1175,29 @@ function getWhoopTemplate(suggestion, base) {
 }
 
 function getWeatherTemplate(suggestion, base) {
+  const payload = suggestion.sourcePayload ?? {}
+  const currentSnapshot = payload.current ?? payload.weather?.current ?? {}
+  const weather = payload.weather ?? {}
   const condition = cleanDisplayText(getEvidenceValue(suggestion, 'Condition') || base.title)
   const location = cleanDisplayText(getEvidenceValue(suggestion, 'Location'))
-  const current = cleanDisplayText(getEvidenceValue(suggestion, 'Current')).replace(/\s*deg\b/i, '°')
-  const hasWeatherImpact = /(rain|storm|snow|ice|fog|wind|shower)/i.test(`${condition} ${suggestion.summary ?? ''}`)
-  const impact = hasWeatherImpact ? 'avoid outdoor block' : 'no schedule impact'
+  const current =
+    cleanDisplayText(getEvidenceValue(suggestion, 'Current')).replace(/\s*deg\b/i, '°') ||
+    (Number.isFinite(Number(currentSnapshot.temperature))
+      ? `${Math.round(Number(currentSnapshot.temperature))}°`
+      : '')
+  const nearTermSummary = cleanDisplayText(payload.nearTermSummary || getEvidenceValue(suggestion, 'Near term'))
+  const scheduleImpactSummary = cleanDisplayText(payload.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact'))
+  const impacts = payload.impacts ?? weather.impacts ?? {}
+  const hasWeatherImpact =
+    /(rain|storm|snow|ice|fog|wind|shower|hot|cold)/i.test(`${condition} ${nearTermSummary} ${scheduleImpactSummary}`) ||
+    ['today', 'next24Hours', 'next7Days'].some((key) =>
+      Array.isArray(impacts?.[key]) &&
+      impacts[key].some((flag) => !['outdoor_good'].includes(flag)),
+    )
+  const impact = nearTermSummary || (hasWeatherImpact ? 'avoid outdoor block' : 'no schedule impact')
+  const expandedSections = Array.isArray(suggestion.detailSections)
+    ? suggestion.detailSections.filter((section) => !isSourceDetailSection(section))
+    : []
 
   return {
     ...base,
@@ -1186,6 +1208,7 @@ function getWeatherTemplate(suggestion, base) {
     lastStep: 'Weather snapshot updated.',
     nextStep: hasWeatherImpact ? 'Keep outdoor plans flexible.' : 'Use as background context.',
     whyShown: 'Weather can affect travel or outdoor timing.',
+    expandedSections,
     section: 'Context',
   }
 }

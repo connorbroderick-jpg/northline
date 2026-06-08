@@ -8,6 +8,9 @@ const FALLBACK_LOCATION = {
   label: 'Concord, NH',
   locationKey: 'concord nh',
 }
+const HOURS_IN_OUTLOOK = 24
+const MIN_HOURLY_OUTLOOK = 12
+const DAILY_OUTLOOK_DAYS = 7
 
 const US_STATE_ABBREVIATIONS = {
   Alabama: 'AL',
@@ -96,6 +99,186 @@ const WEATHER_CODE_MAP = {
 
 function getWeatherCodeInfo(weatherCode) {
   return WEATHER_CODE_MAP[weatherCode] ?? { label: 'Changeable weather', accent: 'cloudy' }
+}
+
+function isFiniteNumber(value) {
+  return Number.isFinite(Number(value))
+}
+
+function roundOptional(value) {
+  return isFiniteNumber(value) ? Math.round(Number(value)) : undefined
+}
+
+function withDefined(values) {
+  return Object.entries(values).reduce((result, [key, value]) => {
+    if (value !== undefined && value !== null && value !== '') {
+      result[key] = value
+    }
+
+    return result
+  }, {})
+}
+
+function getPrecipitationType({ weatherCode, rain, showers, snowfall, precipitation }) {
+  const weatherCodeInfo = getWeatherCodeInfo(weatherCode)
+  const condition = weatherCodeInfo.label.toLowerCase()
+
+  if (/thunder|storm/.test(condition)) {
+    return 'storm'
+  }
+
+  if (/snow|ice|freezing/.test(condition) || Number(snowfall) > 0) {
+    return 'snow'
+  }
+
+  if (/rain|drizzle|shower/.test(condition) || Number(rain) > 0 || Number(showers) > 0) {
+    return 'rain'
+  }
+
+  if (Number(precipitation) > 0) {
+    return 'precipitation'
+  }
+
+  return undefined
+}
+
+function formatLocalHour(value) {
+  if (!value) {
+    return ''
+  }
+
+  const normalizedValue = String(value).includes('T') ? value : `${value}T00:00`
+  const date = new Date(normalizedValue)
+
+  if (Number.isNaN(date.getTime())) {
+    return ''
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+  }).format(date)
+}
+
+function formatLocalDateLabel(value, index) {
+  const date = new Date(`${value}T00:00`)
+
+  if (Number.isNaN(date.getTime())) {
+    return value || ''
+  }
+
+  if (index === 0) {
+    return 'Today'
+  }
+
+  if (index === 1) {
+    return 'Tomorrow'
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    weekday: 'short',
+  }).format(date)
+}
+
+function buildDailySummary(day) {
+  const parts = [
+    day.condition,
+    day.precipitationChance !== undefined
+      ? `${day.precipitationChance}% ${day.precipitationType || 'precip'}`
+      : '',
+    day.windSpeed !== undefined && day.windSpeed >= 20 ? `${day.windSpeed} mph wind` : '',
+  ].filter(Boolean)
+
+  return parts.join(' · ')
+}
+
+function getForecastFlags(entry = {}) {
+  const flags = new Set()
+  const condition = String(entry.condition ?? '').toLowerCase()
+  const precipitationType = String(entry.precipitationType ?? '').toLowerCase()
+  const precipitationChance = Number(entry.precipitationChance)
+  const windSpeed = Number(entry.windSpeed)
+  const high = Number(entry.high ?? entry.temperature)
+  const low = Number(entry.low ?? entry.temperature)
+  const temperature = Number(entry.temperature ?? entry.high)
+  const badPrecip =
+    Number.isFinite(precipitationChance) && precipitationChance >= 50
+  const snowOrIce = /snow|ice|freezing/.test(`${condition} ${precipitationType}`)
+  const storm = /thunder|storm/.test(`${condition} ${precipitationType}`)
+  const rain = /rain|drizzle|shower|precip/.test(`${condition} ${precipitationType}`)
+  const highWind = Number.isFinite(windSpeed) && windSpeed >= 20
+  const veryHot =
+    Number.isFinite(high) ? high >= 90 : Number.isFinite(temperature) && temperature >= 90
+  const veryCold =
+    Number.isFinite(low) ? low <= 20 : Number.isFinite(temperature) && temperature <= 20
+
+  if (badPrecip && rain) {
+    flags.add('rain_likely')
+  }
+
+  if (snowOrIce) {
+    flags.add('snow_or_ice')
+  }
+
+  if (highWind) {
+    flags.add('high_wind')
+  }
+
+  if (veryHot) {
+    flags.add('very_hot')
+  }
+
+  if (veryCold) {
+    flags.add('very_cold')
+  }
+
+  if (storm || highWind || snowOrIce || (badPrecip && rain)) {
+    flags.add('travel_caution')
+  }
+
+  const outdoorBad =
+    flags.has('rain_likely') ||
+    flags.has('snow_or_ice') ||
+    flags.has('high_wind') ||
+    flags.has('very_hot') ||
+    flags.has('very_cold') ||
+    storm
+
+  if (outdoorBad) {
+    flags.add('outdoor_bad')
+  } else if (
+    Number.isFinite(temperature) &&
+    temperature >= 50 &&
+    temperature <= 82 &&
+    (!Number.isFinite(precipitationChance) || precipitationChance < 30) &&
+    (!Number.isFinite(windSpeed) || windSpeed < 15)
+  ) {
+    flags.add('outdoor_good')
+  }
+
+  return [...flags]
+}
+
+function mergeImpactFlags(entries) {
+  const flags = new Set()
+
+  entries.forEach((entry) => {
+    getForecastFlags(entry).forEach((flag) => flags.add(flag))
+  })
+
+  return [...flags]
+}
+
+function buildWeatherImpacts({ current, hourly, daily }) {
+  const todayDate = daily[0]?.date
+  const todayHourly = todayDate
+    ? hourly.filter((entry) => String(entry.time ?? '').startsWith(todayDate))
+    : hourly.slice(0, MIN_HOURLY_OUTLOOK)
+
+  return {
+    today: mergeImpactFlags([current, ...todayHourly, daily[0]].filter(Boolean)),
+    next24Hours: mergeImpactFlags([current, ...hourly.slice(0, HOURS_IN_OUTLOOK)].filter(Boolean)),
+    next7Days: mergeImpactFlags(daily.slice(0, DAILY_OUTLOOK_DAYS)),
+  }
 }
 
 function normalizeLocationKey(value) {
@@ -252,11 +435,41 @@ async function fetchWeatherForLocation(location) {
   const url = new URL('https://api.open-meteo.com/v1/forecast')
   url.searchParams.set('latitude', String(location.latitude))
   url.searchParams.set('longitude', String(location.longitude))
-  url.searchParams.set('current', 'temperature_2m,weather_code')
-  url.searchParams.set('daily', 'temperature_2m_max,temperature_2m_min')
+  url.searchParams.set(
+    'current',
+    'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m',
+  )
+  url.searchParams.set(
+    'hourly',
+    [
+      'temperature_2m',
+      'apparent_temperature',
+      'precipitation_probability',
+      'precipitation',
+      'rain',
+      'showers',
+      'snowfall',
+      'weather_code',
+      'wind_speed_10m',
+    ].join(','),
+  )
+  url.searchParams.set(
+    'daily',
+    [
+      'weather_code',
+      'temperature_2m_max',
+      'temperature_2m_min',
+      'precipitation_probability_max',
+      'precipitation_sum',
+      'rain_sum',
+      'snowfall_sum',
+      'wind_speed_10m_max',
+    ].join(','),
+  )
   url.searchParams.set('temperature_unit', 'fahrenheit')
+  url.searchParams.set('wind_speed_unit', 'mph')
   url.searchParams.set('timezone', 'auto')
-  url.searchParams.set('forecast_days', '1')
+  url.searchParams.set('forecast_days', String(DAILY_OUTLOOK_DAYS))
 
   const response = await fetch(url)
 
@@ -267,24 +480,122 @@ async function fetchWeatherForLocation(location) {
   const payload = await response.json()
   const current = payload.current
   const daily = payload.daily
+  const hourly = payload.hourly
 
   if (!current || !daily?.temperature_2m_max?.length || !daily?.temperature_2m_min?.length) {
     throw new Error('Weather response was incomplete')
   }
 
   const weatherCodeInfo = getWeatherCodeInfo(current.weather_code)
+  const currentTime = current.time ? new Date(current.time).getTime() : Date.now()
+  const hourlyTimes = Array.isArray(hourly?.time) ? hourly.time : []
+  const nextHourlyStartIndex = hourlyTimes.findIndex((time) => {
+    const parsedTime = new Date(time).getTime()
+
+    return Number.isFinite(parsedTime) && parsedTime >= currentTime
+  })
+  const safeHourlyStartIndex = Math.max(0, nextHourlyStartIndex)
+  const hourlyOutlook = hourlyTimes
+    .slice(safeHourlyStartIndex, safeHourlyStartIndex + HOURS_IN_OUTLOOK)
+    .map((time, offset) => {
+      const index = safeHourlyStartIndex + offset
+      const hourlyCodeInfo = getWeatherCodeInfo(hourly.weather_code?.[index])
+      const precipitationType = getPrecipitationType({
+        weatherCode: hourly.weather_code?.[index],
+        rain: hourly.rain?.[index],
+        showers: hourly.showers?.[index],
+        snowfall: hourly.snowfall?.[index],
+        precipitation: hourly.precipitation?.[index],
+      })
+
+      return withDefined({
+        time,
+        timeLocal: formatLocalHour(time),
+        condition: hourlyCodeInfo.label,
+        temperature: roundOptional(hourly.temperature_2m?.[index]),
+        precipitationChance: roundOptional(hourly.precipitation_probability?.[index]),
+        precipitationType,
+        windSpeed: roundOptional(hourly.wind_speed_10m?.[index]),
+        feelsLike: roundOptional(hourly.apparent_temperature?.[index]),
+      })
+    })
+  const currentHourly =
+    hourlyOutlook[0] ??
+    (safeHourlyStartIndex >= 0
+      ? withDefined({
+          precipitationChance: roundOptional(hourly?.precipitation_probability?.[safeHourlyStartIndex]),
+          precipitationType: getPrecipitationType({
+            weatherCode: hourly?.weather_code?.[safeHourlyStartIndex],
+            rain: hourly?.rain?.[safeHourlyStartIndex],
+            showers: hourly?.showers?.[safeHourlyStartIndex],
+            snowfall: hourly?.snowfall?.[safeHourlyStartIndex],
+            precipitation: hourly?.precipitation?.[safeHourlyStartIndex],
+          }),
+        })
+      : {})
+  const dailyOutlook = (Array.isArray(daily.time) ? daily.time : [])
+    .slice(0, DAILY_OUTLOOK_DAYS)
+    .map((date, index) => {
+      const dailyCodeInfo = getWeatherCodeInfo(daily.weather_code?.[index])
+      const precipitationType = getPrecipitationType({
+        weatherCode: daily.weather_code?.[index],
+        rain: daily.rain_sum?.[index],
+        snowfall: daily.snowfall_sum?.[index],
+        precipitation: daily.precipitation_sum?.[index],
+      })
+      const day = withDefined({
+        date,
+        label: formatLocalDateLabel(date, index),
+        condition: dailyCodeInfo.label,
+        high: roundOptional(daily.temperature_2m_max?.[index]),
+        low: roundOptional(daily.temperature_2m_min?.[index]),
+        precipitationChance: roundOptional(daily.precipitation_probability_max?.[index]),
+        precipitationType,
+        windSpeed: roundOptional(daily.wind_speed_10m_max?.[index]),
+      })
+
+      return withDefined({
+        ...day,
+        summary: buildDailySummary(day),
+      })
+    })
+  const updatedAt = new Date().toISOString()
+  const currentSnapshot = withDefined({
+    condition: weatherCodeInfo.label,
+    temperature: roundOptional(current.temperature_2m),
+    feelsLike: roundOptional(current.apparent_temperature),
+    high: roundOptional(daily.temperature_2m_max[0]),
+    low: roundOptional(daily.temperature_2m_min[0]),
+    precipitationChance: currentHourly.precipitationChance,
+    windSpeed: roundOptional(current.wind_speed_10m),
+    humidity: roundOptional(current.relative_humidity_2m),
+  })
+  const impacts = buildWeatherImpacts({
+    current: currentSnapshot,
+    hourly: hourlyOutlook,
+    daily: dailyOutlook,
+  })
 
   return {
     weather: {
       location: location.label,
-      temperature: Math.round(current.temperature_2m),
-      condition: weatherCodeInfo.label,
-      high: Math.round(daily.temperature_2m_max[0]),
-      low: Math.round(daily.temperature_2m_min[0]),
+      updatedAt,
+      current: currentSnapshot,
+      hourly: hourlyOutlook,
+      daily: dailyOutlook,
+      impacts,
+      temperature: currentSnapshot.temperature,
+      condition: currentSnapshot.condition,
+      feelsLike: currentSnapshot.feelsLike,
+      high: currentSnapshot.high,
+      low: currentSnapshot.low,
+      precipitationChance: currentSnapshot.precipitationChance,
+      windSpeed: currentSnapshot.windSpeed,
+      humidity: currentSnapshot.humidity,
       accent: weatherCodeInfo.accent,
       isFallbackLocation: location.usedFallbackLocation,
     },
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: updatedAt,
     isLive: true,
     locationKey: location.locationKey,
   }

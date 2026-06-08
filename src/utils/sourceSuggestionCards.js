@@ -2668,10 +2668,130 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   return cards
 }
 
-function getWeatherUrgency(weather) {
-  const condition = String(weather?.condition ?? '').toLowerCase()
+function getWeatherCurrent(weather) {
+  return weather?.current && typeof weather.current === 'object' ? weather.current : weather
+}
 
-  if (/(thunder|storm|snow|ice|freezing|heavy|fog|rain)/i.test(condition)) {
+function getWeatherFlagSet(weather) {
+  return new Set([
+    ...(Array.isArray(weather?.impacts?.today) ? weather.impacts.today : []),
+    ...(Array.isArray(weather?.impacts?.next24Hours) ? weather.impacts.next24Hours : []),
+    ...(Array.isArray(weather?.impacts?.next7Days) ? weather.impacts.next7Days : []),
+  ])
+}
+
+function formatWeatherTemperature(value) {
+  return Number.isFinite(Number(value)) ? `${Math.round(Number(value))} deg` : ''
+}
+
+function formatWeatherPrecipitation(entry) {
+  if (!Number.isFinite(Number(entry?.precipitationChance))) {
+    return ''
+  }
+
+  const chance = Math.round(Number(entry.precipitationChance))
+  const type = entry.precipitationType || 'precip'
+
+  return `${chance}% ${type}`
+}
+
+function getLikelyHourlyImpact(hourly = []) {
+  return hourly.find((entry) => {
+    const condition = String(entry?.condition ?? '').toLowerCase()
+    const precipitationType = String(entry?.precipitationType ?? '').toLowerCase()
+    const precipitationChance = Number(entry?.precipitationChance)
+    const windSpeed = Number(entry?.windSpeed)
+
+    return (
+      (Number.isFinite(precipitationChance) && precipitationChance >= 50) ||
+      (Number.isFinite(windSpeed) && windSpeed >= 20) ||
+      /(rain|drizzle|shower|storm|snow|ice|freezing|wind)/.test(`${condition} ${precipitationType}`)
+    )
+  })
+}
+
+function getGoodOutdoorWindow(hourly = []) {
+  return hourly.find((entry) => {
+    const temperature = Number(entry?.temperature)
+    const precipitationChance = Number(entry?.precipitationChance)
+    const windSpeed = Number(entry?.windSpeed)
+
+    return (
+      Number.isFinite(temperature) &&
+      temperature >= 50 &&
+      temperature <= 82 &&
+      (!Number.isFinite(precipitationChance) || precipitationChance < 30) &&
+      (!Number.isFinite(windSpeed) || windSpeed < 15)
+    )
+  })
+}
+
+function getWeatherNearTermSummary(weather) {
+  const hourly = Array.isArray(weather?.hourly) ? weather.hourly : []
+  const impactHour = getLikelyHourlyImpact(hourly)
+
+  if (impactHour?.timeLocal) {
+    const condition = String(impactHour.condition ?? impactHour.precipitationType ?? 'weather').toLowerCase()
+    const riskLabel =
+      Number(impactHour.precipitationChance) >= 50 && impactHour.precipitationType
+        ? `${impactHour.precipitationType} likely`
+        : condition
+
+    return `${riskLabel} after ${impactHour.timeLocal}`
+  }
+
+  const outdoorWindow = getGoodOutdoorWindow(hourly)
+
+  if (outdoorWindow?.timeLocal) {
+    return `good outdoor window near ${outdoorWindow.timeLocal}`
+  }
+
+  return 'no clear schedule impact'
+}
+
+function getWeatherScheduleImpactSummary(weather) {
+  const flags = getWeatherFlagSet(weather)
+
+  if (flags.has('snow_or_ice')) {
+    return 'Snow or ice may affect travel, walking blocks, campus events, or outdoor workouts.'
+  }
+
+  if (flags.has('rain_likely')) {
+    return 'Rain later may affect outdoor workouts, campus events, or walking blocks.'
+  }
+
+  if (flags.has('high_wind')) {
+    return 'High wind may affect travel, walking blocks, or outdoor plans.'
+  }
+
+  if (flags.has('very_hot')) {
+    return 'Heat may affect workouts, errands, or outdoor focus breaks.'
+  }
+
+  if (flags.has('very_cold')) {
+    return 'Cold may affect travel, walking blocks, or outdoor plans.'
+  }
+
+  if (flags.has('outdoor_good')) {
+    return 'Weather looks usable for an outdoor reset if the schedule has room.'
+  }
+
+  return 'No strong weather constraint is visible in the current snapshot.'
+}
+
+function getWeatherUrgency(weather) {
+  const current = getWeatherCurrent(weather)
+  const condition = String(current?.condition ?? weather?.condition ?? '').toLowerCase()
+  const flags = getWeatherFlagSet(weather)
+
+  if (
+    /(thunder|storm|snow|ice|freezing|heavy|fog|rain)/i.test(condition) ||
+    flags.has('rain_likely') ||
+    flags.has('snow_or_ice') ||
+    flags.has('high_wind') ||
+    flags.has('very_hot') ||
+    flags.has('very_cold')
+  ) {
     return 2
   }
 
@@ -2684,18 +2804,78 @@ export function buildWeatherSuggestionCards(snapshot, now) {
   }
 
   const weather = snapshot.weather
+  const current = getWeatherCurrent(weather)
+  const hourly = Array.isArray(weather.hourly) ? weather.hourly : []
+  const daily = Array.isArray(weather.daily) ? weather.daily : []
+  const nearTermSummary = getWeatherNearTermSummary(weather)
+  const scheduleImpactSummary = getWeatherScheduleImpactSummary(weather)
   const createdAt = new Date().toISOString()
   const inclusionReason =
     "Included because today's weather may affect schedule, travel, or outdoor timing."
   const evidenceFields = [
     weather.location ? { label: 'Location', value: weather.location } : null,
-    weather.condition ? { label: 'Condition', value: weather.condition } : null,
-    Number.isFinite(Number(weather.temperature))
-      ? { label: 'Current', value: `${weather.temperature} deg` }
+    current.condition ? { label: 'Condition', value: current.condition } : null,
+    Number.isFinite(Number(current.temperature))
+      ? { label: 'Current', value: `${current.temperature} deg` }
       : null,
-    Number.isFinite(Number(weather.high)) && Number.isFinite(Number(weather.low))
-      ? { label: 'Range', value: `${weather.low}-${weather.high} deg` }
+    Number.isFinite(Number(current.high)) && Number.isFinite(Number(current.low))
+      ? { label: 'Range', value: `${current.low}-${current.high} deg` }
       : null,
+    nearTermSummary ? { label: 'Near term', value: nearTermSummary } : null,
+    scheduleImpactSummary ? { label: 'Schedule impact', value: scheduleImpactSummary } : null,
+    weather.updatedAt ? { label: 'Updated', value: weather.updatedAt } : null,
+  ].filter(Boolean)
+  const hourlyItems = hourly.slice(0, 8).map((entry) => {
+    const details = [
+      String(entry.condition ?? '').toLowerCase(),
+      formatWeatherTemperature(entry.temperature),
+      formatWeatherPrecipitation(entry),
+      Number.isFinite(Number(entry.windSpeed)) ? `${Math.round(Number(entry.windSpeed))} mph wind` : '',
+    ].filter(Boolean)
+
+    return `${entry.timeLocal || entry.time}: ${details.join(' / ')}`
+  })
+  const dailyItems = daily.slice(0, 7).map((entry) => {
+    const range =
+      Number.isFinite(Number(entry.high)) && Number.isFinite(Number(entry.low))
+        ? `${Math.round(Number(entry.high))}/${Math.round(Number(entry.low))}`
+        : ''
+    const details = [
+      range,
+      entry.summary || entry.condition,
+    ].filter(Boolean)
+
+    return `${entry.label || entry.date}: ${details.join(' / ')}`
+  })
+  const impactItems = [
+    scheduleImpactSummary,
+    weather.impacts?.today?.length ? `Today: ${weather.impacts.today.join(', ')}` : '',
+    weather.impacts?.next24Hours?.length ? `Next 24 hours: ${weather.impacts.next24Hours.join(', ')}` : '',
+    weather.impacts?.next7Days?.length ? `Next 7 days: ${weather.impacts.next7Days.join(', ')}` : '',
+  ].filter(Boolean)
+  const detailSections = [
+    {
+      title: 'Current',
+      items: [
+        [
+          current.condition,
+          formatWeatherTemperature(current.temperature),
+          Number.isFinite(Number(current.feelsLike))
+            ? `feels like ${Math.round(Number(current.feelsLike))} deg`
+            : '',
+          Number.isFinite(Number(current.humidity))
+            ? `${Math.round(Number(current.humidity))}% humidity`
+            : '',
+          Number.isFinite(Number(current.windSpeed))
+            ? `${Math.round(Number(current.windSpeed))} mph wind`
+            : '',
+        ].filter(Boolean).join(' / '),
+      ],
+    },
+    hourlyItems.length ? { title: 'Hourly outlook', items: hourlyItems } : null,
+    dailyItems.length ? { title: 'Next 7 days', items: dailyItems } : null,
+    impactItems.length ? { title: 'Schedule impact', items: impactItems } : null,
+    { title: 'Source', items: ['Open-Meteo weather snapshot'] },
   ].filter(Boolean)
 
   return [
@@ -2704,23 +2884,9 @@ export function buildWeatherSuggestionCards(snapshot, now) {
       category: 'Weather',
       tone: 'Weather context',
       urgency: getWeatherUrgency(weather),
-      title: weather.location ? `${weather.condition} in ${weather.location}` : `${weather.condition}`,
-      summary: `${weather.temperature} deg · no schedule impact`,
-      detailSections: [
-        { title: 'Why flagged', items: [inclusionReason] },
-        {
-          title: 'Key details',
-          items: [
-            weather.location ? `Location: ${weather.location}` : '',
-            weather.condition ? `Condition: ${weather.condition}` : '',
-            Number.isFinite(Number(weather.temperature)) ? `Current: ${weather.temperature} deg` : '',
-            Number.isFinite(Number(weather.high)) ? `High: ${weather.high} deg` : '',
-            Number.isFinite(Number(weather.low)) ? `Low: ${weather.low} deg` : '',
-          ],
-        },
-        { title: 'Suggested action', items: ['Use this as planning context for travel and outdoor timing.'] },
-        { title: 'Source', items: ['Browser weather snapshot'] },
-      ],
+      title: weather.location ? `${current.condition} in ${weather.location}` : `${current.condition}`,
+      summary: `${formatWeatherTemperature(current.temperature)} / ${nearTermSummary}`,
+      detailSections,
       actionLabel: 'Review weather',
       source: 'Weather',
       sourceStatus: snapshot.isCached ? 'Cached live weather' : 'Live weather',
@@ -2739,6 +2905,16 @@ export function buildWeatherSuggestionCards(snapshot, now) {
         inclusionReason,
         evidenceFields,
       }, now),
+      sourcePayload: {
+        sourceType: 'weather',
+        weather,
+        current,
+        hourly,
+        daily,
+        impacts: weather.impacts ?? { today: [], next24Hours: [], next7Days: [] },
+        nearTermSummary,
+        scheduleImpactSummary,
+      },
     }),
   ]
 }

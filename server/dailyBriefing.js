@@ -1275,15 +1275,68 @@ function compactWeather(weather) {
     return null
   }
 
-  const condition = String(weather.condition ?? '').toLowerCase()
-  const temperature = Number(weather.temperature)
-  const high = Number(weather.high)
-  const low = Number(weather.low)
+  const current = weather.current && typeof weather.current === 'object' ? weather.current : weather
+  const hourly = Array.isArray(weather.hourly) ? weather.hourly : []
+  const daily = Array.isArray(weather.daily) ? weather.daily : []
+  const impacts = weather.impacts && typeof weather.impacts === 'object'
+    ? {
+        today: Array.isArray(weather.impacts.today) ? weather.impacts.today.slice(0, 8) : [],
+        next24Hours: Array.isArray(weather.impacts.next24Hours)
+          ? weather.impacts.next24Hours.slice(0, 8)
+          : [],
+        next7Days: Array.isArray(weather.impacts.next7Days) ? weather.impacts.next7Days.slice(0, 8) : [],
+      }
+    : { today: [], next24Hours: [], next7Days: [] }
+  const condition = String(current.condition ?? weather.condition ?? '').toLowerCase()
+  const temperature = Number(current.temperature ?? weather.temperature)
+  const high = Number(current.high ?? weather.high)
+  const low = Number(current.low ?? weather.low)
+  const riskFlags = new Set([
+    ...impacts.today,
+    ...impacts.next24Hours,
+    ...impacts.next7Days,
+  ])
+  const hourlyRisks = hourly
+    .filter((entry) => {
+      const entryCondition = `${entry?.condition ?? ''} ${entry?.precipitationType ?? ''}`.toLowerCase()
+      const precipitationChance = Number(entry?.precipitationChance)
+      const windSpeed = Number(entry?.windSpeed)
+
+      return (
+        (Number.isFinite(precipitationChance) && precipitationChance >= 50) ||
+        (Number.isFinite(windSpeed) && windSpeed >= 20) ||
+        /(rain|drizzle|shower|storm|snow|ice|freezing|wind)/.test(entryCondition)
+      )
+    })
+    .slice(0, 6)
+    .map((entry) => ({
+      timeLocal: entry.timeLocal || null,
+      condition: entry.condition || null,
+      precipitationChance: Number.isFinite(Number(entry.precipitationChance))
+        ? Number(entry.precipitationChance)
+        : null,
+      precipitationType: entry.precipitationType || null,
+      windSpeed: Number.isFinite(Number(entry.windSpeed)) ? Number(entry.windSpeed) : null,
+    }))
+  const dailySummaries = daily.slice(0, 7).map((entry) => ({
+    date: entry.date || null,
+    label: entry.label || null,
+    condition: entry.condition || null,
+    high: Number.isFinite(Number(entry.high)) ? Number(entry.high) : null,
+    low: Number.isFinite(Number(entry.low)) ? Number(entry.low) : null,
+    precipitationChance: Number.isFinite(Number(entry.precipitationChance))
+      ? Number(entry.precipitationChance)
+      : null,
+    precipitationType: entry.precipitationType || null,
+    windSpeed: Number.isFinite(Number(entry.windSpeed)) ? Number(entry.windSpeed) : null,
+    summary: entry.summary || null,
+  }))
   const hasOutdoorWindow =
-    (condition.includes('clear') || condition.includes('sun')) &&
+    riskFlags.has('outdoor_good') ||
+    ((condition.includes('clear') || condition.includes('sun')) &&
     Number.isFinite(temperature) &&
     temperature >= 48 &&
-    temperature <= 82
+    temperature <= 82)
   const affectsPlanning =
     condition.includes('rain') ||
     condition.includes('storm') ||
@@ -1294,21 +1347,35 @@ function compactWeather(weather) {
     temperature >= 88 ||
     low <= 32 ||
     high >= 88 ||
+    riskFlags.has('rain_likely') ||
+    riskFlags.has('snow_or_ice') ||
+    riskFlags.has('high_wind') ||
+    riskFlags.has('very_hot') ||
+    riskFlags.has('very_cold') ||
     hasOutdoorWindow
-
-  if (!affectsPlanning) {
-    return null
-  }
 
   return {
     location: weather.location || null,
-    condition: weather.condition || null,
+    condition: current.condition || weather.condition || null,
     temperature: Number.isFinite(temperature) ? temperature : null,
     high: Number.isFinite(high) ? high : null,
     low: Number.isFinite(low) ? low : null,
+    feelsLike: Number.isFinite(Number(current.feelsLike)) ? Number(current.feelsLike) : null,
+    precipitationChance: Number.isFinite(Number(current.precipitationChance))
+      ? Number(current.precipitationChance)
+      : null,
+    windSpeed: Number.isFinite(Number(current.windSpeed)) ? Number(current.windSpeed) : null,
     hasOutdoorWindow,
+    affectsPlanning,
+    hourlyRisks,
+    daily: dailySummaries,
+    impacts,
     planningSignal:
-      condition.includes('rain') || condition.includes('storm') || condition.includes('snow')
+      riskFlags.has('rain_likely') ||
+      riskFlags.has('snow_or_ice') ||
+      condition.includes('rain') ||
+      condition.includes('storm') ||
+      condition.includes('snow')
         ? 'Weather may affect travel or outdoor plans.'
         : hasOutdoorWindow
           ? 'There may be a good outdoor window.'
