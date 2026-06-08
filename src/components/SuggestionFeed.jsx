@@ -455,10 +455,38 @@ function getAiScheduleSubtitle(suggestion, now = new Date()) {
   return 'Block passed \u00b7 reschedule or mark progress'
 }
 
+function getScheduleCandidateSubtitle(suggestion, now = new Date()) {
+  const block = getAiScheduleBlock(suggestion)
+
+  if (!block) {
+    return ''
+  }
+
+  const startsInMinutes = Math.ceil((block.start.getTime() - now.getTime()) / 60000)
+  const minutesLeft = Math.ceil((block.end.getTime() - now.getTime()) / 60000)
+
+  if (startsInMinutes > 0) {
+    return `${block.localRange || ''}${block.localRange ? ' \u00b7 ' : ''}${formatBlockMinutes(block.durationMinutes)} usable`
+  }
+
+  if (minutesLeft > 0) {
+    return `${formatBlockMinutes(minutesLeft)} left \u00b7 ${getAiScheduleWorkLabel(minutesLeft, block)}`
+  }
+
+  return 'Block passed \u00b7 reschedule if still needed'
+}
+
 function getCompactSubtitle(suggestion, now = new Date()) {
+  if (suggestion.sourcePayload?.scheduleCandidateBlock) {
+    const liveSubtitle = getScheduleCandidateSubtitle(suggestion, now)
+
+    if (liveSubtitle) {
+      return liveSubtitle
+    }
+  }
+
   if (
-    (isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule') ||
-    suggestion.sourcePayload?.scheduleCandidateBlock
+    isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule'
   ) {
     const liveSubtitle = getAiScheduleSubtitle(suggestion, now)
 
@@ -968,12 +996,16 @@ function getEventTemplate(suggestion, base) {
 function getScheduleTemplate(suggestion, base) {
   const timeLabel = getEvidenceValue(suggestion, 'Open block') || getEvidenceValue(suggestion, 'Block')
   const block = getAiScheduleBlock(suggestion)
-  const liveSubtitle = block ? getAiScheduleSubtitle(suggestion, new Date()) : ''
+  const liveSubtitle = suggestion.sourcePayload?.scheduleCandidateBlock
+    ? getScheduleCandidateSubtitle(suggestion, new Date())
+    : block
+      ? getAiScheduleSubtitle(suggestion, new Date())
+      : ''
   const payloadKind = suggestion.sourcePayload?.scheduleKind
   const searchText = getSuggestionSearchText(suggestion)
   const isMeal = payloadKind === 'meal' || searchText.includes('meal window') || searchText.includes('lunch window') || searchText.includes('dinner window')
   const isLookahead = payloadKind === 'lookahead' || String(suggestion.title ?? '').toLowerCase().includes('next 7 days')
-  const isTravel = searchText.includes('tight move') || searchText.includes('travel')
+  const isTravel = payloadKind === 'travel-warning' || String(suggestion.title ?? '').toLowerCase().includes('tight move between events')
   const subtitle = liveSubtitle || timeLabel || suggestion.summary || (suggestion.estimatedTime ? `${suggestion.estimatedTime} available today` : 'Open time available today')
 
   return {

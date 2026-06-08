@@ -1,6 +1,5 @@
 import {
-  buildScheduleEngine,
-  getLiveScheduleSubtitle,
+  buildScheduleContext,
 } from '../../server/scheduleEngine.js'
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000
@@ -2073,31 +2072,6 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
   return cards
 }
 
-function getBestFreeBlock(freeBlocksToday, summary) {
-  return (
-    summary?.bestFreeBlockToday ??
-    summary?.bestFreeBlock ??
-    freeBlocksToday
-      .slice()
-      .sort((left, right) => right.durationMinutes - left.durationMinutes)[0] ??
-    null
-  )
-}
-
-function getTimedEventsToday(events, now) {
-  return events
-    .filter((event) => {
-      if (event.isAllDay || !event.start) {
-        return false
-      }
-
-      const start = new Date(event.start)
-
-      return !Number.isNaN(start.getTime()) && isSameLocalDay(start, now)
-    })
-    .sort((left, right) => new Date(left.start).getTime() - new Date(right.start).getTime())
-}
-
 function buildScheduleMetadata({ sourceDetail, groupName, inclusionReason, evidenceFields, metadataOptions, calendarSourceUrl, snapshot }, now) {
   return buildSourceMetadata({
     sourceType: 'calendar',
@@ -2112,29 +2086,127 @@ function buildScheduleMetadata({ sourceDetail, groupName, inclusionReason, evide
   }, now)
 }
 
-function getNextMealWindow(mealWindows, now) {
-  const upcoming = mealWindows.find((meal) => {
-    const end = new Date(meal.end)
-    return !Number.isNaN(end.getTime()) && end > now
-  })
+function pluralize(count, singular, plural = `${singular}s`) {
+  return `${count} ${count === 1 ? singular : plural}`
+}
 
-  return upcoming ?? mealWindows[0] ?? null
+function formatOpenBlockSummary(block) {
+  if (!block) {
+    return ''
+  }
+
+  return `${block.localRange} \u00b7 ${block.durationMinutes} min usable`
+}
+
+function getTodayScheduleSummary(scheduleContext) {
+  const eventCount = scheduleContext.today.fixedEvents.filter((event) => !event.isAllDay).length
+  const blockCount = scheduleContext.today.openBlocks.length
+
+  if (!eventCount) {
+    return `No timed events today \u00b7 ${pluralize(blockCount, 'usable block')}`
+  }
+
+  return `${pluralize(eventCount, 'event')} \u00b7 ${pluralize(blockCount, 'usable block')}`
+}
+
+function getDaySignalLabels(day) {
+  return [
+    ...day.exams.map((exam) => exam.title),
+    ...day.assignmentsDue.map((assignment) => assignment.title),
+    ...day.adminDeadlines.map((deadline) => `${deadline.title} due`),
+    ...day.projectDeadlines.map((project) => `${project.title} deadline`),
+    ...day.calendarEvents.map((event) => `${event.title}${event.startLocal ? ` at ${event.startLocal}` : ''}`),
+  ].filter(Boolean)
+}
+
+function getLookaheadSummary(scheduleContext) {
+  const days = scheduleContext.lookahead.days
+  const firstExam = days.flatMap((day) => day.exams.map((exam) => ({ day, exam })))[0]
+  const firstAssignment = days.flatMap((day) => day.assignmentsDue.map((assignment) => ({ day, assignment })))[0]
+  const calendarEventCount = days.reduce((count, day) => count + day.calendarEvents.length, 0)
+  const adminDeadlineCount = scheduleContext.lookahead.adminDeadlinesWithin30Days.length
+  const primarySignal = firstExam
+    ? `${firstExam.exam.title} ${firstExam.day.label.toLowerCase()}`
+    : firstAssignment
+      ? `${firstAssignment.assignment.title} ${firstAssignment.day.label.toLowerCase()}`
+      : ''
+
+  return [
+    primarySignal,
+    calendarEventCount ? pluralize(calendarEventCount, 'event') : '',
+    adminDeadlineCount ? pluralize(adminDeadlineCount, 'admin deadline') : '',
+  ].filter(Boolean).join(' \u00b7 ') || 'No major schedule items in the next 7 days'
+}
+
+function getLookaheadDetailLines(scheduleContext) {
+  const dayLines = scheduleContext.lookahead.days
+    .map((day) => {
+      const labels = getDaySignalLabels(day)
+      return labels.length ? `${day.label}: ${labels.slice(0, 3).join(', ')}` : ''
+    })
+    .filter(Boolean)
+  const adminLines = scheduleContext.lookahead.adminDeadlinesWithin30Days
+    .filter((deadline) => !scheduleContext.lookahead.days.some((day) =>
+      day.adminDeadlines.some((dayDeadline) => dayDeadline.id === deadline.id),
+    ))
+    .slice(0, 3)
+    .map((deadline) => `${formatDate(deadline.deadline)}: ${deadline.title} due`)
+
+  return [...dayLines, ...adminLines].slice(0, 8)
+}
+
+function buildCalendarSourceWarningCard(snapshot, now, options = {}) {
+  const createdAt = new Date().toISOString()
+  const sourceStatus = getSourceStatus(snapshot.status, 'Live read-only sync')
+  const message = snapshot.message || snapshot.error || 'Calendar lookahead is unavailable.'
+  const inclusionReason = 'Included because schedule context cannot verify today and the next 7 days without Calendar.'
+  const evidenceFields = [
+    { label: 'Status', value: sourceStatus },
+    { label: 'Issue', value: message },
+  ]
+
+  return buildCard({
+    id: `calendar-lookahead-warning-${now.toISOString().slice(0, 10)}`,
+    category: 'Data',
+    tone: 'Source warning',
+    urgency: snapshot.status === 'error' ? 4 : 2,
+    title: 'Calendar lookahead unavailable',
+    summary: message,
+    detailSections: [
+      { title: 'Status', items: [message] },
+      { title: 'Suggested action', items: ['Refresh Calendar or check the Calendar source connection before trusting the schedule.'] },
+      { title: 'Source', items: ['Google Calendar read-only snapshot'] },
+    ],
+    actionLabel: 'Check Calendar',
+    source: 'Google Calendar',
+    sourceStatus,
+    estimatedTime: 'Needs review',
+    dueDate: null,
+    createdAt,
+    inclusionReason,
+    evidenceFields,
+    sourceMetadata: buildSourceMetadata({
+      sourceType: 'calendar',
+      sourceName: 'Google Calendar',
+      sourceDetail: 'Calendar',
+      groupName: 'Data Issues',
+      lastRefreshedAt: getOptionTimestamp(options, snapshot.syncedAt),
+      mode: snapshot.status,
+      inclusionReason,
+      evidenceFields,
+    }, now),
+  })
 }
 
 export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) {
   if (snapshot.status !== 'live') {
-    return []
+    return [buildCalendarSourceWarningCard(snapshot, now, options)]
   }
 
-  const events = Array.isArray(snapshot.events) ? snapshot.events : []
-  const freeBlocksToday = Array.isArray(snapshot.freeBlocksToday) ? snapshot.freeBlocksToday : []
   const sourceStatus = getSourceStatus(snapshot.status, 'Live read-only sync')
   const createdAt = new Date().toISOString()
   const metadataOptions = { ...options, mode: snapshot.status }
-  const summary = snapshot.summary ?? {}
-  const bestFreeBlock = getBestFreeBlock(freeBlocksToday, summary)
-  const timedEventsToday = getTimedEventsToday(events, now)
-  const scheduleEngine = buildScheduleEngine({
+  const scheduleContext = buildScheduleContext({
     calendarSnapshot: snapshot,
     sheetsTabs: options.sheetsTabs ?? {},
     settings: options.settings ?? options.sheetsTabs?.settings ?? {},
@@ -2143,35 +2215,34 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     brownEventsSnapshot: options.brownEventsSnapshot ?? {},
     now,
   })
-  const todaySchedule = scheduleEngine.todaySchedule
-  const lookAheadSchedule = scheduleEngine.lookAheadSchedule
+  const todaySchedule = scheduleContext.today
+  const lookahead = scheduleContext.lookahead
+  const timedEventsToday = todaySchedule.fixedEvents.filter((event) => !event.isAllDay)
   const eventLines = timedEventsToday
     .slice(0, 6)
     .map((event) =>
       [
-        formatRange(event.start, event.end),
+        event.localRange,
         cleanText(event.title, 70),
         event.location ? `(${cleanText(event.location, 40)})` : '',
       ]
         .filter(Boolean)
         .join(' '),
     )
-  const candidateBlock = todaySchedule.candidateWorkBlocks.find((block) => block.status === 'active') ??
-    todaySchedule.candidateWorkBlocks.find((block) => block.status === 'upcoming') ??
-    todaySchedule.candidateWorkBlocks[0] ??
+  const candidateBlock = todaySchedule.openBlocks.find((block) => block.status === 'active') ??
+    todaySchedule.openBlocks.find((block) => block.status === 'upcoming') ??
+    todaySchedule.openBlocks[0] ??
     null
-  const suggestedBlocks = todaySchedule.candidateWorkBlocks
+  const suggestedBlocks = todaySchedule.openBlocks
     .slice(0, 4)
-    .map((block) => `${block.recommendedUse}: ${block.localRange} (${block.durationMinutes} min)`)
-  const summaryText = timedEventsToday.length
-    ? `${timedEventsToday.length} event${timedEventsToday.length === 1 ? '' : 's'} - ${todaySchedule.candidateWorkBlocks.length} usable block${todaySchedule.candidateWorkBlocks.length === 1 ? '' : 's'}.`
-    : `No timed events - ${todaySchedule.candidateWorkBlocks.length} usable block${todaySchedule.candidateWorkBlocks.length === 1 ? '' : 's'}.`
+    .map(formatOpenBlockSummary)
+  const summaryText = getTodayScheduleSummary(scheduleContext)
   const inclusionReason =
     "Included because calendar events affect today's schedule or available work blocks."
   const evidenceFields = [
     { label: 'Timed events today', value: timedEventsToday.length },
-    { label: 'Usable blocks today', value: todaySchedule.candidateWorkBlocks.length },
-    bestFreeBlock ? { label: 'Largest open span', value: formatRange(bestFreeBlock.start, bestFreeBlock.end) } : null,
+    { label: 'Usable blocks today', value: todaySchedule.openBlocks.length },
+    candidateBlock ? { label: 'Next usable block', value: candidateBlock.localRange } : null,
   ].filter(Boolean)
   const calendarSourceUrl = getSafeSourceUrl(
     timedEventsToday.find((event) => event.htmlLink)?.htmlLink,
@@ -2185,11 +2256,13 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       title: "Today's schedule",
       summary: summaryText,
       detailSections: [
-        { title: 'Status', items: [`${timedEventsToday.length} event${timedEventsToday.length === 1 ? '' : 's'} and ${todaySchedule.candidateWorkBlocks.length} usable block${todaySchedule.candidateWorkBlocks.length === 1 ? '' : 's'} today.`] },
+        { title: 'Status', items: [summaryText] },
         {
           title: 'Key details',
           items: [
             ...eventLines,
+            ...todaySchedule.deadlines.map((deadline) => `${deadline.title}: ${deadline.timing}`),
+            ...todaySchedule.exams.map((exam) => `${exam.title}: ${exam.timing}`),
             ...todaySchedule.mealWindows.map((meal) => `${meal.label}: ${meal.localRange}`),
           ].slice(0, 8),
         },
@@ -2227,36 +2300,35 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
         scheduleKind: 'today',
         todayScheduleSummary: {
           eventCount: timedEventsToday.length,
-          usableBlockCount: todaySchedule.candidateWorkBlocks.length,
+          usableBlockCount: todaySchedule.openBlocks.length,
           workloadLevel: todaySchedule.workloadLevel,
         },
+        scheduleContextDebug: scheduleContext.debug,
       },
     }),
   ]
 
   if (candidateBlock) {
-    const blockSubtitle = getLiveScheduleSubtitle(candidateBlock, now) ||
-      `${candidateBlock.localRange} - ${candidateBlock.durationMinutes} min usable`
+    const blockSubtitle = formatOpenBlockSummary(candidateBlock)
 
     cards.push(buildCard({
       id: `schedule-focus-${candidateBlock.id}`,
       category: 'Calendar',
       tone: 'Focus Block',
-      urgency: candidateBlock.travelRisk || !candidateBlock.isBeforeSleepCutoff ? 4 : 3,
+      urgency: !candidateBlock.isBeforeSleepCutoff ? 4 : 3,
       title: 'Open work block',
       summary: blockSubtitle,
       detailSections: [
-        { title: 'Status', items: [`${candidateBlock.localRange} - ${candidateBlock.durationMinutes} min usable.`] },
+        { title: 'Status', items: [blockSubtitle] },
         {
           title: 'Suggested action',
           items: [
             candidateBlock.recommendedUse,
             candidateBlock.overlapsMeal ? 'Meal overlap: keep this lighter or split it.' : '',
-            candidateBlock.travelRisk ? candidateBlock.travelRisk.summary : '',
             !candidateBlock.isBeforeSleepCutoff ? 'Past sleep cutoff: use a shorter pass or reschedule.' : '',
           ].filter(Boolean),
         },
-        { title: 'Source', items: ['Calendar open space with meal, sleep, and travel checks.'] },
+        { title: 'Source', items: ['Calendar open space with wake, sleep, and meal checks.'] },
       ],
       actionLabel: 'Use this block',
       source: 'Google Calendar',
@@ -2289,44 +2361,9 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     }))
   }
 
-  const nextMeal = getNextMealWindow(todaySchedule.mealWindows, now)
-
-  if (nextMeal) {
-    cards.push(buildCard({
-      id: `schedule-meal-${nextMeal.meal}-${now.toISOString().slice(0, 10)}`,
-      category: 'Calendar',
-      tone: 'Meal',
-      urgency: 1,
-      title: nextMeal.label,
-      summary: `${nextMeal.localRange} - keep flexible`,
-      detailSections: [
-        { title: 'Status', items: [`${nextMeal.label}: ${nextMeal.localRange}.`] },
-        { title: 'Suggested action', items: ['Keep deep work out of this window unless there is no better block.'] },
-        { title: 'Source', items: ['Default meal protection window.'] },
-      ],
-      actionLabel: 'Keep flexible',
-      source: 'Google Calendar',
-      sourceStatus,
-      estimatedTime: `${nextMeal.durationMinutes} min`,
-      dueDate: nextMeal.start,
-      createdAt,
-      inclusionReason: 'Included because meal windows protect realistic schedule blocks.',
-      evidenceFields: [{ label: 'Meal window', value: nextMeal.localRange }],
-      sourceMetadata: buildScheduleMetadata({
-        sourceDetail: 'Meal Window',
-        groupName: "Today's Schedule",
-        inclusionReason: 'Included because meal windows protect realistic schedule blocks.',
-        evidenceFields: [{ label: 'Meal window', value: nextMeal.localRange }],
-        metadataOptions,
-        calendarSourceUrl,
-        snapshot,
-      }, now),
-    }))
-  }
-
-  const lookaheadExam = todaySchedule.examsTodayTomorrowSoon.find((exam) => exam.daysUntilExam === 1) ??
-    todaySchedule.examsTodayTomorrowSoon.find((exam) => exam.daysUntilExam === 0) ??
-    todaySchedule.examsTodayTomorrowSoon[0]
+  const lookaheadExam = todaySchedule.exams.find((exam) => exam.daysUntilExam === 0) ??
+    todaySchedule.exams.find((exam) => exam.daysUntilExam === 1) ??
+    null
 
   if (lookaheadExam) {
     cards.push(buildCard({
@@ -2403,32 +2440,27 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
         calendarSourceUrl,
         snapshot,
       }, now),
+      sourcePayload: {
+        scheduleKind: 'travel-warning',
+      },
     }))
   }
+
+  const lookaheadSummary = getLookaheadSummary(scheduleContext)
+  const lookaheadDetailLines = getLookaheadDetailLines(scheduleContext)
 
   cards.push(buildCard({
     id: `schedule-lookahead-${now.toISOString().slice(0, 10)}`,
     category: 'Calendar',
     tone: 'Look Ahead',
-    urgency: lookAheadSchedule.days.some((day) => day.workloadLevel === 'heavy') ? 3 : 2,
+    urgency: lookahead.days.some((day) => day.workloadLevel === 'heavy') ? 3 : 2,
     title: 'Next 7 days',
-    summary: lookAheadSchedule.summary,
+    summary: lookaheadSummary,
     detailSections: [
-      { title: 'Status', items: [lookAheadSchedule.summary] },
+      { title: 'Status', items: [lookaheadSummary] },
       {
         title: 'Key details',
-        items: lookAheadSchedule.days.map((day) => {
-          const lead = `${day.label}:`
-          const items = [
-            day.exams[0]?.title,
-            day.assignments[0]?.title,
-            day.adminDeadlines[0]?.title,
-            day.calendarEvents[0]?.title,
-            day.workloadLevel === 'light' ? 'Light workload' : '',
-            day.workloadLevel === 'heavy' ? 'Heavy workload' : '',
-          ].filter(Boolean)
-          return `${lead} ${items.slice(0, 2).join(', ') || 'No major schedule load'}`
-        }),
+        items: lookaheadDetailLines.length ? lookaheadDetailLines : ['No major schedule items in the next 7 days.'],
       },
       { title: 'Source', items: ['Calendar plus assignments, exams, admin, applications, and projects.'] },
     ],
@@ -2439,21 +2471,25 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     dueDate: null,
     createdAt,
     inclusionReason: 'Included because the next week changes what today should protect.',
-    evidenceFields: [{ label: 'Week workload', value: lookAheadSchedule.summary }],
+    evidenceFields: [{ label: 'Week workload', value: lookaheadSummary }],
     sourceMetadata: buildScheduleMetadata({
       sourceDetail: 'Lookahead',
       groupName: "Today's Schedule",
       inclusionReason: 'Included because the next week changes what today should protect.',
-      evidenceFields: [{ label: 'Week workload', value: lookAheadSchedule.summary }],
+      evidenceFields: [{ label: 'Week workload', value: lookaheadSummary }],
       metadataOptions,
       calendarSourceUrl,
       snapshot,
     }, now),
     sourcePayload: {
       scheduleKind: 'lookahead',
-      lookAheadSchedule,
+      scheduleContext,
     },
   }))
+
+  if (import.meta.env?.DEV) {
+    console.debug('Northline ScheduleContext v1 diagnostics', scheduleContext.debug)
+  }
 
   return cards
 }

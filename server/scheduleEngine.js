@@ -25,7 +25,7 @@ function parseDate(value) {
   }
 
   const text = String(value).trim()
-  const dateOnly = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/)
+  const dateOnly = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/)
 
   if (dateOnly) {
     const date = new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
@@ -131,6 +131,24 @@ export function formatScheduleTime(value) {
 export function formatScheduleRange(start, end) {
   const startLabel = formatScheduleTime(start)
   const endLabel = formatScheduleTime(end)
+  return startLabel && endLabel ? `${startLabel}-${endLabel}` : startLabel || endLabel
+}
+
+function formatExactScheduleTime(value) {
+  const date = parseDate(value)
+  if (!date) {
+    return ''
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date)
+}
+
+function formatExactScheduleRange(start, end) {
+  const startLabel = formatExactScheduleTime(start)
+  const endLabel = formatExactScheduleTime(end)
   return startLabel && endLabel ? `${startLabel}-${endLabel}` : startLabel || endLabel
 }
 
@@ -326,6 +344,33 @@ function normalizeEvents(calendarSnapshot = {}) {
         durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
         isAllDay: Boolean(event.isAllDay),
         location: cleanText(event.location, 100) || '',
+        htmlLink: event.htmlLink || '',
+        source: 'Google Calendar',
+      }
+    })
+    .filter(Boolean)
+}
+
+function normalizeContextEvents(calendarSnapshot = {}) {
+  return (Array.isArray(calendarSnapshot.events) ? calendarSnapshot.events : [])
+    .map((event) => {
+      const start = parseDate(event.start)
+      const end = parseDate(event.end)
+      if (!start || !end) {
+        return null
+      }
+
+      return {
+        id: event.id ?? `${event.title}-${event.start}`,
+        title: cleanText(event.title || event.summary || 'Untitled event', 100),
+        start: start.toISOString(),
+        end: end.toISOString(),
+        startLocal: formatExactScheduleTime(start),
+        endLocal: formatExactScheduleTime(end),
+        localRange: formatExactScheduleRange(start, end),
+        durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
+        isAllDay: Boolean(event.isAllDay),
+        location: cleanText(event.location, 100) || '',
         source: 'Google Calendar',
       }
     })
@@ -465,8 +510,13 @@ function buildTravelWarnings(events) {
     if (!currentEnd || !nextStart) {
       continue
     }
+    const currentLocation = cleanText(current.location, 80).toLowerCase()
+    const nextLocation = cleanText(next.location, 80).toLowerCase()
+    if (!currentLocation || !nextLocation || currentLocation === nextLocation) {
+      continue
+    }
     const gapMinutes = Math.round((nextStart.getTime() - currentEnd.getTime()) / 60000)
-    const requiredBufferMinutes = getTravelBufferMinutes(current.location, next.location)
+    const requiredBufferMinutes = Math.max(15, getTravelBufferMinutes(current.location, next.location))
     if (gapMinutes >= 0 && gapMinutes < requiredBufferMinutes) {
       warnings.push({
         id: `travel-${current.id}-${next.id}`,
@@ -643,6 +693,211 @@ function buildLookAhead({ now, events, assignments, exams, projects, adminDeadli
       lightDays.length ? `${lightDays[0].label} looks light` : '',
     ].filter(Boolean).join(' - ') || 'No major load spike found.',
   }
+}
+
+function getCalendarMode(calendarSnapshot = {}) {
+  return calendarSnapshot.status || calendarSnapshot.mode || 'not_connected'
+}
+
+function getRelativeDayLabel(date, now) {
+  const daysUntil = getDaysUntil(date, now)
+  if (daysUntil === 0) {
+    return 'Today'
+  }
+  if (daysUntil === 1) {
+    return 'Tomorrow'
+  }
+
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+  }).format(parseDate(date) ?? date)
+}
+
+function normalizeSearchText(value) {
+  return cleanText(value, 160)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+function isCalendarExamDuplicate(event, examsForDay = []) {
+  const eventText = normalizeSearchText([event.title, event.location].filter(Boolean).join(' '))
+
+  if (!eventText || !/\b(exam|quiz|midterm|final|test)\b/.test(eventText)) {
+    return false
+  }
+
+  return examsForDay.some((exam) => {
+    const titleText = normalizeSearchText(exam.title)
+    const courseText = normalizeSearchText(exam.course)
+    return (titleText && eventText.includes(titleText)) ||
+      (courseText && eventText.includes(courseText) && /\b(exam|quiz|midterm|final|test)\b/.test(eventText))
+  })
+}
+
+function buildSourceWarnings(calendarSnapshot = {}, sheetsTabs = {}) {
+  const warnings = []
+  const calendarMode = getCalendarMode(calendarSnapshot)
+
+  if (calendarMode !== 'live') {
+    warnings.push({
+      source: 'Google Calendar',
+      message: calendarSnapshot.message || 'Calendar lookahead is unavailable.',
+      severity: calendarMode === 'error' ? 'error' : 'warning',
+    })
+  } else if (Number(calendarSnapshot.window?.lookaheadDays ?? 0) < 7) {
+    warnings.push({
+      source: 'Google Calendar',
+      message: 'Calendar snapshot did not include a full 7-day lookahead window.',
+      severity: 'warning',
+    })
+  }
+
+  if (sheetsTabs.tabErrors?.exams) {
+    warnings.push({
+      source: 'Google Sheets Exams',
+      message: sheetsTabs.tabErrors.exams,
+      severity: 'warning',
+    })
+  }
+
+  return warnings
+}
+
+function normalizeOpenBlockForContext(block) {
+  return {
+    id: block.id,
+    start: block.start,
+    end: block.end,
+    startLocal: block.startLocal,
+    endLocal: block.endLocal,
+    localRange: block.localRange,
+    durationMinutes: block.durationMinutes,
+    status: block.status,
+    type: block.type,
+    isBeforeSleepCutoff: block.isBeforeSleepCutoff,
+    overlapsMeal: block.overlapsMeal,
+    travelRisk: null,
+    label: block.label,
+    recommendedUse: block.recommendedUse,
+  }
+}
+
+export function buildScheduleContext({
+  calendarSnapshot = {},
+  sheetsTabs = {},
+  settings: rawSettings = null,
+  diningSnapshot = {},
+  whoopSnapshot = {},
+  brownEventsSnapshot = {},
+  now = new Date(),
+} = {}) {
+  const engine = buildScheduleEngine({
+    calendarSnapshot,
+    sheetsTabs,
+    settings: rawSettings,
+    diningSnapshot,
+    whoopSnapshot,
+    brownEventsSnapshot,
+    now,
+  })
+  const settings = normalizeSettings(rawSettings ?? sheetsTabs.settings ?? {})
+  const today = startOfLocalDay(now)
+  const wakeTime = dateAtClock(today, settings.wakeTime, DEFAULTS.wakeTime)
+  const sleepTime = dateAtClock(today, settings.sleepTime, DEFAULTS.sleepTime)
+  if (sleepTime <= wakeTime) {
+    sleepTime.setDate(sleepTime.getDate() + 1)
+  }
+
+  const contextEvents = normalizeContextEvents(calendarSnapshot)
+  const assignments = normalizeAssignments(sheetsTabs, now)
+  const exams = normalizeExams(sheetsTabs, now)
+  const projects = normalizeProjects(sheetsTabs, now)
+  const adminDeadlines = normalizeAdmin(sheetsTabs, now)
+  const sourceWarnings = buildSourceWarnings(calendarSnapshot, sheetsTabs)
+  const todayEvents = contextEvents
+    .filter((event) => isSameLocalDay(event.start, now))
+    .sort((left, right) => parseDate(left.start) - parseDate(right.start))
+  const todayAssignments = assignments
+    .filter((item) => item.daysUntilDue !== null && item.daysUntilDue <= 1)
+    .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDue), type: 'assignment' }))
+  const todayAdminDeadlines = adminDeadlines
+    .filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline <= 1)
+    .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDeadline), type: 'admin' }))
+  const todayExams = exams
+    .filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 1)
+    .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilExam), type: 'exam' }))
+  const openBlocks = (engine.todaySchedule?.candidateWorkBlocks ?? []).map(normalizeOpenBlockForContext)
+  const lookaheadDays = Array.from({ length: 7 }, (_, offset) => {
+    const daysUntil = offset + 1
+    const date = addDays(today, daysUntil)
+    const dateKey = getDateKey(date)
+    const examsForDay = exams.filter((item) => item.daysUntilExam === daysUntil)
+    const calendarEvents = contextEvents
+      .filter((event) => isSameLocalDay(event.start, date))
+      .filter((event) => !isCalendarExamDuplicate(event, examsForDay))
+      .sort((left, right) => parseDate(left.start) - parseDate(right.start))
+      .slice(0, 6)
+    const day = {
+      date: dateKey,
+      label: getRelativeDayLabel(date, now),
+      calendarEvents,
+      assignmentsDue: assignments.filter((item) => item.daysUntilDue === daysUntil),
+      exams: examsForDay,
+      adminDeadlines: adminDeadlines.filter((item) => item.daysUntilDeadline === daysUntil),
+      projectDeadlines: projects.filter((item) => item.daysUntilDeadline === daysUntil && item.priority >= 3),
+      workloadLevel: 'normal',
+    }
+
+    day.workloadLevel = classifyWorkload({
+      calendarEvents: day.calendarEvents,
+      assignments: day.assignmentsDue,
+      exams: day.exams,
+      adminDeadlines: day.adminDeadlines,
+      majorProjectDeadlines: day.projectDeadlines,
+    })
+
+    return day
+  })
+  const adminDeadlinesWithin30Days = adminDeadlines
+    .filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline >= 0 && item.daysUntilDeadline <= 30)
+    .sort((left, right) => (left.daysUntilDeadline ?? 99) - (right.daysUntilDeadline ?? 99))
+    .slice(0, 5)
+
+  const scheduleContext = {
+    today: {
+      date: getDateKey(today),
+      timezone: settings.timezone,
+      wakeTime: wakeTime.toISOString(),
+      sleepTime: sleepTime.toISOString(),
+      wakeTimeLocal: formatScheduleTime(wakeTime),
+      sleepTimeLocal: formatScheduleTime(sleepTime),
+      fixedEvents: todayEvents,
+      openBlocks,
+      deadlines: [...todayAssignments, ...todayAdminDeadlines].slice(0, 6),
+      exams: todayExams.slice(0, 4),
+      mealWindows: engine.todaySchedule?.mealWindows ?? [],
+      workoutStatus: engine.todaySchedule?.workoutStatus ?? getWorkoutStatus(whoopSnapshot),
+      workloadLevel: engine.todaySchedule?.workloadLevel ?? 'normal',
+      travelWarnings: buildTravelWarnings(todayEvents),
+    },
+    lookahead: {
+      days: lookaheadDays,
+      adminDeadlinesWithin30Days,
+    },
+    debug: {
+      calendarEventsTodayCount: todayEvents.length,
+      calendarEventsNext7DaysCount: lookaheadDays.reduce((count, day) => count + day.calendarEvents.length, 0),
+      lookaheadDaysCount: lookaheadDays.length,
+      openBlocksCount: openBlocks.length,
+      assignmentsIncludedCount: assignments.filter((item) => item.daysUntilDue !== null && item.daysUntilDue <= 7).length,
+      examsIncludedCount: exams.filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 7).length,
+      sourceWarnings,
+    },
+  }
+
+  return scheduleContext
 }
 
 export function buildScheduleEngine({
