@@ -313,6 +313,57 @@ function normalizeApplications(tabs = {}, now = new Date()) {
     }))
 }
 
+function getTodoistDueDate(task) {
+  return task?.dueDate || task?.due?.date || task?.due?.datetime || null
+}
+
+function normalizeTodoistLabels(task) {
+  return Array.isArray(task?.labels)
+    ? task.labels.map((label) => cleanText(label, 80)).filter(Boolean)
+    : []
+}
+
+function isWaitingTodoistTask(task) {
+  const labels = normalizeTodoistLabels(task).map((label) => label.toLowerCase())
+
+  return labels.some((label) =>
+    ['waiting', 'wait', 'blocked', 'on hold', 'follow-up', 'follow up'].includes(label),
+  )
+}
+
+function normalizeTodoistTasks(todoistSnapshot = {}, now = new Date()) {
+  return (Array.isArray(todoistSnapshot.tasks) ? todoistSnapshot.tasks : [])
+    .map((task) => {
+      const title = cleanText(task.content || task.title, 100)
+      const dueDate = getTodoistDueDate(task)
+      const daysUntilDue = dueDate ? getDaysUntil(dueDate, now) : null
+      const labels = normalizeTodoistLabels(task)
+      const isWaiting = isWaitingTodoistTask(task)
+      const isDueToday = daysUntilDue === 0
+      const isOverdue = daysUntilDue !== null && daysUntilDue < 0
+
+      if (!title) {
+        return null
+      }
+
+      return {
+        id: task.id ?? title,
+        title,
+        dueDate,
+        daysUntilDue,
+        isDueToday,
+        isOverdue,
+        isWaiting,
+        labels,
+        projectName: cleanText(task.projectName, 80) || null,
+        priority: Number(task.priority ?? 1) || 1,
+        status: cleanText(task.status ?? 'open', 60) || 'open',
+        source: 'Todoist',
+      }
+    })
+    .filter(Boolean)
+}
+
 function inferMinutes(value, fallback = 60) {
   const text = cleanText(value, 80).toLowerCase()
   const number = Number(text.match(/\d+/)?.[0])
@@ -660,7 +711,7 @@ function classifyWorkload(day) {
   return 'normal'
 }
 
-function buildLookAhead({ now, events, assignments, exams, projects, adminDeadlines, applications }) {
+function buildLookAhead({ now, events, assignments, exams, projects, adminDeadlines, applications, todoistTasks }) {
   const today = startOfLocalDay(now)
   const days = Array.from({ length: 7 }, (_, index) => {
     const date = addDays(today, index)
@@ -674,6 +725,7 @@ function buildLookAhead({ now, events, assignments, exams, projects, adminDeadli
       adminDeadlines: adminDeadlines.filter((item) => item.daysUntilDeadline === index),
       applicationFollowUps: applications.filter((item) => item.daysUntilDeadline === index),
       majorProjectDeadlines: projects.filter((item) => item.daysUntilDeadline === index),
+      todoistTasks: todoistTasks.filter((item) => item.daysUntilDue === index),
       workloadLevel: 'normal',
     }
     day.workloadLevel = classifyWorkload(day)
@@ -791,6 +843,7 @@ export function buildScheduleContext({
   diningSnapshot = {},
   whoopSnapshot = {},
   brownEventsSnapshot = {},
+  todoistSnapshot = {},
   now = new Date(),
 } = {}) {
   const engine = buildScheduleEngine({
@@ -800,6 +853,7 @@ export function buildScheduleContext({
     diningSnapshot,
     whoopSnapshot,
     brownEventsSnapshot,
+    todoistSnapshot,
     now,
   })
   const settings = normalizeSettings(rawSettings ?? sheetsTabs.settings ?? {})
@@ -815,6 +869,7 @@ export function buildScheduleContext({
   const exams = normalizeExams(sheetsTabs, now)
   const projects = normalizeProjects(sheetsTabs, now)
   const adminDeadlines = normalizeAdmin(sheetsTabs, now)
+  const todoistTasks = normalizeTodoistTasks(todoistSnapshot, now)
   const sourceWarnings = buildSourceWarnings(calendarSnapshot, sheetsTabs)
   const todayEvents = contextEvents
     .filter((event) => isSameLocalDay(event.start, now))
@@ -847,6 +902,7 @@ export function buildScheduleContext({
       exams: examsForDay,
       adminDeadlines: adminDeadlines.filter((item) => item.daysUntilDeadline === daysUntil),
       projectDeadlines: projects.filter((item) => item.daysUntilDeadline === daysUntil && item.priority >= 3),
+      todoistTasks: todoistTasks.filter((item) => item.daysUntilDue === daysUntil),
       workloadLevel: 'normal',
     }
 
@@ -877,6 +933,8 @@ export function buildScheduleContext({
       openBlocks,
       deadlines: [...todayAssignments, ...todayAdminDeadlines].slice(0, 6),
       exams: todayExams.slice(0, 4),
+      todoistDueToday: engine.todaySchedule?.todoistDueToday ?? [],
+      todoistActionableToday: engine.todaySchedule?.todoistActionableToday ?? [],
       mealWindows: engine.todaySchedule?.mealWindows ?? [],
       workoutStatus: engine.todaySchedule?.workoutStatus ?? getWorkoutStatus(whoopSnapshot),
       workloadLevel: engine.todaySchedule?.workloadLevel ?? 'normal',
@@ -893,6 +951,7 @@ export function buildScheduleContext({
       openBlocksCount: openBlocks.length,
       assignmentsIncludedCount: assignments.filter((item) => item.daysUntilDue !== null && item.daysUntilDue <= 7).length,
       examsIncludedCount: exams.filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 7).length,
+      todoistDueTodayCount: todoistTasks.filter((item) => item.isDueToday).length,
       sourceWarnings,
     },
   }
@@ -907,6 +966,7 @@ export function buildScheduleEngine({
   diningSnapshot = {},
   whoopSnapshot = {},
   brownEventsSnapshot = {},
+  todoistSnapshot = {},
   now = new Date(),
 } = {}) {
   const settings = normalizeSettings(rawSettings ?? sheetsTabs.settings ?? {})
@@ -938,6 +998,7 @@ export function buildScheduleEngine({
   const projects = normalizeProjects(sheetsTabs, now)
   const adminDeadlines = normalizeAdmin(sheetsTabs, now)
   const applications = normalizeApplications(sheetsTabs, now)
+  const todoistTasks = normalizeTodoistTasks(todoistSnapshot, now)
   const lookAheadSchedule = buildLookAhead({
     now,
     events,
@@ -946,6 +1007,7 @@ export function buildScheduleEngine({
     projects,
     adminDeadlines,
     applications,
+    todoistTasks,
   })
   const todayLookahead = lookAheadSchedule.days[0] ?? { workloadLevel: 'normal' }
   const workoutStatus = getWorkoutStatus(whoopSnapshot)
@@ -983,6 +1045,18 @@ export function buildScheduleEngine({
     .filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 7)
     .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilExam), type: 'exam' }))
     .slice(0, 6)
+  const todoistDueToday = todoistTasks
+    .filter((item) => item.isDueToday)
+    .map((item) => ({ ...item, timing: 'today', type: 'todoist' }))
+    .slice(0, 6)
+  const todoistActionableToday = todoistTasks
+    .filter((item) => item.isDueToday || item.isOverdue || item.isWaiting)
+    .map((item) => ({
+      ...item,
+      timing: item.isOverdue ? 'overdue' : item.isDueToday ? 'today' : 'waiting',
+      type: 'todoist',
+    }))
+    .slice(0, 8)
 
   return {
     todaySchedule: {
@@ -1000,6 +1074,8 @@ export function buildScheduleEngine({
       candidateWorkoutBlocks,
       deadlinesTodayTomorrow,
       examsTodayTomorrowSoon,
+      todoistDueToday,
+      todoistActionableToday,
       travelWarnings,
       workoutStatus,
       workloadLevel: todayLookahead.workloadLevel,

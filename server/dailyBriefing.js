@@ -2807,6 +2807,7 @@ export function buildCompactBriefingContext({ body = {}, sourceSnapshots = {}, n
     diningSnapshot: brownDining,
     whoopSnapshot: whoop,
     brownEventsSnapshot: brownEvents,
+    todoistSnapshot: todoist,
     now,
   })
   const aiPreferenceSummary =

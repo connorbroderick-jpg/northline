@@ -996,7 +996,7 @@ async function resolveWeatherLocation(locationName) {
   }
 }
 
-async function getWeatherSnapshotForDiagnostic(locationName = '') {
+export async function getWeatherSnapshotForDiagnostic(locationName = '') {
   const location = await resolveWeatherLocation(locationName)
   const url = new URL('https://api.open-meteo.com/v1/forecast')
 

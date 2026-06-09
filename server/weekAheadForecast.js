@@ -265,13 +265,13 @@ function isCheckedValue(value) {
 }
 
 function sortByDate(left, right) {
-  return (parseDate(left.start ?? left.dueDate ?? left.deadline ?? left.reviewDate)?.getTime() ?? Infinity) -
-    (parseDate(right.start ?? right.dueDate ?? right.deadline ?? right.reviewDate)?.getTime() ?? Infinity)
+  return (parseDate(left.start ?? left.dueDate ?? left.deadline ?? left.reviewDate ?? left.date)?.getTime() ?? Infinity) -
+    (parseDate(right.start ?? right.dueDate ?? right.deadline ?? right.reviewDate ?? right.date)?.getTime() ?? Infinity)
 }
 
 function sortByDateThenPriority(left, right) {
-  const leftDate = parseDate(left.dueDate ?? left.deadline ?? left.reviewDate)?.getTime() ?? Infinity
-  const rightDate = parseDate(right.dueDate ?? right.deadline ?? right.reviewDate)?.getTime() ?? Infinity
+  const leftDate = parseDate(left.dueDate ?? left.deadline ?? left.reviewDate ?? left.date)?.getTime() ?? Infinity
+  const rightDate = parseDate(right.dueDate ?? right.deadline ?? right.reviewDate ?? right.date)?.getTime() ?? Infinity
 
   if (leftDate !== rightDate) {
     return leftDate - rightDate
@@ -397,6 +397,7 @@ function compactWeeklyCalendar(snapshot = {}, now = new Date()) {
       timedEventCount: dayEvents.filter((event) => !event.isAllDay).length,
       allDayCount: dayEvents.filter((event) => event.isAllDay).length,
       busyMinutes,
+      calendarEvents: dayEvents.map(compactCalendarEvent),
       importantEvents: dayEvents.filter(isImportantCalendarEvent).slice(0, 3).map(compactCalendarEvent),
       shape:
         busyMinutes >= 360 || dayEvents.length >= 4
@@ -448,6 +449,24 @@ function compactAssignment(assignment, now) {
     type: normalizeOptionalText(assignment.type, 50),
     estimatedTime: normalizeOptionalText(assignment.estimatedTimeCommitment, 50),
     note: normalizeOptionalText(assignment.notes, 110),
+  }
+}
+
+function compactExam(exam, now) {
+  const date = exam.date ?? exam.examDate ?? exam.dueDate ?? null
+  const daysUntilExam = getDaysUntil(date, now)
+
+  return {
+    exam: normalizeOptionalText(exam.title ?? exam.exam ?? exam.name, 110),
+    course: normalizeOptionalText(exam.course, 50),
+    type: normalizeOptionalText(exam.type, 50),
+    date: normalizeOptionalText(date, 40),
+    daysUntilExam,
+    status: normalizeOptionalText(exam.status, 50) ?? 'Unknown',
+    priority: getPriorityValue(exam),
+    location: normalizeOptionalText(exam.location, 80),
+    topics: normalizeOptionalText(exam.topics, 120),
+    note: normalizeOptionalText(exam.notes, 110),
   }
 }
 
@@ -538,6 +557,7 @@ function isActionableApplication(application) {
 
 function compactWeeklySheets(tabs = {}, now = new Date()) {
   const assignments = Array.isArray(tabs.assignments) ? tabs.assignments : []
+  const exams = Array.isArray(tabs.exams) ? tabs.exams : []
   const topics = Array.isArray(tabs.topics) ? tabs.topics : []
   const projects = Array.isArray(tabs.projects) ? tabs.projects : []
   const admin = Array.isArray(tabs.admin) ? tabs.admin : []
@@ -586,6 +606,20 @@ function compactWeeklySheets(tabs = {}, now = new Date()) {
         .filter((assignment) => typeof assignment.daysUntilDue === 'number' && assignment.daysUntilDue > WEEK_LOOKAHEAD_DAYS && assignment.daysUntilDue <= 14 && assignment.priority >= 3)
         .sort(sortByDateThenPriority)
         .slice(0, 3),
+    },
+    exams: {
+      thisWeek: exams
+        .filter((exam) => (exam.title || exam.exam || exam.name) && isOpenStatus(exam.status))
+        .map((exam) => compactExam(exam, now))
+        .filter((exam) => typeof exam.daysUntilExam === 'number' && exam.daysUntilExam >= 0 && exam.daysUntilExam <= WEEK_LOOKAHEAD_DAYS)
+        .sort(sortByDateThenPriority)
+        .slice(0, 8),
+      overdueNeedsReview: exams
+        .filter((exam) => (exam.title || exam.exam || exam.name) && isOpenStatus(exam.status))
+        .map((exam) => compactExam(exam, now))
+        .filter((exam) => typeof exam.daysUntilExam === 'number' && exam.daysUntilExam < 0)
+        .sort(sortByDateThenPriority)
+        .slice(0, 4),
     },
     topics: {
       reviewThisWeek: topics
@@ -1029,6 +1063,10 @@ function applyWeekContextBudget(context) {
   trimmedContext.googleCalendar.openBlocksToday = trimmedContext.googleCalendar.openBlocksToday.slice(0, 2)
   trimmedContext.googleSheets.assignments.dueThisWeek =
     trimmedContext.googleSheets.assignments.dueThisWeek.slice(0, 5)
+  trimmedContext.googleSheets.exams.thisWeek =
+    trimmedContext.googleSheets.exams.thisWeek.slice(0, 5)
+  trimmedContext.googleSheets.exams.overdueNeedsReview =
+    trimmedContext.googleSheets.exams.overdueNeedsReview.slice(0, 2)
   trimmedContext.googleSheets.topics.reviewThisWeek =
     trimmedContext.googleSheets.topics.reviewThisWeek.slice(0, 4)
   trimmedContext.googleSheets.topics.undigitizedRisks =
@@ -1113,6 +1151,7 @@ export function buildCompactWeekAheadContext({ body = {}, sourceSnapshots = {}, 
       sheets: {
         overdueAssignments: compactContext.googleSheets.assignments.overdue.length,
         assignmentsDueThisWeek: compactContext.googleSheets.assignments.dueThisWeek.length,
+        examsThisWeek: compactContext.googleSheets.exams.thisWeek.length,
         topicsForReview: compactContext.googleSheets.topics.reviewThisWeek.length,
         activeProjects: compactContext.googleSheets.projects.active.length,
         adminDeadlines: compactContext.googleSheets.admin.deadlinesThisWeek.length,

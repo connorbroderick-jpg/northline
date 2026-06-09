@@ -13,9 +13,11 @@ const [
   aiSuggestions,
   brownDining,
   brownEvents,
+  combinedContextDiagnostic,
   dailyBriefing,
   googleCalendar,
   googleSheets,
+  parsingFilteringDiagnostic,
   sourceSnapshotDiagnostic,
   todoistTasks,
   weekAheadForecast,
@@ -25,9 +27,11 @@ const [
   import('./aiSuggestions.js'),
   import('./brownDining.js'),
   import('./brownEvents.js'),
+  import('./combinedContextDiagnostic.js'),
   import('./dailyBriefing.js'),
   import('./googleCalendar.js'),
   import('./googleSheets.js'),
+  import('./parsingFilteringDiagnostic.js'),
   import('./sourceSnapshotDiagnostic.js'),
   import('./todoistTasks.js'),
   import('./weekAheadForecast.js'),
@@ -43,9 +47,19 @@ const {
 const { generateAiSuggestion } = aiSuggestions
 const { getBrownDiningSnapshot } = brownDining
 const { getBrownEventsSnapshot } = brownEvents
+const {
+  buildCombinedContextDiagnostic,
+  isCombinedContextDiagnosticEnabled,
+  renderCombinedContextDiagnostic,
+} = combinedContextDiagnostic
 const { generateDailyBriefing } = dailyBriefing
 const { getGoogleCalendarSnapshot } = googleCalendar
 const { getGoogleSheetsSnapshot } = googleSheets
+const {
+  buildParsingFilteringDiagnostic,
+  isParsingFilteringDiagnosticEnabled,
+  renderParsingFilteringDiagnostic,
+} = parsingFilteringDiagnostic
 const {
   buildSourceSnapshotDiagnostic,
   isSourceSnapshotDiagnosticEnabled,
@@ -360,6 +374,70 @@ app.get('/api/dev/source-snapshot-diagnostic', async (request, response) => {
         error instanceof Error
           ? sanitizeDiagnosticErrorMessage(error.message)
           : 'Unable to build source snapshot diagnostic.',
+    })
+  }
+})
+
+app.get('/api/dev/parsing-filtering-diagnostic', async (request, response) => {
+  if (!isParsingFilteringDiagnosticEnabled()) {
+    response.status(404).json({
+      error: 'Parsing/filtering diagnostics are available only in development.',
+    })
+    return
+  }
+
+  try {
+    const diagnostic = await buildParsingFilteringDiagnostic({
+      weatherLocation:
+        getQueryStringValue(request.query, 'weatherLocation') ||
+        getQueryStringValue(request.query, 'location'),
+    })
+    const format = getQueryStringValue(request.query, 'format').toLowerCase()
+
+    if (format === 'text') {
+      response.type('text/plain').send(renderParsingFilteringDiagnostic(diagnostic))
+      return
+    }
+
+    response.json(diagnostic)
+  } catch (error) {
+    response.status(500).json({
+      error:
+        error instanceof Error
+          ? sanitizeDiagnosticErrorMessage(error.message)
+          : 'Unable to build parsing/filtering diagnostic.',
+    })
+  }
+})
+
+app.get('/api/dev/combined-context-diagnostic', async (request, response) => {
+  if (!isCombinedContextDiagnosticEnabled()) {
+    response.status(404).json({
+      error: 'Combined context diagnostics are available only in development.',
+    })
+    return
+  }
+
+  try {
+    const diagnostic = await buildCombinedContextDiagnostic({
+      weatherLocation:
+        getQueryStringValue(request.query, 'weatherLocation') ||
+        getQueryStringValue(request.query, 'location'),
+    })
+    const format = getQueryStringValue(request.query, 'format').toLowerCase()
+
+    if (format === 'text') {
+      response.type('text/plain').send(renderCombinedContextDiagnostic(diagnostic))
+      return
+    }
+
+    response.json(diagnostic)
+  } catch (error) {
+    response.status(500).json({
+      error:
+        error instanceof Error
+          ? sanitizeDiagnosticErrorMessage(error.message)
+          : 'Unable to build combined context diagnostic.',
     })
   }
 })
