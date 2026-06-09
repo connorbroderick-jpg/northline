@@ -905,6 +905,14 @@ function makeExpandedSections(template) {
   ].filter((section) => section.items.some(Boolean))
 }
 
+function getTemplateExpandedSections(suggestion) {
+  const visibleDetailSections = Array.isArray(suggestion.detailSections)
+    ? suggestion.detailSections.filter((section) => !isSourceDetailSection(section))
+    : []
+
+  return visibleDetailSections.length ? visibleDetailSections : null
+}
+
 function formatEventDate(value) {
   if (!value) {
     return ''
@@ -1037,14 +1045,15 @@ function getSourceTemplateBase(suggestion) {
     title: cleanDisplayTitle(suggestion),
     subtitle: cleanDisplayText(getCompactSubtitle(suggestion)),
     status: cleanDisplayText(suggestion.summary || suggestion.short || suggestion.detail),
-    lastStep: getDetailItemsByTitle(suggestion, /^(last step|key details|details)$/i)[0] || 'Not started.',
+    lastStep: getDetailItemsByTitle(suggestion, /^(last step|last moved|key details|details)$/i)[0] || 'No recent update',
     nextStep:
-      getDetailItemsByTitle(suggestion, /^(next step|suggested action|action)$/i)[0] ||
+      getDetailItemsByTitle(suggestion, /^(next step|next move|suggested action|action)$/i)[0] ||
       suggestion.recommendedAction ||
       suggestion.actionLabel ||
-      'Review the source and choose the next step.',
+      'Clarify next action',
     whyShown: getInclusionReason(suggestion) || suggestion.why || 'This card changes what should get attention.',
     source: getTemplateSource(suggestion),
+    expandedSections: getTemplateExpandedSections(suggestion),
     section: null,
   }
 }
@@ -1060,8 +1069,8 @@ function getProjectTemplate(suggestion, base) {
     : ''
   const priority = Number(payload.priority ?? getEvidenceValue(suggestion, 'Priority'))
   const nextStep =
-    cleanDisplayText(payload.nextStep || getEvidenceValue(suggestion, 'Next step')) ||
-    getDetailItemsByTitle(suggestion, /^(next step|suggested action|action)$/i)[0]
+    cleanDisplayText(payload.nextStep || getEvidenceValue(suggestion, 'Next step') || getEvidenceValue(suggestion, 'Next move')) ||
+    getDetailItemsByTitle(suggestion, /^(next step|next move|suggested action|action)$/i)[0]
   const daysUntilDeadline =
     typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDaysFromToday(suggestion.dueDate)
   const isOverdue = daysUntilDeadline !== null && daysUntilDeadline < 0
@@ -1105,8 +1114,8 @@ function getProjectTemplate(suggestion, base) {
     title: cleanDisplayTitle(suggestion),
     subtitle,
     status: 'In progress.',
-    lastStep: cleanDisplayText(payload.lastWork || getEvidenceValue(suggestion, 'Last work') || payload.status || getEvidenceValue(suggestion, 'Status')) || 'No recent work recorded.',
-    nextStep: nextStep || 'Choose the next concrete task.',
+    lastStep: cleanDisplayText(payload.lastWork || getEvidenceValue(suggestion, 'Last work') || getEvidenceValue(suggestion, 'Last moved') || payload.status || getEvidenceValue(suggestion, 'Status')) || 'No recent update',
+    nextStep: nextStep || 'Clarify next action',
     whyShown: shouldPromoteProject
       ? 'Project is pinned, selected for today, overdue, or has a deadline within 7 days.'
       : 'Ongoing project context; not promoted above schedule, exams, or due work.',
@@ -1149,10 +1158,10 @@ function getWhoopTemplate(suggestion, base) {
       ...base,
       visibleTags: ['Workout Logged', 'Health'],
       title: 'Good workout today',
-      subtitle: 'Recovery only from here',
+      subtitle: 'Workout logged · recovery only',
       status: 'Workout already logged today.',
       lastStep: workoutType ? `${workoutType} was logged today.` : 'Workout was logged today.',
-      nextStep: 'Keep movement to mobility, stretching, walking, or rest.',
+      nextStep: 'Keep remaining work light.',
       whyShown: "Workout status changes today's schedule.",
       section: 'Context',
     }
@@ -1265,18 +1274,20 @@ function getScheduleTemplate(suggestion, base) {
     visibleTags,
     title: cleanDisplayTitle(suggestion),
     subtitle: cleanDisplayText(subtitle),
-    status: isTodaySchedule
-      ? "Today's schedule is summarized."
+      status: isTodaySchedule
+      ? suggestion.summary || "Today's schedule uses actual events and open blocks."
       : isMeal
       ? 'Meal window is protected.'
       : isTravel
         ? 'Travel buffer may be too tight.'
         : isLookahead
-          ? 'Next 7 days are summarized.'
+          ? suggestion.summary || 'Next 7 days use actual schedule objects.'
           : 'Open work block available.',
     lastStep: block
       ? `${block.localRange || timeLabel} is open.`
-      : 'Calendar checked successfully.',
+      : isLookahead
+        ? 'Look Ahead uses actual events, deadlines, and tasks.'
+        : 'Schedule uses actual calendar events and open blocks.',
     nextStep: isTodaySchedule
       ? 'Use the next usable block for the highest real priority.'
       : isMeal
@@ -1284,7 +1295,7 @@ function getScheduleTemplate(suggestion, base) {
       : isTravel
         ? 'Check whether the locations are actually the same.'
         : isLookahead
-          ? 'Use heavy days to protect review and lighter days for optional items.'
+          ? 'Use named days to protect review and lighter days for optional items.'
           : 'Use this block for one concrete priority.',
     whyShown: isTodaySchedule
       ? "Calendar events and open blocks determine today's plan."
@@ -1313,8 +1324,8 @@ function getAssignmentTemplate(suggestion, base) {
     title: cleanDisplayTitle(suggestion),
     subtitle: joinDisplayParts([dueLabel, usefulWorkload]) || base.subtitle,
     status: dueLabel ? `${dueLabel}.` : 'Assignment has a deadline.',
-    lastStep: getEvidenceValue(suggestion, 'Status') || base.lastStep || 'No recent work recorded.',
-    nextStep: base.nextStep || 'Schedule a work block.',
+    lastStep: getEvidenceValue(suggestion, 'Last moved') || base.lastStep || 'No recent update',
+    nextStep: base.nextStep || 'Clarify next action',
     whyShown: 'Due date, overdue status, or priority.',
     section: ['Overdue', 'Today', 'Tomorrow'].includes(stateTag) ? 'Active' : 'Context',
   }
@@ -1322,6 +1333,7 @@ function getAssignmentTemplate(suggestion, base) {
 
 function getAdminTemplate(suggestion, base) {
   const searchText = getSuggestionSearchText(suggestion)
+  const isApplication = normalizeCardKind(suggestion.cardType) === 'application' || getCategoryTag(suggestion) === 'Application'
   const stateTag = searchText.includes('submitted') ? 'Submitted' : searchText.includes('waiting') ? 'Waiting' : 'Upcoming'
   const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
   const waitingText = searchText.includes('email') ? 'waiting on email' : searchText.includes('waiting') ? 'waiting on reply' : ''
@@ -1329,11 +1341,11 @@ function getAdminTemplate(suggestion, base) {
 
   return {
     ...base,
-    visibleTags: [stateTag, 'Admin'],
+    visibleTags: [stateTag, isApplication ? 'Application' : 'Admin'],
     title: cleanDisplayTitle(suggestion),
     subtitle: joinDisplayParts([submittedText || dueLabel, waitingText || (stateTag === 'Submitted' && searchText.includes('overdue') ? 'deadline passed' : '')]) || dueLabel,
     status: stateTag === 'Waiting' ? 'Waiting on a response before this can move forward.' : base.status,
-    lastStep: getEvidenceValue(suggestion, 'Status') || base.lastStep || 'Not started.',
+    lastStep: getEvidenceValue(suggestion, 'Status') || base.lastStep || 'No recent update',
     nextStep: stateTag === 'Waiting' ? 'Follow up only when the waiting window has passed.' : base.nextStep,
     whyShown: stateTag === 'Waiting' ? 'Waiting admin item is being tracked.' : base.whyShown,
     section: stateTag === 'Upcoming' ? 'Active' : 'Needs Review',
@@ -1380,8 +1392,8 @@ function getExamTemplate(suggestion, base) {
   const location = cleanDisplayText(payload.location || getEvidenceValue(suggestion, 'Location'))
   const dateLabel = formatDueDate(suggestion.dueDate)
   const statusItem = getDetailItemsByTitle(suggestion, /^(status|state)$/i)[0]
-  const lastStepItem = getDetailItemsByTitle(suggestion, /^(last step|key details|details)$/i)[0]
-  const nextStepItem = getDetailItemsByTitle(suggestion, /^(next step|suggested action|action)$/i)[0]
+  const lastStepItem = getDetailItemsByTitle(suggestion, /^(last step|last moved|topics|key details|details)$/i)[0]
+  const nextStepItem = getDetailItemsByTitle(suggestion, /^(next step|next move|suggested action|action)$/i)[0]
   const whyShownItem = getDetailItemsByTitle(suggestion, /^(why shown|why flagged|why)$/i)[0]
 
   return {

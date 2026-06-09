@@ -19,6 +19,7 @@ const [
   googleSheets,
   parsingFilteringDiagnostic,
   sourceSnapshotDiagnostic,
+  templateDiagnostic,
   todoistTasks,
   weekAheadForecast,
   whoop,
@@ -33,6 +34,7 @@ const [
   import('./googleSheets.js'),
   import('./parsingFilteringDiagnostic.js'),
   import('./sourceSnapshotDiagnostic.js'),
+  import('./templateDiagnostic.js'),
   import('./todoistTasks.js'),
   import('./weekAheadForecast.js'),
   import('./whoop.js'),
@@ -65,6 +67,11 @@ const {
   isSourceSnapshotDiagnosticEnabled,
   renderSourceSnapshotDiagnostic,
 } = sourceSnapshotDiagnostic
+const {
+  buildTemplateDiagnostic,
+  isTemplateDiagnosticEnabled,
+  renderTemplateDiagnostic,
+} = templateDiagnostic
 const { getTodoistTasksSnapshot } = todoistTasks
 const { generateWeekAheadForecast } = weekAheadForecast
 const {
@@ -438,6 +445,38 @@ app.get('/api/dev/combined-context-diagnostic', async (request, response) => {
         error instanceof Error
           ? sanitizeDiagnosticErrorMessage(error.message)
           : 'Unable to build combined context diagnostic.',
+    })
+  }
+})
+
+app.get('/api/dev/template-diagnostic', async (request, response) => {
+  if (!isTemplateDiagnosticEnabled()) {
+    response.status(404).json({
+      error: 'Template diagnostics are available only in development.',
+    })
+    return
+  }
+
+  try {
+    const diagnostic = await buildTemplateDiagnostic({
+      weatherLocation:
+        getQueryStringValue(request.query, 'weatherLocation') ||
+        getQueryStringValue(request.query, 'location'),
+    })
+    const format = getQueryStringValue(request.query, 'format').toLowerCase()
+
+    if (format === 'text') {
+      response.type('text/plain').send(renderTemplateDiagnostic(diagnostic))
+      return
+    }
+
+    response.json(diagnostic)
+  } catch (error) {
+    response.status(500).json({
+      error:
+        error instanceof Error
+          ? sanitizeDiagnosticErrorMessage(error.message)
+          : 'Unable to build template diagnostic.',
     })
   }
 })

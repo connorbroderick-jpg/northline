@@ -130,6 +130,15 @@ export function normalizeSuggestionCard(card) {
     sourceUrl: card.sourceUrl || card.url || card.link || card.sourcePayload?.url || null,
     sourcePayload: card.sourcePayload ?? null,
     sourceMetadata,
+    subtitle: card.subtitle ?? short,
+    tags: Array.isArray(card.tags) ? card.tags : [],
+    icon: card.icon ?? null,
+    sourceLabel: card.sourceLabel ?? null,
+    updatedAt: card.updatedAt ?? sourceMetadata?.lastRefreshedAt ?? card.createdAt ?? new Date().toISOString(),
+    collapsed: card.collapsed ?? null,
+    expanded: card.expanded ?? null,
+    templateName: card.templateName ?? null,
+    genericTemplateUsed: Boolean(card.genericTemplateUsed),
     inclusionReason: card.inclusionReason || sourceMetadata?.inclusionReason || '',
     evidenceFields: Array.isArray(card.evidenceFields)
       ? card.evidenceFields

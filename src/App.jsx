@@ -1991,9 +1991,10 @@ function App() {
         diningSnapshot: brownDiningState,
         whoopSnapshot: whoopState,
         brownEventsSnapshot: brownEventsState,
+        todoistSnapshot: todoistState,
       },
     ),
-    [brownDiningState, brownEventsState, googleCalendarState, googleSheetsState.syncedAt, googleSheetsState.tabs, now, whoopState],
+    [brownDiningState, brownEventsState, googleCalendarState, googleSheetsState.syncedAt, googleSheetsState.tabs, now, todoistState, whoopState],
   )
   const brownEventsSuggestions = useMemo(
     () => buildBrownEventsSuggestionCards(
@@ -2018,8 +2019,10 @@ function App() {
     [brownDiningState, googleSheetsState.tabs.settings, now],
   )
   const weatherSuggestions = useMemo(
-    () => buildWeatherSuggestionCards(weatherState, now),
-    [now, weatherState],
+    () => buildWeatherSuggestionCards(weatherState, now, {
+      settings: googleSheetsState.tabs.settings,
+    }),
+    [googleSheetsState.tabs.settings, now, weatherState],
   )
   const whoopSuggestions = useMemo(
     () => buildWhoopSuggestionCards(

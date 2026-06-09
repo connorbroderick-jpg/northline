@@ -19,6 +19,158 @@ const SOURCE_URL_DENYLIST_HOSTS = new Set([
 const SOURCE_URL_SECRET_PATTERN =
   /(?:access_token|api[_-]?key|client_secret|refresh_token|id_token|authorization)=/i
 
+const CARD_TEMPLATE_DEFINITIONS = {
+  today_schedule: {
+    templateName: 'TodayScheduleTemplate',
+    cardType: 'today_schedule',
+    tags: ['Schedule', 'Today'],
+    icon: 'calendar-days',
+    sourceLabel: 'Google Calendar',
+  },
+  lookahead_schedule: {
+    templateName: 'WeekForecastTemplate',
+    cardType: 'lookahead_schedule',
+    tags: ['Look Ahead', 'Week'],
+    icon: 'calendar-range',
+    sourceLabel: 'Google Calendar',
+  },
+  focus_block: {
+    templateName: 'FocusBlockTemplate',
+    cardType: 'focus_block',
+    tags: ['Focus Block', 'Schedule'],
+    icon: 'clock',
+    sourceLabel: 'Google Calendar',
+  },
+  travel_conflict: {
+    templateName: 'TravelConflictTemplate',
+    cardType: 'travel_conflict',
+    tags: ['Conflict', 'Schedule'],
+    icon: 'route',
+    sourceLabel: 'Google Calendar',
+  },
+  exam_conflict: {
+    templateName: 'ExamConflictTemplate',
+    cardType: 'exam_conflict',
+    tags: ['Conflict', 'Exam'],
+    icon: 'alert-triangle',
+    sourceLabel: 'Google Calendar + Sheets',
+  },
+  assignment: {
+    templateName: 'AssignmentTemplate',
+    cardType: 'assignment',
+    tags: ['Upcoming', 'Assignment'],
+    icon: 'clipboard-list',
+    sourceLabel: 'Google Sheets',
+  },
+  exam: {
+    templateName: 'ExamTemplate',
+    cardType: 'exam',
+    tags: ['Upcoming', 'Exam'],
+    icon: 'graduation-cap',
+    sourceLabel: 'Google Sheets',
+  },
+  topic: {
+    templateName: 'TopicTemplate',
+    cardType: 'topic',
+    tags: ['Review', 'Topic'],
+    icon: 'book-open',
+    sourceLabel: 'Google Sheets',
+  },
+  project: {
+    templateName: 'ProjectTemplate',
+    cardType: 'project',
+    tags: ['Maintenance', 'Project'],
+    icon: 'folder-kanban',
+    sourceLabel: 'Google Sheets',
+  },
+  admin: {
+    templateName: 'AdminTemplate',
+    cardType: 'admin',
+    tags: ['Upcoming', 'Admin'],
+    icon: 'inbox',
+    sourceLabel: 'Google Sheets',
+  },
+  application: {
+    templateName: 'ApplicationTemplate',
+    cardType: 'application',
+    tags: ['In Progress', 'Application'],
+    icon: 'briefcase',
+    sourceLabel: 'Google Sheets',
+  },
+  task: {
+    templateName: 'TodoistTaskTemplate',
+    cardType: 'task',
+    tags: ['Today', 'Task'],
+    icon: 'check-square',
+    sourceLabel: 'Todoist',
+  },
+  weather: {
+    templateName: 'WeatherTemplate',
+    cardType: 'weather',
+    tags: ['Info', 'Weather'],
+    icon: 'cloud-sun',
+    sourceLabel: 'Weather',
+  },
+  dining: {
+    templateName: 'DiningTemplate',
+    cardType: 'dining',
+    tags: ['Dining'],
+    icon: 'utensils',
+    sourceLabel: 'Brown Dining',
+  },
+  health: {
+    templateName: 'HealthTemplate',
+    cardType: 'health',
+    tags: ['Health'],
+    icon: 'activity',
+    sourceLabel: 'WHOOP',
+  },
+  brown_event: {
+    templateName: 'BrownEventTemplate',
+    cardType: 'brown_event',
+    tags: ['Upcoming', 'Event'],
+    icon: 'map-pin',
+    sourceLabel: 'Brown Events',
+  },
+  data_issue: {
+    templateName: 'DataIssueTemplate',
+    cardType: 'data_issue',
+    tags: ['Issue', 'Data'],
+    icon: 'database-alert',
+    sourceLabel: 'Source',
+  },
+  generic: {
+    templateName: 'GenericTemplate',
+    cardType: null,
+    tags: ['Info'],
+    icon: 'sparkles',
+    sourceLabel: 'Northline',
+  },
+}
+
+const TEMPLATE_CATEGORY_KEYS = {
+  Assignment: 'assignment',
+  Exam: 'exam',
+  Projects: 'project',
+  Project: 'project',
+  Admin: 'admin',
+  Todoist: 'task',
+  Weather: 'weather',
+  Food: 'dining',
+  Health: 'health',
+  Campus: 'brown_event',
+  Data: 'data_issue',
+  School: 'topic',
+}
+
+const TEMPLATE_SOURCE_KEYS = {
+  todoist: 'task',
+  weather: 'weather',
+  whoop: 'health',
+  'brown dining': 'dining',
+  'brown events': 'brown_event',
+}
+
 function cleanText(value, maxLength = null) {
   const text = String(value ?? '')
     .replace(/<[^>]*>/g, ' ')
@@ -130,6 +282,106 @@ function formatDaysPhrase(days) {
   return `due in ${days} day${days === 1 ? '' : 's'}`
 }
 
+function capitalizeWords(value) {
+  return cleanText(value)
+    .toLowerCase()
+    .replace(/\b[a-z]/g, (letter) => letter.toUpperCase())
+}
+
+function formatStatusLabel(value, fallback = '') {
+  const text = cleanText(value || fallback)
+
+  if (!text) {
+    return ''
+  }
+
+  const normalizedText = text.toLowerCase().replace(/\s+/g, ' ').trim()
+  const statusLabels = {
+    'not started': 'Not started',
+    'early stages': 'Early stages',
+    'in progress': 'In progress',
+    reviewing: 'Reviewing',
+    submitted: 'Submitted',
+    studying: 'Studying',
+    ready: 'Ready',
+    completed: 'Completed',
+    considering: 'Considering',
+    interviewing: 'Interviewing',
+    offered: 'Offered',
+    withdrawn: 'Withdrawn',
+    declined: 'Declined',
+    unknown: 'Unknown',
+  }
+
+  return statusLabels[normalizedText] ?? capitalizeWords(text)
+}
+
+function formatPriorityLabel(value) {
+  const numericValue = Number(value)
+
+  if (!Number.isFinite(numericValue)) {
+    return ''
+  }
+
+  if (numericValue >= 4) {
+    return 'High priority'
+  }
+
+  if (numericValue >= 3) {
+    return 'Medium priority'
+  }
+
+  return ''
+}
+
+function formatDueFragment(days, absoluteDate = null) {
+  if (days === null || days === undefined) {
+    return absoluteDate ? `Due ${formatDate(absoluteDate)}` : ''
+  }
+
+  if (days < 0) {
+    return `${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'} overdue`
+  }
+
+  if (days === 0) {
+    return 'Due today'
+  }
+
+  if (days === 1) {
+    return 'Due tomorrow'
+  }
+
+  return `Due in ${days} day${days === 1 ? '' : 's'}`
+}
+
+function getWaitingSummary(value) {
+  const text = cleanText(value, 90)
+
+  if (!text) {
+    return ''
+  }
+
+  if (/email/i.test(text)) {
+    return 'waiting on email'
+  }
+
+  return `waiting on ${text.charAt(0).toLowerCase()}${text.slice(1)}`
+}
+
+function joinFragments(parts) {
+  return parts.filter(Boolean).join(' \u00b7 ')
+}
+
+function formatWorkloadFragment(value) {
+  const text = cleanText(value, 80)
+
+  if (!text) {
+    return ''
+  }
+
+  return /^\d+$/.test(text) ? `${text} tasks` : text
+}
+
 function getTodoistDateTitlePrefix(task) {
   if (!task.dueDate) {
     return 'Stale Task'
@@ -152,14 +404,14 @@ function getTodoistDateSignal(task) {
   }
 
   if (task.daysUntilDue === 0) {
-    return 'marked Do today'
+    return 'Due today'
   }
 
   if (task.daysUntilDue === 1) {
-    return 'marked Do tomorrow'
+    return 'Due tomorrow'
   }
 
-  return `scheduled for ${formatDate(task.dueDate)}`
+  return `Due ${formatDate(task.dueDate)}`
 }
 
 function getTodoistDateDetailLabel(task) {
@@ -384,7 +636,7 @@ function formatTopicDigitizationDetail(topic) {
     topic.level ? `Level: ${cleanText(topic.level, 60)}` : '',
     topic.learnedDate ? `Last reviewed: ${formatDate(topic.learnedDate)}` : '',
     topic.reviewDateObject ? `Review: ${formatDate(topic.reviewDateObject)}` : '',
-    topic.hasPriority ? `Priority: ${topic.priority}` : '',
+    topic.hasPriority ? formatPriorityLabel(topic.priority) : '',
   ]
     .filter(Boolean)
     .join(' / ')
@@ -908,23 +1160,27 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
         title,
         summary: subtitle || 'Exam needs review.',
         detailSections: [
+          {
+            title: 'When',
+            items: [exam.dateObject ? [formatDate(exam.dateObject), exam.locationLabel].filter(Boolean).join(' / ') : 'Date needs review'],
+          },
+          exam.course ? { title: 'Course', items: [exam.course] } : null,
           { title: 'Status', items: [getExamStatusText(exam)] },
           {
-            title: 'Last step',
+            title: 'Topics',
             items: [
-              exam.topicsList.length ? `Topics: ${exam.topicsList.join(', ')}` : '',
+              exam.topicsList.length ? exam.topicsList.join(', ') : '',
               exam.notes ? `Notes: ${cleanText(exam.notes, 140)}` : '',
             ].filter(Boolean).length
               ? [
-                  exam.topicsList.length ? `Topics: ${exam.topicsList.join(', ')}` : '',
+                  exam.topicsList.length ? exam.topicsList.join(', ') : '',
                   exam.notes ? `Notes: ${cleanText(exam.notes, 140)}` : '',
                 ].filter(Boolean)
               : ['No study detail recorded.'],
           },
-          { title: 'Next step', items: [getExamNextStep(exam.statusKey)] },
-          { title: 'Why shown', items: [whyShown || 'Exam row needs review.'] },
+          { title: 'Next move', items: [getExamNextStep(exam.statusKey)] },
           { title: 'Source', items: ['Google Sheets Exams tab'] },
-        ],
+        ].filter(Boolean),
         actionLabel: exam.needsReview ? 'Review exam row' : 'Review exam plan',
         source: 'Google Sheets',
         sourceStatus,
@@ -971,6 +1227,81 @@ function buildDetailText(sections) {
     })
     .filter(Boolean)
     .join(' ')
+}
+
+function normalizeCardType(value) {
+  return cleanText(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+
+function getTemplateKeyForCard(card) {
+  const explicitType = normalizeCardType(card.cardType)
+
+  if (explicitType && CARD_TEMPLATE_DEFINITIONS[explicitType]) {
+    return explicitType
+  }
+
+  const categoryKey = TEMPLATE_CATEGORY_KEYS[card.category]
+
+  if (categoryKey) {
+    return categoryKey
+  }
+
+  const sourceKey = TEMPLATE_SOURCE_KEYS[String(card.source ?? '').toLowerCase()]
+
+  if (sourceKey) {
+    return sourceKey
+  }
+
+  return 'generic'
+}
+
+function getTemplateUpdatedAt(card) {
+  return card.sourceMetadata?.lastRefreshedAt || card.createdAt || new Date().toISOString()
+}
+
+function applyCardTemplate(card) {
+  const templateKey = getTemplateKeyForCard(card)
+  const template = CARD_TEMPLATE_DEFINITIONS[templateKey] ?? CARD_TEMPLATE_DEFINITIONS.generic
+  const cardType = card.cardType ?? template.cardType ?? null
+  const tags = Array.isArray(card.tags) && card.tags.length ? card.tags : template.tags
+  const sourceLabel =
+    card.sourceLabel ||
+    card.sourceMetadata?.sourceDetail ||
+    card.sourceMetadata?.sourceName ||
+    template.sourceLabel ||
+    card.source
+  const updatedAt = getTemplateUpdatedAt(card)
+  const subtitle = cleanText(card.subtitle || card.summary, 180)
+  const collapsed = {
+    title: card.title,
+    subtitle,
+    tags,
+    icon: card.icon || template.icon,
+    sourceLabel,
+    updatedAt,
+  }
+  const expanded = {
+    sections: card.detailSections,
+    actionLabel: card.actionLabel,
+    source: sourceLabel,
+  }
+
+  return {
+    ...card,
+    cardType,
+    subtitle,
+    tags,
+    icon: card.icon || template.icon,
+    sourceLabel,
+    updatedAt,
+    collapsed,
+    expanded,
+    templateName: template.templateName,
+    genericTemplateUsed: templateKey === 'generic',
+  }
 }
 
 function buildCard({
@@ -1022,7 +1353,7 @@ function buildCard({
       }, createdAt ? new Date(createdAt) : new Date())
     : null
 
-  return {
+  return applyCardTemplate({
     id,
     cardType,
     category,
@@ -1050,7 +1381,7 @@ function buildCard({
         .join('|')
         .toLowerCase(),
     sourcePayload,
-  }
+  })
 }
 
 function inferTodoistCategory(task) {
@@ -1186,29 +1517,25 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
   const waitingCard = waitingTasks.length
     ? buildCard({
         id: `todoist-waiting-${createdAt.slice(0, 10)}`,
+        cardType: 'task',
         category: 'Todoist',
         tone: 'Waiting on',
         urgency: Math.max(...waitingTasks.map(getWaitingTaskUrgency)),
         title: 'Waiting items',
-        summary: `You are waiting on ${waitingTasks.length} blocked item${waitingTasks.length === 1 ? '' : 's'}. Follow up only if one has been waiting too long.`,
+        summary: joinFragments([
+          'Waiting',
+          waitingTasks.some((task) => task.isOverdueForFollowUp) ? 'follow up due' : 'follow up if stale',
+        ]),
         detailSections: [
           {
-            title: 'Waiting tasks',
+            title: 'Tasks',
             items: waitingTasks.slice(0, 6).map(formatWaitingTaskDetail),
           },
           {
-            title: 'Why flagged',
-            items: [
-              'These Todoist tasks have a waiting, wait, blocked, or on hold label.',
-              waitingTasks.some((task) => task.isOverdueForFollowUp)
-                ? 'At least one waiting item is overdue for follow-up.'
-                : 'They are grouped so they do not look like active work to schedule.',
-            ],
-          },
-          {
-            title: 'Suggested action',
+            title: 'Next move',
             items: ['Follow up only if an item is old, time-sensitive, or has a date that needs attention.'],
           },
+          { title: 'Labels', items: ['waiting, blocked, wait, or on hold'] },
           { title: 'Source', items: ['Todoist read-only task sync'] },
         ],
         actionLabel: 'Review waiting items',
@@ -1267,13 +1594,14 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
 
   const signalCards = candidates.map((task) => {
     const titlePrefix = task.dueDate ? getTodoistDateTitlePrefix(task) : 'Stale Task'
-    const whyFlagged = [
+    const taskFragments = [
       task.isOverdue || task.isDueSoon ? getTodoistDateSignal(task) : '',
-      task.isHighPriority ? `priority ${task.priority}` : '',
+      task.isWaiting ? 'waiting' : '',
+      task.isHighPriority ? formatPriorityLabel(task.priority) : '',
       task.isStale ? `open for ${task.ageDays} days` : '',
     ]
       .filter(Boolean)
-      .join(', ')
+    const whyFlagged = taskFragments.join(', ')
     const inclusionReason = `Included because this Todoist task is ${whyFlagged || 'dated soon, stale, or priority-tagged'}.`
     const evidenceFields = [
       task.projectName ? { label: 'Project', value: task.projectName } : null,
@@ -1284,24 +1612,26 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
 
     return buildCard({
       id: `todoist-${titlePrefix.toLowerCase().replace(/\s+/g, '-')}-${task.id}`,
+      cardType: 'task',
       category: task.isOverdue ? 'Urgent' : inferTodoistCategory(task),
       tone: 'Todoist signal',
       urgency: task.isOverdue || task.isHighPriority ? 3 : task.isDueSoon ? 2 : 1,
       title: task.content,
-      summary: `${cleanText(task.content, 80)} is flagged for ${whyFlagged}.`,
+      summary: joinFragments(taskFragments) || 'Needs attention',
       detailSections: [
-        { title: 'Why flagged', items: [whyFlagged] },
+        { title: 'Task', items: [cleanText(task.content, 120)] },
+        { title: 'Due', items: [task.dueDate ? formatDate(task.dueDate) : 'No date'] },
+        normalizeTodoistLabels(task).length ? { title: 'Labels', items: normalizeTodoistLabels(task) } : null,
         {
-          title: 'Key details',
+          title: 'Details',
           items: [
             task.projectName ? `Project: ${task.projectName}` : '',
-            task.dueDate ? `${getTodoistDateDetailLabel(task)}: ${formatDate(task.dueDate)}` : 'Date: none',
-            `Priority: ${task.priority ?? 'unknown'}`,
+            formatPriorityLabel(task.priority),
             typeof task.ageDays === 'number' ? `Age: ${task.ageDays} days` : '',
           ],
         },
         {
-          title: 'Suggested action',
+          title: 'Next move',
           items: [
             task.isStale
               ? 'Clarify, defer, or close the task.'
@@ -1309,7 +1639,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
           ],
         },
         { title: 'Source', items: ['Todoist read-only task sync'] },
-      ],
+      ].filter(Boolean),
       actionLabel: 'Review in Todoist',
       source: 'Todoist',
       sourceStatus,
@@ -1384,6 +1714,7 @@ export function buildDataIssueSuggestionCards(failures = [], now = new Date()) {
   return [
     buildCard({
       id: `data-issue-${createdAt.slice(0, 10)}-${sourceNames.join('-').toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'source'}`,
+      cardType: 'data_issue',
       category: 'Data',
       decisionLabel: 'Issue',
       tone: 'Data issue',
@@ -1479,6 +1810,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     cards.push(
       buildCard({
         id: 'topics-obsidian-missing',
+        cardType: 'topic',
         category: 'School',
         decisionLabel: 'Review',
         tone: 'Review admin',
@@ -1575,13 +1907,16 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
 
   for (const assignment of assignmentCandidates) {
     const isOverdue = assignment.daysUntilDue !== null && assignment.daysUntilDue < 0
-    const whyFlagged = [
-      assignment.daysUntilDue !== null ? formatDaysPhrase(assignment.daysUntilDue) : '',
-      assignment.priority >= 3 ? `priority ${assignment.priority}` : '',
+    const assignmentWorkload = formatWorkloadFragment(assignment.estimatedTimeCommitment || assignment.timeLeft)
+    const assignmentFragments = [
+      assignment.daysUntilDue !== null ? formatDueFragment(assignment.daysUntilDue, assignment.dueDateObject) : '',
+      assignmentWorkload,
+      assignment.course || '',
+      assignment.priority >= 3 ? formatPriorityLabel(assignment.priority) : '',
       assignment.hasHighWorkload ? 'high estimated workload' : '',
     ]
       .filter(Boolean)
-      .join(', ')
+    const whyFlagged = assignmentFragments.join(', ')
     const inclusionReason = `Included because this assignment is ${whyFlagged || 'due soon, overdue, or marked high priority'}.`
     const evidenceFields = [
       assignment.course ? { label: 'Course', value: assignment.course } : null,
@@ -1597,28 +1932,28 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     cards.push(
       buildCard({
         id: `sheets-assignment-${assignment.id}`,
+        cardType: assignment.looksLikeExam ? 'exam' : 'assignment',
         category: assignment.looksLikeExam ? 'Exam' : 'Assignment',
         tone: 'Sheets deadline',
         urgency: isOverdue || assignment.daysUntilDue <= 1 || assignment.priority >= 3 ? 3 : 2,
         title: assignment.assignment,
-        summary: `${cleanText(assignment.assignment, 72)} is ${whyFlagged}.`,
+        summary: joinFragments(assignmentFragments) || 'Assignment needs attention',
         detailSections: [
-          { title: 'Status', items: [whyFlagged || 'Assignment row is open.'] },
+          { title: 'Progress', items: [formatStatusLabel(assignment.status, 'Not started')] },
+          { title: 'Next move', items: [NEXT_ACTION_FALLBACK] },
+          { title: 'Last moved', items: [LAST_WORK_FALLBACK] },
           {
-            title: 'Last step',
+            title: 'Details',
             items: [
               assignment.course ? `Course: ${assignment.course}` : '',
               assignment.type ? `Type: ${assignment.type}` : '',
-              assignment.status ? `Status: ${assignment.status}` : '',
               assignment.dueDateObject ? `Due: ${formatDate(assignment.dueDateObject)}` : '',
-              assignment.estimatedTimeCommitment
-                ? `Estimated time: ${assignment.estimatedTimeCommitment}`
+              assignmentWorkload
+                ? `Estimated time: ${assignmentWorkload}`
                 : '',
-              `Priority: ${assignment.priority}`,
+              formatPriorityLabel(assignment.priority),
             ],
           },
-          { title: 'Next step', items: ['Plan the smallest useful work block.'] },
-          { title: 'Why shown', items: [whyFlagged || 'Assignment row exists and is open.'] },
           { title: 'Source', items: ['Google Sheets Assignments tab'] },
         ],
         actionLabel: 'Plan the assignment',
@@ -1681,7 +2016,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     const whyFlagged = [
       reviewTopic.daysUntilReview !== null ? formatReviewPhrase(reviewTopic.daysUntilReview) : '',
       reviewTopic.hasLowUnderstanding ? `understanding: ${reviewTopic.level || 'unclear'}` : '',
-      reviewTopic.priority >= 3 ? `priority ${reviewTopic.priority}` : '',
+      reviewTopic.priority >= 3 ? formatPriorityLabel(reviewTopic.priority) : '',
     ]
       .filter(Boolean)
       .join(', ')
@@ -1702,13 +2037,14 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     cards.push(
       buildCard({
         id: `sheets-topic-${reviewTopic.id}`,
+        cardType: 'topic',
         category: 'School',
         tone: 'Review signal',
         urgency: reviewTopic.daysUntilReview < 0 || reviewTopic.priority >= 3 ? 3 : 2,
         title: `Review: ${reviewTopic.topic}`,
-        summary: `${cleanText(reviewTopic.topic, 80)} is flagged for ${whyFlagged}.`,
+        summary: joinFragments([formatReviewPhrase(reviewTopic.daysUntilReview), reviewTopic.level, formatPriorityLabel(reviewTopic.priority)]),
         detailSections: [
-          { title: 'Why flagged', items: [whyFlagged] },
+          { title: 'Progress', items: [formatStatusLabel(reviewTopic.status, 'Studying')] },
           {
             title: 'Key details',
             items: [
@@ -1719,7 +2055,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
                 : '',
               reviewTopic.reviewDateObject ? `Review date: ${formatDate(reviewTopic.reviewDateObject)}` : '',
               `Obsidian: ${normalizeBoolean(reviewTopic.obsidian) ? 'Yes' : 'No'}`,
-              `Priority: ${reviewTopic.priority}`,
+              formatPriorityLabel(reviewTopic.priority),
             ],
           },
           { title: 'Suggested action', items: ['Do one active-recall pass.'] },
@@ -1774,14 +2110,14 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
 
   if (activeProjects.length > 0) {
     for (const project of activeProjects.slice(0, 2)) {
-      const whyFlagged = [
-        project.priority >= 3 ? `priority ${project.priority}` : '',
-        project.daysUntilDeadline !== null ? formatDaysPhrase(project.daysUntilDeadline) : '',
-        typeof project.daysSinceWork === 'number' ? `last worked ${project.daysSinceWork} days ago` : '',
-        project.hasExplicitNextStep ? 'clear next step' : 'next step missing',
+      const projectFragments = [
+        formatStatusLabel(project.status, 'In progress'),
+        project.daysUntilDeadline !== null ? formatDueFragment(project.daysUntilDeadline, project.deadlineObject) : '',
+        project.hasExplicitNextStep ? project.displayNextStep : NEXT_ACTION_FALLBACK,
+        project.priority >= 4 ? formatPriorityLabel(project.priority) : '',
+        !project.hasExplicitNextStep && project.displayLastWork === LAST_WORK_FALLBACK ? LAST_WORK_FALLBACK : '',
       ]
         .filter(Boolean)
-        .join(', ')
       const weeklyMinimum = formatWeeklyMinimum(project.hoursPerWeek)
       const weeklyMinimumReason = formatWeeklyMinimumReason(project.hoursPerWeek)
       const inclusionReason = weeklyMinimum
@@ -1799,6 +2135,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       cards.push(
         buildCard({
           id: `sheets-project-${project.id}`,
+          cardType: 'project',
           category: 'Projects',
           tone: 'Project pacing',
           urgency:
@@ -1806,23 +2143,19 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
             (project.daysUntilDeadline !== null && project.daysUntilDeadline <= 5)
               ? 3
               : 2,
-          title: `Project: ${project.project}`,
-          summary: `${cleanText(project.project, 70)} is In Progress with ${whyFlagged}.`,
+          title: project.project,
+          summary: joinFragments(projectFragments) || 'Project needs a next move',
           detailSections: [
-            { title: 'Why flagged', items: [whyFlagged] },
+            { title: 'Progress', items: [formatStatusLabel(project.status, 'In progress')] },
+            { title: 'Next move', items: [project.displayNextStep || NEXT_ACTION_FALLBACK] },
+            { title: 'Last moved', items: [project.displayLastWork || LAST_WORK_FALLBACK] },
             {
-              title: 'Key details',
+              title: 'Details',
               items: [
-                project.status ? `Status: ${project.status}` : '',
                 project.deadlineObject ? `Deadline: ${formatDate(project.deadlineObject)}` : '',
-                `Last work: ${project.displayLastWork}`,
                 weeklyMinimum ? `Weekly minimum: ${weeklyMinimum}` : '',
-                `Priority: ${project.priority}`,
+                formatPriorityLabel(project.priority),
               ],
-            },
-            {
-              title: 'Suggested action',
-              items: [project.displayNextStep],
             },
             { title: 'Source', items: ['Google Sheets Projects tab'] },
           ],
@@ -1865,18 +2198,16 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     cards.push(
       buildCard({
         id: 'sheets-project-choice-needed',
+        cardType: 'project',
         category: 'Projects',
         tone: 'Project status',
         urgency: 1,
         title: 'Project Choice Needed',
-        summary: 'No project is marked In Progress.',
+        summary: 'No project is marked In progress',
         detailSections: [
-          { title: 'Why flagged', items: ['No Projects row has status In Progress, Active, or Working.'] },
-          { title: 'Key details', items: [`Projects checked: ${projects.length}`] },
-          {
-            title: 'Suggested action',
-            items: ['Mark one project as In Progress in the Projects sheet.'],
-          },
+          { title: 'Progress', items: ['No project is marked In progress, Active, or Working.'] },
+          { title: 'Next move', items: ['Mark one project as In Progress in the Projects sheet.'] },
+          { title: 'Details', items: [`Projects checked: ${projects.length}`] },
           { title: 'Source', items: ['Google Sheets Projects tab'] },
         ],
         actionLabel: 'Choose a project',
@@ -1930,14 +2261,14 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     const isOverdue = adminRisk.daysUntilDeadline !== null && adminRisk.daysUntilDeadline < 0
     const hasImminentDeadline =
       adminRisk.daysUntilDeadline !== null && adminRisk.daysUntilDeadline <= 1
-    const whyFlagged = [
-      adminRisk.daysUntilDeadline !== null ? formatDaysPhrase(adminRisk.daysUntilDeadline) : '',
-      adminRisk.priority >= 3 ? `priority ${adminRisk.priority}` : '',
-      adminRisk.waitingOn ? `waiting on ${adminRisk.waitingOn}` : '',
-      adminRisk.status ? `status ${adminRisk.status}` : '',
+    const adminFragments = [
+      adminRisk.status ? formatStatusLabel(adminRisk.status) : '',
+      adminRisk.daysUntilDeadline !== null ? formatDueFragment(adminRisk.daysUntilDeadline, adminRisk.deadlineObject) : '',
+      getWaitingSummary(adminRisk.waitingOn),
+      adminRisk.priority >= 4 ? formatPriorityLabel(adminRisk.priority) : '',
     ]
       .filter(Boolean)
-      .join(', ')
+    const whyFlagged = adminFragments.join(', ')
     const inclusionReason = adminRisk.waitingOn
       ? `Included because this item is waiting on ${cleanText(adminRisk.waitingOn, 80)}.`
       : `Included because this admin item has ${whyFlagged || 'an upcoming deadline or high priority'}.`
@@ -1953,24 +2284,24 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     cards.push(
       buildCard({
         id: `sheets-admin-${adminRisk.id}`,
+        cardType: 'admin',
         category: isOverdue || hasImminentDeadline ? 'Urgent' : 'Admin',
         tone: 'Admin signal',
         urgency: isOverdue || hasImminentDeadline || adminRisk.priority >= 3 ? 3 : 2,
-        title: `${isOverdue ? 'Overdue' : 'Admin'}: ${adminRisk.item}`,
-        summary: `${cleanText(adminRisk.item, 80)} is flagged for ${whyFlagged}.`,
+        title: adminRisk.item,
+        summary: joinFragments(adminFragments) || 'Admin item needs attention',
         detailSections: [
-          { title: 'Why flagged', items: [whyFlagged] },
+          { title: 'Status', items: [formatStatusLabel(adminRisk.status, 'Not started')] },
+          { title: 'Next move', items: [adminRisk.waitingOn ? getWaitingSummary(adminRisk.waitingOn) : NEXT_ACTION_FALLBACK] },
           {
-            title: 'Key details',
+            title: 'Details',
             items: [
               adminRisk.area ? `Area: ${adminRisk.area}` : '',
               adminRisk.deadlineObject ? `Deadline: ${formatDate(adminRisk.deadlineObject)}` : '',
-              adminRisk.status ? `Status: ${adminRisk.status}` : '',
-              adminRisk.waitingOn ? `Waiting on: ${adminRisk.waitingOn}` : '',
-              `Priority: ${adminRisk.priority}`,
+              adminRisk.waitingOn ? `Waiting on: ${cleanText(adminRisk.waitingOn, 90)}` : '',
+              formatPriorityLabel(adminRisk.priority),
             ],
           },
-          { title: 'Suggested action', items: ['Clear it or capture the blocker.'] },
           { title: 'Source', items: ['Google Sheets Admin tab'] },
         ],
         actionLabel: 'Clear the admin item',
@@ -2035,6 +2366,8 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     const name = [applicationRisk.company, applicationRisk.position].filter(Boolean).join(' - ')
     const isUpcomingDeadline =
       applicationRisk.daysUntilDeadline !== null && applicationRisk.daysUntilDeadline <= 14
+    const applicationStatusText = String(applicationRisk.status ?? '').toLowerCase()
+    const applicationIsWaiting = /submitted|reviewing|interviewing/.test(applicationStatusText)
     const reasonParts = [
       isUpcomingDeadline ? `an upcoming deadline (${formatDaysPhrase(applicationRisk.daysUntilDeadline)})` : '',
       applicationRisk.hasNextAction ? 'a next action' : '',
@@ -2053,27 +2386,34 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     cards.push(
       buildCard({
         id: `sheets-application-${applicationRisk.id}`,
-        category: 'Admin',
+        cardType: 'application',
+        category: 'Application',
         tone: 'Application follow-up',
         urgency: 2,
-        title: `Admin: ${name}`,
-        summary: `${cleanText(name, 80)} needs follow-up${applicationRisk.status ? ` with status ${applicationRisk.status}` : ''}.`,
+        title: name,
+        summary: joinFragments([
+          formatStatusLabel(applicationRisk.status, 'Unknown'),
+          applicationIsWaiting
+            ? 'waiting on response'
+            : '',
+          applicationRisk.deadlineObject && !applicationIsWaiting
+            ? formatDueFragment(applicationRisk.daysUntilDeadline, applicationRisk.deadlineObject)
+            : '',
+        ]) || 'Application needs follow-up',
         detailSections: [
-          { title: 'Why flagged', items: [reasonParts.join(', ') || `active application status: ${applicationRisk.status}`] },
+          { title: 'Status', items: [formatStatusLabel(applicationRisk.status, 'Unknown')] },
+          { title: 'Next move', items: [applicationRisk.displayNextAction || NEXT_ACTION_FALLBACK] },
           {
-            title: 'Key details',
+            title: 'Details',
             items: [
               applicationRisk.company ? `Company: ${applicationRisk.company}` : '',
               applicationRisk.position ? `Position: ${applicationRisk.position}` : '',
               applicationRisk.type ? `Type: ${applicationRisk.type}` : '',
               applicationRisk.location ? `Location: ${applicationRisk.location}` : '',
               applicationRisk.deadlineObject ? `Deadline: ${formatDate(applicationRisk.deadlineObject)}` : '',
-              applicationRisk.status ? `Status: ${applicationRisk.status}` : '',
-              `Next action: ${applicationRisk.displayNextAction}`,
               applicationRisk.notes ? `Notes: ${cleanText(applicationRisk.notes, 120)}` : '',
             ],
           },
-          { title: 'Suggested action', items: [applicationRisk.displayNextAction] },
           { title: 'Source', items: ['Google Sheets Applications tab'] },
         ],
         actionLabel: 'Review application',
@@ -2124,61 +2464,119 @@ function formatOpenBlockSummary(block) {
   return `${block.localRange} \u00b7 ${block.durationMinutes} min usable`
 }
 
-function getTodayScheduleSummary(scheduleContext) {
-  const eventCount = scheduleContext.today.fixedEvents.filter((event) => !event.isAllDay).length
-  const blockCount = scheduleContext.today.openBlocks.length
+function withOverflow(items, maxItems = 8) {
+  const filteredItems = items.filter(Boolean)
 
-  if (!eventCount) {
-    return `No timed events today \u00b7 ${pluralize(blockCount, 'usable block')}`
+  if (filteredItems.length <= maxItems) {
+    return filteredItems
   }
 
-  return `${pluralize(eventCount, 'event')} \u00b7 ${pluralize(blockCount, 'usable block')}`
+  return [
+    ...filteredItems.slice(0, maxItems),
+    `+${filteredItems.length - maxItems} more`,
+  ]
+}
+
+function formatCalendarEventSignal(event) {
+  return [
+    cleanText(event?.title, 56),
+    event?.startLocal ? cleanText(event.startLocal, 24) : '',
+  ].filter(Boolean).join(' ')
+}
+
+function getTodayScheduleSummary(scheduleContext) {
+  const timedEvents = scheduleContext.today.fixedEvents.filter((event) => !event.isAllDay)
+  const blockCount = scheduleContext.today.openBlocks.length
+  const firstExam = scheduleContext.today.exams[0]
+  const firstEvent = timedEvents[0]
+  const parts = [
+    firstExam?.title ? `${cleanText(firstExam.title, 56)} today` : '',
+    firstEvent ? formatCalendarEventSignal(firstEvent) : 'No timed events today',
+    pluralize(blockCount, 'usable block'),
+  ].filter(Boolean)
+
+  return parts.join(' \u00b7 ')
 }
 
 function getDaySignalLabels(day) {
   return [
+    ...day.calendarEvents.map((event) => `${event.title}${event.startLocal ? ` \u00b7 ${event.startLocal}` : ''}`),
     ...day.exams.map((exam) => exam.title),
     ...day.assignmentsDue.map((assignment) => assignment.title),
     ...day.adminDeadlines.map((deadline) => `${deadline.title} due`),
     ...day.projectDeadlines.map((project) => `${project.title} deadline`),
-    ...day.calendarEvents.map((event) => `${event.title}${event.startLocal ? ` at ${event.startLocal}` : ''}`),
+    ...(day.todoistTasks ?? []).map((task) => `${task.title} due`),
   ].filter(Boolean)
 }
 
+function getLookaheadTemplateDays(scheduleContext) {
+  const today = scheduleContext.today ?? {}
+  const todayDay = {
+    date: today.date,
+    label: 'Today',
+    calendarEvents: (today.fixedEvents ?? []).filter((event) => !event.isAllDay),
+    assignmentsDue: (today.deadlines ?? []).filter((item) => item.type === 'assignment'),
+    exams: today.exams ?? [],
+    adminDeadlines: (today.deadlines ?? []).filter((item) => item.type === 'admin'),
+    projectDeadlines: [],
+    todoistTasks: today.todoistDueToday ?? today.todoistActionableToday ?? [],
+  }
+
+  return [
+    todayDay,
+    ...(scheduleContext.lookahead?.days ?? []),
+  ]
+}
+
 function getLookaheadSummary(scheduleContext) {
-  const days = scheduleContext.lookahead.days
+  const days = getLookaheadTemplateDays(scheduleContext)
   const firstExam = days.flatMap((day) => day.exams.map((exam) => ({ day, exam })))[0]
+  const firstEvent = days.flatMap((day) => day.calendarEvents.map((event) => ({ day, event })))[0]
   const firstAssignment = days.flatMap((day) => day.assignmentsDue.map((assignment) => ({ day, assignment })))[0]
+  const firstTodoist = days.flatMap((day) => (day.todoistTasks ?? []).map((task) => ({ day, task })))[0]
   const calendarEventCount = days.reduce((count, day) => count + day.calendarEvents.length, 0)
+  const examCount = days.reduce((count, day) => count + day.exams.length, 0)
+  const todoistCount = days.reduce((count, day) => count + (day.todoistTasks?.length ?? 0), 0)
   const adminDeadlineCount = scheduleContext.lookahead.adminDeadlinesWithin30Days.length
   const primarySignal = firstExam
     ? `${firstExam.exam.title} ${firstExam.day.label.toLowerCase()}`
-    : firstAssignment
-      ? `${firstAssignment.assignment.title} ${firstAssignment.day.label.toLowerCase()}`
+    : firstEvent
+      ? `${firstEvent.event.title} ${firstEvent.day.label.toLowerCase()}`
+      : firstAssignment
+        ? `${firstAssignment.assignment.title} ${firstAssignment.day.label.toLowerCase()}`
+        : ''
+  const secondarySignal = firstEvent && firstEvent.event.title !== firstExam?.exam?.title
+    ? `${firstEvent.event.title} ${firstEvent.day.label.toLowerCase()}`
+    : firstTodoist
+      ? `${firstTodoist.task.title} ${firstTodoist.day.label.toLowerCase()}`
       : ''
 
   return [
     primarySignal,
-    calendarEventCount ? pluralize(calendarEventCount, 'event') : '',
+    secondarySignal,
+    calendarEventCount ? pluralize(calendarEventCount, 'calendar event') : '',
+    examCount ? pluralize(examCount, 'exam') : '',
+    todoistCount ? pluralize(todoistCount, 'task') : '',
     adminDeadlineCount ? pluralize(adminDeadlineCount, 'admin deadline') : '',
-  ].filter(Boolean).join(' \u00b7 ') || 'No major schedule items in the next 7 days'
+  ].filter(Boolean).slice(0, 3).join(' \u00b7 ') || 'No major schedule items in the next 7 days'
 }
 
 function getLookaheadDetailLines(scheduleContext) {
-  const dayLines = scheduleContext.lookahead.days
+  const templateDays = getLookaheadTemplateDays(scheduleContext)
+  const dayLines = templateDays
     .map((day) => {
       const labels = getDaySignalLabels(day)
-      return labels.length ? `${day.label}: ${labels.slice(0, 3).join(', ')}` : ''
+      return labels.length ? `${day.label}: ${withOverflow(labels, 4).join(', ')}` : ''
     })
     .filter(Boolean)
   const adminLines = scheduleContext.lookahead.adminDeadlinesWithin30Days
-    .filter((deadline) => !scheduleContext.lookahead.days.some((day) =>
+    .filter((deadline) => !templateDays.some((day) =>
       day.adminDeadlines.some((dayDeadline) => dayDeadline.id === deadline.id),
     ))
     .slice(0, 3)
     .map((deadline) => `${formatDate(deadline.deadline)}: ${deadline.title} due`)
 
-  return [...dayLines, ...adminLines].slice(0, 8)
+  return withOverflow([...dayLines, ...adminLines], 8)
 }
 
 function getFocusUseTitle(value, maxLength = 38) {
@@ -2217,6 +2615,7 @@ function buildCalendarSourceWarningCard(snapshot, now, options = {}) {
 
   return buildCard({
     id: `calendar-lookahead-warning-${now.toISOString().slice(0, 10)}`,
+    cardType: 'data_issue',
     category: 'Data',
     tone: 'Source warning',
     urgency: snapshot.status === 'error' ? 4 : 2,
@@ -2434,6 +2833,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     diningSnapshot: options.diningSnapshot ?? {},
     whoopSnapshot: options.whoopSnapshot ?? {},
     brownEventsSnapshot: options.brownEventsSnapshot ?? {},
+    todoistSnapshot: options.todoistSnapshot ?? {},
     now,
   })
   const todaySchedule = scheduleContext.today
@@ -2443,22 +2843,36 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     .slice(0, 6)
     .map((event) =>
       [
-        event.localRange,
         cleanText(event.title, 70),
-        event.location ? `(${cleanText(event.location, 40)})` : '',
+        event.startLocal || event.localRange,
+        event.location ? cleanText(event.location, 40) : '',
       ]
         .filter(Boolean)
-        .join(' '),
+        .join(' \u00b7 '),
     )
   const candidateBlock = todaySchedule.openBlocks.find((block) => block.status === 'active') ??
     todaySchedule.openBlocks.find((block) => block.status === 'upcoming') ??
     todaySchedule.openBlocks[0] ??
     null
   const focusUseLabel = getFocusBlockUseLabel(scheduleContext)
-  const suggestedBlocks = todaySchedule.openBlocks
+  const workTimeLines = todaySchedule.openBlocks
     .slice(0, 4)
-    .map(formatOpenBlockSummary)
+    .map((block) =>
+      [
+        formatOpenBlockSummary(block),
+        (block.recommendedUse || focusUseLabel) ? `Best use: ${block.recommendedUse || focusUseLabel}` : '',
+      ].filter(Boolean).join(' / '),
+    )
   const summaryText = getTodayScheduleSummary(scheduleContext)
+  const alsoTodayLines = withOverflow([
+    ...todaySchedule.exams.map((exam) => cleanText(exam.title, 80)),
+    ...todaySchedule.deadlines.map((deadline) => `${cleanText(deadline.title, 80)} ${deadline.timing}`),
+    ...(todaySchedule.todoistActionableToday ?? []).map((task) =>
+      `${cleanText(task.title, 80)} ${task.timing === 'today' ? 'due today' : task.timing}`,
+    ),
+    todaySchedule.workoutStatus?.workoutLoggedToday ? 'Workout logged' : '',
+    ...todaySchedule.mealWindows.map((meal) => `${meal.label}: ${meal.localRange}`),
+  ], 8)
   const inclusionReason =
     "Included because calendar events affect today's schedule or available work blocks."
   const evidenceFields = [
@@ -2479,20 +2893,15 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       title: "Today's schedule",
       summary: summaryText,
       detailSections: [
-        { title: 'Status', items: [summaryText] },
         {
-          title: 'Key details',
-          items: [
-            ...eventLines,
-            ...todaySchedule.deadlines.map((deadline) => `${deadline.title}: ${deadline.timing}`),
-            ...todaySchedule.exams.map((exam) => `${exam.title}: ${exam.timing}`),
-            ...todaySchedule.mealWindows.map((meal) => `${meal.label}: ${meal.localRange}`),
-          ].slice(0, 8),
+          title: 'Events',
+          items: eventLines.length ? eventLines : ['No timed events today'],
         },
         {
-          title: 'Suggested action',
-          items: suggestedBlocks.length ? suggestedBlocks : ['No usable work block remains before sleep cutoff.'],
+          title: 'Work time',
+          items: workTimeLines.length ? workTimeLines : ['No usable work block remains before sleep cutoff.'],
         },
+        alsoTodayLines.length ? { title: 'Also today', items: alsoTodayLines } : null,
         {
           title: 'Source',
           items: [
@@ -2500,7 +2909,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
             `Wake/sleep: ${todaySchedule.wakeTimeLocal}-${todaySchedule.sleepTimeLocal}`,
           ],
         },
-      ],
+      ].filter(Boolean),
       actionLabel: 'Review schedule',
       source: 'Google Calendar',
       sourceStatus,
@@ -2652,14 +3061,26 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     title: 'Next 7 days',
     summary: lookaheadSummary,
     detailSections: [
-      { title: 'Status', items: [lookaheadSummary] },
       {
-        title: 'Key details',
+        title: 'Next 7 days',
         items: lookaheadDetailLines.length ? lookaheadDetailLines : ['No major schedule items in the next 7 days.'],
       },
-      { title: 'Source', items: ['Calendar plus assignments, exams, admin, applications, and projects.'] },
-    ],
-    actionLabel: 'Review week',
+      lookahead.adminDeadlinesWithin30Days.length
+        ? {
+            title: 'Also upcoming',
+            items: withOverflow(
+              lookahead.adminDeadlinesWithin30Days
+                .filter((deadline) => !lookahead.days.some((day) =>
+                  day.adminDeadlines.some((dayDeadline) => dayDeadline.id === deadline.id),
+                ))
+                .map((deadline) => `${formatDate(deadline.deadline)}: ${deadline.title} due`),
+              4,
+            ),
+          }
+        : null,
+      { title: 'Source', items: ['Calendar plus assignments, exams, admin, projects, applications, and Todoist tasks.'] },
+    ].filter(Boolean),
+    actionLabel: 'Check week',
     source: 'Google Calendar',
     sourceStatus,
     estimatedTime: 'Next 7 days',
@@ -2702,7 +3123,7 @@ function getWeatherFlagSet(weather) {
 }
 
 function formatWeatherTemperature(value) {
-  return Number.isFinite(Number(value)) ? `${Math.round(Number(value))} deg` : ''
+  return Number.isFinite(Number(value)) ? `${Math.round(Number(value))}\u00b0` : ''
 }
 
 function formatWeatherPrecipitation(entry) {
@@ -2731,23 +3152,121 @@ function getLikelyHourlyImpact(hourly = []) {
   })
 }
 
-function getGoodOutdoorWindow(hourly = []) {
+function getGoodOutdoorWindow(hourly = [], now = new Date(), settings = []) {
   return hourly.find((entry) => {
     const temperature = Number(entry?.temperature)
     const precipitationChance = Number(entry?.precipitationChance)
     const windSpeed = Number(entry?.windSpeed)
+    const windowTime = parseWeatherWindowTime(entry, now)
 
     return (
       Number.isFinite(temperature) &&
       temperature >= 50 &&
       temperature <= 82 &&
       (!Number.isFinite(precipitationChance) || precipitationChance < 30) &&
-      (!Number.isFinite(windSpeed) || windSpeed < 15)
+      (!Number.isFinite(windSpeed) || windSpeed < 15) &&
+      isBeforeSleepBuffer(windowTime, now, settings)
     )
   })
 }
 
-function getWeatherNearTermSummary(weather) {
+function parseWeatherWindowTime(entry, now = new Date()) {
+  const parsedTime = entry?.time ? new Date(entry.time) : null
+
+  if (parsedTime && !Number.isNaN(parsedTime.getTime())) {
+    return parsedTime
+  }
+
+  const localTime = cleanText(entry?.timeLocal)
+  const timeMatch = localTime.match(/^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?$/i)
+
+  if (!timeMatch) {
+    return null
+  }
+
+  const date = new Date(now)
+  let hour = Number(timeMatch[1])
+  const minute = Number(timeMatch[2] ?? 0)
+  const meridiem = String(timeMatch[3] ?? '').toLowerCase()
+
+  if (meridiem === 'pm' && hour < 12) {
+    hour += 12
+  } else if (meridiem === 'am' && hour === 12) {
+    hour = 0
+  }
+
+  date.setHours(hour, minute, 0, 0)
+
+  if (date < now) {
+    date.setDate(date.getDate() + 1)
+  }
+
+  return date
+}
+
+function getSleepTimeForWeather(now = new Date(), settings = []) {
+  const sleepSetting = getSettingsValue(
+    settings,
+    (settingName) => settingName.includes('sleep') && settingName.includes('time'),
+  )
+  const sleepMatch = cleanText(sleepSetting).match(/^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?$/i)
+
+  if (!sleepMatch) {
+    return null
+  }
+
+  const date = new Date(now)
+  let hour = Number(sleepMatch[1])
+  const minute = Number(sleepMatch[2] ?? 0)
+  const meridiem = String(sleepMatch[3] ?? '').toLowerCase()
+
+  if (meridiem === 'pm' && hour < 12) {
+    hour += 12
+  } else if (meridiem === 'am' && hour === 12) {
+    hour = 0
+  }
+
+  date.setHours(hour, minute, 0, 0)
+
+  if (date <= now) {
+    date.setDate(date.getDate() + 1)
+  }
+
+  return date
+}
+
+function isBeforeSleepBuffer(windowTime, now = new Date(), settings = []) {
+  if (!windowTime) {
+    return true
+  }
+
+  const sleepTime = getSleepTimeForWeather(now, settings)
+
+  if (!sleepTime) {
+    return true
+  }
+
+  const bufferMs = 90 * 60 * 1000
+
+  return windowTime.getTime() < sleepTime.getTime() - bufferMs
+}
+
+function getNeutralWeatherSummary(weather) {
+  const current = getWeatherCurrent(weather)
+  const condition = String(current.condition ?? weather?.condition ?? '').toLowerCase()
+
+  if (/clear|sun/.test(condition)) {
+    return 'clear tonight'
+  }
+
+  if (/cloud|overcast/.test(condition)) {
+    return 'no weather issue tonight'
+  }
+
+  return 'no clear schedule impact'
+}
+
+function getWeatherNearTermSummary(weather, now = new Date(), settings = []) {
   const hourly = Array.isArray(weather?.hourly) ? weather.hourly : []
   const impactHour = getLikelyHourlyImpact(hourly)
 
@@ -2761,13 +3280,13 @@ function getWeatherNearTermSummary(weather) {
     return `${riskLabel} after ${impactHour.timeLocal}`
   }
 
-  const outdoorWindow = getGoodOutdoorWindow(hourly)
+  const outdoorWindow = getGoodOutdoorWindow(hourly, now, settings)
 
   if (outdoorWindow?.timeLocal) {
     return `good outdoor window near ${outdoorWindow.timeLocal}`
   }
 
-  return 'no clear schedule impact'
+  return getNeutralWeatherSummary(weather)
 }
 
 function getWeatherScheduleImpactSummary(weather) {
@@ -2819,7 +3338,7 @@ function getWeatherUrgency(weather) {
   return 1
 }
 
-export function buildWeatherSuggestionCards(snapshot, now) {
+export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
   if (!snapshot?.isLive || !snapshot.weather) {
     return []
   }
@@ -2828,7 +3347,7 @@ export function buildWeatherSuggestionCards(snapshot, now) {
   const current = getWeatherCurrent(weather)
   const hourly = Array.isArray(weather.hourly) ? weather.hourly : []
   const daily = Array.isArray(weather.daily) ? weather.daily : []
-  const nearTermSummary = getWeatherNearTermSummary(weather)
+  const nearTermSummary = getWeatherNearTermSummary(weather, now, options.settings)
   const scheduleImpactSummary = getWeatherScheduleImpactSummary(weather)
   const createdAt = new Date().toISOString()
   const inclusionReason =
@@ -2893,8 +3412,8 @@ export function buildWeatherSuggestionCards(snapshot, now) {
         ].filter(Boolean).join(' / '),
       ],
     },
-    hourlyItems.length ? { title: 'Hourly outlook', items: hourlyItems } : null,
-    dailyItems.length ? { title: 'Next 7 days', items: dailyItems } : null,
+    hourlyItems.length ? { title: 'Hourly', items: hourlyItems } : null,
+    dailyItems.length ? { title: 'Weather of note', items: dailyItems } : null,
     impactItems.length ? { title: 'Schedule impact', items: impactItems } : null,
     { title: 'Source', items: ['Open-Meteo weather snapshot'] },
   ].filter(Boolean)
@@ -2902,11 +3421,12 @@ export function buildWeatherSuggestionCards(snapshot, now) {
   return [
     buildCard({
       id: `weather-today-${now.toISOString().slice(0, 10)}`,
+      cardType: 'weather',
       category: 'Weather',
       tone: 'Weather context',
       urgency: getWeatherUrgency(weather),
       title: weather.location ? `${current.condition} in ${weather.location}` : `${current.condition}`,
-      summary: `${formatWeatherTemperature(current.temperature)} / ${nearTermSummary}`,
+      summary: joinFragments([formatWeatherTemperature(current.temperature), nearTermSummary]),
       detailSections,
       actionLabel: 'Review weather',
       source: 'Weather',
@@ -3000,7 +3520,7 @@ function getWhoopCandidateCards(snapshot, createdAt) {
       priority: 48,
       urgency: 2,
       title: 'Training already covered today',
-      summary: 'Workout logged today · recovery only',
+      summary: 'Workout logged \u00b7 recovery only',
       action: 'Treat extra training as optional recovery, mobility, walking, or rest unless you explicitly want more training.',
       details: [
         latestWorkoutToday?.durationMinutes ? `${latestWorkoutToday.durationMinutes} min` : '',
@@ -3154,6 +3674,7 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
   return [
     buildCard({
       id: candidate.id,
+      cardType: 'health',
       category: 'Health',
       decisionLabel: 'Plan around this',
       tone: 'WHOOP readiness',
@@ -3161,28 +3682,26 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
       title: candidate.title,
       summary: candidate.summary,
       detailSections: [
-        { title: 'Why flagged', items: [candidate.summary] },
+        { title: 'Training status', items: [snapshot.workouts?.loggedToday ? 'Workout logged today' : 'No workout logged today'] },
         {
-          title: 'Key details',
+          title: 'Recovery',
           items: [
+            snapshot.recovery?.statusLabel ? `Recovery: ${snapshot.recovery.statusLabel}` : '',
+            snapshot.strain?.statusLabel ? `Strain: ${snapshot.strain.statusLabel}` : '',
             ...candidate.details.filter(Boolean),
             workoutSplit ? `Workout split: ${workoutSplit}` : '',
           ].filter(Boolean),
         },
         {
-          title: 'Suggested action',
+          title: 'Schedule impact',
           items: [candidate.action],
-        },
-        {
-          title: 'Boundary',
-          items: ['WHOOP data is planning context only, not medical or nutrition advice.'],
         },
         { title: 'Source', items: ['WHOOP read-only OAuth snapshot'] },
       ],
       actionLabel: 'Plan intensity',
       source: 'WHOOP',
       sourceStatus: getSourceStatus(snapshot.status, 'Live read-only sync'),
-      estimatedTime: candidate.id.includes('workout-today') ? 'Workout logged today · recovery only' : snapshot.readiness?.label || 'Readiness',
+      estimatedTime: candidate.id.includes('workout-today') ? 'Workout logged \u00b7 recovery only' : snapshot.readiness?.label || 'Readiness',
       dueDate: null,
       createdAt,
       inclusionReason,
@@ -3502,6 +4021,7 @@ export function buildBrownEventsSuggestionCards(snapshot, now, options = {}) {
   const issueCard = sourceScopeIssue
     ? buildCard({
         id: `brown-events-source-scope-${createdAt.slice(0, 10)}`,
+        cardType: 'data_issue',
         category: 'Campus',
         tone: 'Event source scope',
       urgency: 2,
@@ -3553,6 +4073,14 @@ export function buildBrownEventsSuggestionCards(snapshot, now, options = {}) {
   const eventCards = chosenEvents.map((event) => {
     const daysUntilEvent = getEventDaysUntil(event, now)
     const eventName = cleanEventName(event.title)
+    const eventWhenLabel = daysUntilEvent === 0
+      ? 'Today'
+      : daysUntilEvent === 1
+        ? 'Tomorrow'
+        : event.start
+          ? formatDate(event.start)
+          : ''
+    const eventTimeLabel = event.start ? formatRange(event.start, event.end) : ''
     const relevanceReasons = (event.relevanceReasons ?? []).slice(0, 3)
     const description = cleanText(event.description, 220)
     const inclusionReason = relevanceReasons.length
@@ -3567,32 +4095,39 @@ export function buildBrownEventsSuggestionCards(snapshot, now, options = {}) {
 
     return buildCard({
       id: `brown-event-${event.id}`,
+      cardType: 'brown_event',
       category: 'Campus',
       tone: 'Campus event',
       urgency: daysUntilEvent <= 2 ? 2 : 1,
-      title: `Event: ${eventName}`,
-      summary: `${eventName} is ${formatDaysUntilEvent(daysUntilEvent)}${relevanceReasons.length ? ` and relevant to ${relevanceReasons.join(', ')}` : ''}.`,
+      title: eventName,
+      summary: joinFragments([
+        [eventWhenLabel, eventTimeLabel].filter(Boolean).join(' '),
+        event.location ? cleanText(event.location, 70) : '',
+      ]) || formatDaysUntilEvent(daysUntilEvent),
       detailSections: [
         {
-          title: 'Why flagged',
+          title: 'When',
+          items: [event.start ? `${formatDate(event.start)} ${formatRange(event.start, event.end)}` : ''],
+        },
+        event.location
+          ? {
+              title: 'Location',
+              items: [cleanText(event.location, 90)],
+            }
+          : null,
+        {
+          title: 'Details',
           items: [
             relevanceReasons.length
               ? `Matches ${relevanceReasons.join(', ')}`
               : `Category: ${event.category || 'Campus'}`,
-          ],
-        },
-        {
-          title: 'Key details',
-          items: [
-            event.start ? `When: ${formatDate(event.start)} ${formatRange(event.start, event.end)}` : '',
-            event.location ? `Location: ${cleanText(event.location, 90)}` : '',
             description ? `Highlight: ${description}` : '',
             event.url ? `Link: ${event.url}` : '',
           ],
         },
-        { title: 'Suggested action', items: ['Check fit before giving it calendar space.'] },
+        { title: 'Action', items: ['Leave in Context unless you want to attend.'] },
         { title: 'Source', items: ['Brown Events public feed'] },
-      ],
+      ].filter(Boolean),
       actionLabel: 'Consider event',
       source: 'Brown Events',
       sourceStatus,
@@ -3837,20 +4372,22 @@ function buildDiningMealCard(targetMeal, todayMeals, sourceStatus, createdAt, op
 
   return buildCard({
     id: `brown-dining-${targetMeal.toLowerCase()}-${createdAt.slice(0, 10)}`,
+    cardType: 'dining',
     category: 'Food',
     tone: 'Dining menu',
     urgency: 1,
     title: `${hallSummaries[0].hall} ${targetMeal.toLowerCase()}`,
     summary: 'Main options available.',
     detailSections: [
-      { title: 'Why flagged', items: [inclusionReason] },
-      ...hallSummaries.map((hall) => ({
-        title: hall.hall,
-        items: hall.options.map((option) =>
-          option.station ? `${option.item} (${option.station})` : option.item,
+      {
+        title: 'Options',
+        items: hallSummaries.flatMap((hall) =>
+          hall.options.map((option) =>
+            option.station ? `${hall.hall}: ${option.item} (${option.station})` : `${hall.hall}: ${option.item}`,
+          ),
         ),
-      })),
-      { title: 'Suggested action', items: ['Use this as source evidence; let Insights decide the best choice.'] },
+      },
+      { title: 'Notes', items: [inclusionReason] },
       { title: 'Source', items: ['Brown Dining public menu source'] },
     ],
     actionLabel: 'Review menu',
