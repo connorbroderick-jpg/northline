@@ -2538,17 +2538,18 @@ function getLookaheadSummary(scheduleContext) {
   const examCount = days.reduce((count, day) => count + day.exams.length, 0)
   const todoistCount = days.reduce((count, day) => count + (day.todoistTasks?.length ?? 0), 0)
   const adminDeadlineCount = scheduleContext.lookahead.adminDeadlinesWithin30Days.length
+  const formatDaySignal = (label) => ['Today', 'Tomorrow'].includes(label) ? label.toLowerCase() : label
   const primarySignal = firstExam
-    ? `${firstExam.exam.title} ${firstExam.day.label.toLowerCase()}`
+    ? `${firstExam.exam.title} ${formatDaySignal(firstExam.day.label)}`
     : firstEvent
-      ? `${firstEvent.event.title} ${firstEvent.day.label.toLowerCase()}`
+      ? `${firstEvent.event.title} ${formatDaySignal(firstEvent.day.label)}`
       : firstAssignment
-        ? `${firstAssignment.assignment.title} ${firstAssignment.day.label.toLowerCase()}`
+        ? `${firstAssignment.assignment.title} ${formatDaySignal(firstAssignment.day.label)}`
         : ''
   const secondarySignal = firstEvent && firstEvent.event.title !== firstExam?.exam?.title
-    ? `${firstEvent.event.title} ${firstEvent.day.label.toLowerCase()}`
+    ? `${firstEvent.event.title} ${formatDaySignal(firstEvent.day.label)}`
     : firstTodoist
-      ? `${firstTodoist.task.title} ${firstTodoist.day.label.toLowerCase()}`
+      ? `${firstTodoist.task.title} ${formatDaySignal(firstTodoist.day.label)}`
       : ''
 
   return [
@@ -2563,20 +2564,12 @@ function getLookaheadSummary(scheduleContext) {
 
 function getLookaheadDetailLines(scheduleContext) {
   const templateDays = getLookaheadTemplateDays(scheduleContext)
-  const dayLines = templateDays
+  return templateDays
     .map((day) => {
       const labels = getDaySignalLabels(day)
       return labels.length ? `${day.label}: ${withOverflow(labels, 4).join(', ')}` : ''
     })
     .filter(Boolean)
-  const adminLines = scheduleContext.lookahead.adminDeadlinesWithin30Days
-    .filter((deadline) => !templateDays.some((day) =>
-      day.adminDeadlines.some((dayDeadline) => dayDeadline.id === deadline.id),
-    ))
-    .slice(0, 3)
-    .map((deadline) => `${formatDate(deadline.deadline)}: ${deadline.title} due`)
-
-  return withOverflow([...dayLines, ...adminLines], 8)
 }
 
 function getFocusUseTitle(value, maxLength = 38) {
@@ -2867,7 +2860,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   const alsoTodayLines = withOverflow([
     ...todaySchedule.exams.map((exam) => cleanText(exam.title, 80)),
     ...todaySchedule.deadlines.map((deadline) => `${cleanText(deadline.title, 80)} ${deadline.timing}`),
-    ...(todaySchedule.todoistActionableToday ?? []).map((task) =>
+    ...(todaySchedule.todoistDueToday ?? []).map((task) =>
       `${cleanText(task.title, 80)} ${task.timing === 'today' ? 'due today' : task.timing}`,
     ),
     todaySchedule.workoutStatus?.workoutLoggedToday ? 'Workout logged' : '',
@@ -3137,6 +3130,57 @@ function formatWeatherPrecipitation(entry) {
   return `${chance}% ${type}`
 }
 
+function getWeatherPrecipitationChance(entry) {
+  const candidates = [
+    entry?.precipitationChance,
+    entry?.precipitationProbability,
+    entry?.precipitationProbabilityMax,
+    entry?.rainChance,
+  ]
+
+  return candidates
+    .map((candidate) => Number(candidate))
+    .find((candidate) => Number.isFinite(candidate))
+}
+
+function isMeaningfulWeatherDay(entry) {
+  const condition = String(entry?.condition ?? entry?.summary ?? '').toLowerCase()
+  const precipitationChance = getWeatherPrecipitationChance(entry)
+  const high = Number(entry?.high)
+  const low = Number(entry?.low)
+  const windSpeed = Number(entry?.windSpeed ?? entry?.wind)
+
+  return Boolean(
+    (Number.isFinite(precipitationChance) && precipitationChance >= 50) ||
+      Number.isFinite(windSpeed) && windSpeed >= 20 ||
+      Number.isFinite(high) && high >= 90 ||
+      Number.isFinite(low) && low <= 20 ||
+      (Number.isFinite(high) && Number.isFinite(low) && high - low >= 28) ||
+      /\b(storm|snow|ice|freezing|wind|heat|cold)\b/.test(condition) ||
+      /\bheavy\b.*\brain\b|\brain\b.*\bheavy\b/.test(condition),
+  )
+}
+
+function getUsefulHourlyWeatherPoints(hourly = []) {
+  const notable = hourly.filter((entry, index, entries) => {
+    const precipitationChance = getWeatherPrecipitationChance(entry)
+    const previousTemperature = Number(entries[index - 1]?.temperature)
+    const temperature = Number(entry?.temperature)
+    const windSpeed = Number(entry?.windSpeed ?? entry?.wind)
+    const condition = String(entry?.condition ?? entry?.precipitationType ?? '').toLowerCase()
+
+    return Boolean(
+      index < 3 ||
+        (Number.isFinite(precipitationChance) && precipitationChance >= 40) ||
+        (Number.isFinite(windSpeed) && windSpeed >= 18) ||
+        (Number.isFinite(temperature) && Number.isFinite(previousTemperature) && Math.abs(temperature - previousTemperature) >= 6) ||
+        /\b(rain|shower|storm|snow|ice|wind)\b/.test(condition),
+    )
+  })
+
+  return (notable.length ? notable : hourly).slice(0, 6)
+}
+
 function getLikelyHourlyImpact(hourly = []) {
   return hourly.find((entry) => {
     const condition = String(entry?.condition ?? '').toLowerCase()
@@ -3272,10 +3316,18 @@ function getWeatherNearTermSummary(weather, now = new Date(), settings = []) {
 
   if (impactHour?.timeLocal) {
     const condition = String(impactHour.condition ?? impactHour.precipitationType ?? 'weather').toLowerCase()
+    const precipitationType = String(impactHour.precipitationType ?? '').toLowerCase()
+    const precipitationChance = Number(impactHour.precipitationChance)
+    const isPrecipitation = /\b(rain|drizzle|shower|storm|snow|ice|freezing)\b/.test(`${condition} ${precipitationType}`)
+    const isLikelyPrecipitation = Number.isFinite(precipitationChance) && precipitationChance >= 50
     const riskLabel =
-      Number(impactHour.precipitationChance) >= 50 && impactHour.precipitationType
+      isLikelyPrecipitation && impactHour.precipitationType
         ? `${impactHour.precipitationType} likely`
         : condition
+
+    if (isPrecipitation && !isLikelyPrecipitation) {
+      return 'rain possible overnight'
+    }
 
     return `${riskLabel} after ${impactHour.timeLocal}`
   }
@@ -3365,7 +3417,7 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
     scheduleImpactSummary ? { label: 'Schedule impact', value: scheduleImpactSummary } : null,
     weather.updatedAt ? { label: 'Updated', value: weather.updatedAt } : null,
   ].filter(Boolean)
-  const hourlyItems = hourly.slice(0, 8).map((entry) => {
+  const hourlyItems = getUsefulHourlyWeatherPoints(hourly).map((entry) => {
     const details = [
       String(entry.condition ?? '').toLowerCase(),
       formatWeatherTemperature(entry.temperature),
@@ -3375,7 +3427,7 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
 
     return `${entry.timeLocal || entry.time}: ${details.join(' / ')}`
   })
-  const dailyItems = daily.slice(0, 7).map((entry) => {
+  const dailyItems = daily.filter(isMeaningfulWeatherDay).slice(0, 5).map((entry) => {
     const range =
       Number.isFinite(Number(entry.high)) && Number.isFinite(Number(entry.low))
         ? `${Math.round(Number(entry.high))}/${Math.round(Number(entry.low))}`
@@ -3387,11 +3439,17 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
 
     return `${entry.label || entry.date}: ${details.join(' / ')}`
   })
+  const impactFlags = weather.impacts ?? {}
+  const todayFlags = Array.isArray(impactFlags.today) ? impactFlags.today : []
+  const next24HourFlags = Array.isArray(impactFlags.next24Hours) ? impactFlags.next24Hours : []
+  const next7DayFlags = Array.isArray(impactFlags.next7Days) ? impactFlags.next7Days : []
+  const hasOutdoorConflict = [...todayFlags, ...next24HourFlags, ...next7DayFlags].includes('outdoor_bad')
+  const cleanFlags = (flags) => flags.filter((flag) => !(hasOutdoorConflict && flag === 'outdoor_good'))
   const impactItems = [
     scheduleImpactSummary,
-    weather.impacts?.today?.length ? `Today: ${weather.impacts.today.join(', ')}` : '',
-    weather.impacts?.next24Hours?.length ? `Next 24 hours: ${weather.impacts.next24Hours.join(', ')}` : '',
-    weather.impacts?.next7Days?.length ? `Next 7 days: ${weather.impacts.next7Days.join(', ')}` : '',
+    cleanFlags(todayFlags).length ? `Today: ${cleanFlags(todayFlags).join(', ')}` : '',
+    cleanFlags(next24HourFlags).length ? `Next 24 hours: ${cleanFlags(next24HourFlags).join(', ')}` : '',
+    cleanFlags(next7DayFlags).length ? `Next 7 days: ${cleanFlags(next7DayFlags).join(', ')}` : '',
   ].filter(Boolean)
   const detailSections = [
     {
@@ -4116,16 +4174,15 @@ export function buildBrownEventsSuggestionCards(snapshot, now, options = {}) {
             }
           : null,
         {
-          title: 'Details',
+          title: "Why it's here",
           items: [
             relevanceReasons.length
               ? `Matches ${relevanceReasons.join(', ')}`
               : `Category: ${event.category || 'Campus'}`,
-            description ? `Highlight: ${description}` : '',
-            event.url ? `Link: ${event.url}` : '',
           ],
         },
-        { title: 'Action', items: ['Leave in Context unless you want to attend.'] },
+        description ? { title: 'Summary', items: [description] } : null,
+        { title: 'Action', items: ['Open event if interested.'] },
         { title: 'Source', items: ['Brown Events public feed'] },
       ].filter(Boolean),
       actionLabel: 'Consider event',
@@ -4362,6 +4419,17 @@ function buildDiningMealCard(targetMeal, todayMeals, sourceStatus, createdAt, op
     .filter((hall) => preferredHalls.includes(hall))
   const inclusionReason =
     `Included because dining data is available for today's ${targetMeal.toLowerCase()}.`
+  const optionNames = hallSummaries.flatMap((hall) => hall.options.map((option) => option.item))
+  const hasVegetarianOption = optionNames.some((item) =>
+    /\b(vegan|vegetarian|tofu|lentil|bean|chickpea|vegetable|salad)\b/i.test(item),
+  )
+  const hasProteinOption = optionNames.some((item) =>
+    /\b(chicken|beef|pork|turkey|fish|salmon|egg|tofu|bean|lentil|chickpea)\b/i.test(item),
+  )
+  const diningNotes = [
+    hasProteinOption ? 'Protein options available' : '',
+    hasVegetarianOption ? 'Vegetarian option available' : '',
+  ].filter(Boolean)
   const evidenceFields = [
     { label: 'Meal', value: targetMeal },
     { label: 'Halls', value: hallNames },
@@ -4387,9 +4455,9 @@ function buildDiningMealCard(targetMeal, todayMeals, sourceStatus, createdAt, op
           ),
         ),
       },
-      { title: 'Notes', items: [inclusionReason] },
+      diningNotes.length ? { title: 'Notes', items: diningNotes } : null,
       { title: 'Source', items: ['Brown Dining public menu source'] },
-    ],
+    ].filter(Boolean),
     actionLabel: 'Review menu',
     source: 'Brown Dining',
     sourceStatus,

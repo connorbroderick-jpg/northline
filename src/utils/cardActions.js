@@ -509,6 +509,18 @@ export function canStartFocusFromCard(card) {
   const category = String(card?.category ?? '').toLowerCase()
   const decisionLabel = String(card?.decisionLabel ?? '').toLowerCase()
   const title = String(card?.title ?? '').toLowerCase()
+  const cardType = String(card?.cardType ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+  const dueDate = card?.dueDate ? parseLocalDate(card.dueDate) : null
+  const now = new Date()
+  const daysUntilDue = dueDate
+    ? Math.round((
+        new Date(dueDate.getFullYear(), dueDate.getMonth(), dueDate.getDate()).getTime() -
+        new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+      ) / (24 * 60 * 60 * 1000))
+    : null
   const searchText = [
     card?.title,
     card?.summary,
@@ -524,12 +536,26 @@ export function canStartFocusFromCard(card) {
     .filter(Boolean)
     .join(' ')
     .toLowerCase()
+  const isWaiting = /\b(waiting|blocked|on hold|waiting on)\b/i.test(searchText)
+  const isSubmitted = /\b(submitted|reviewing|withdrawn|declined)\b/i.test(searchText)
+  const isSelectedProject = Boolean(
+    card?.sourcePayload?.todayFocus ||
+      card?.sourcePayload?.selectedToday ||
+      card?.sourcePayload?.selectedForCurrentBlock ||
+      card?.sourcePayload?.recommendedUseForCurrentBlock ||
+      /\b(today'?s focus|selected for current block|current main project)\b/i.test(searchText),
+  )
 
   if (
+    ['today_schedule', 'lookahead_schedule', 'weather', 'dining', 'health', 'brown_event', 'event'].includes(cardType) ||
     category === 'food' ||
     category === 'health' ||
+    category === 'campus' ||
+    category === 'weather' ||
     source.includes('dining') ||
     source.includes('whoop') ||
+    source.includes('brown events') ||
+    source.includes('weather') ||
     title.startsWith('dining') ||
     title.startsWith('lunch') ||
     title.startsWith('dinner') ||
@@ -545,8 +571,33 @@ export function canStartFocusFromCard(card) {
     return false
   }
 
+  if (cardType === 'focus_block') {
+    return true
+  }
+
+  if (cardType === 'assignment') {
+    return daysUntilDue !== null && daysUntilDue <= 1
+  }
+
+  if (cardType === 'project') {
+    return isSelectedProject || (daysUntilDue !== null && daysUntilDue <= 0)
+  }
+
+  if (cardType === 'exam') {
+    return !/\b(ready|completed|complete)\b/i.test(searchText) &&
+      (daysUntilDue === null || daysUntilDue <= 7)
+  }
+
+  if (cardType === 'admin' || cardType === 'application') {
+    return !isWaiting && !isSubmitted && daysUntilDue !== null && daysUntilDue <= 1
+  }
+
+  if (cardType === 'task') {
+    return !isWaiting && daysUntilDue !== null && daysUntilDue <= 0
+  }
+
   if (source.includes('todoist')) {
-    return !title.startsWith('waiting on')
+    return !isWaiting && daysUntilDue !== null && daysUntilDue <= 0
   }
 
   if (source.includes('google sheets')) {

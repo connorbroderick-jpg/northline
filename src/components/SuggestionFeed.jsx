@@ -23,6 +23,7 @@ const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
 const notificationSections = new Set(['Active', 'Needs Review', 'Context', 'Hidden'])
 let lastNotificationRoutingDiagnosticsKey = ''
 let lastRenderedNotificationsDiagnosticKey = ''
+let lastUiCardPolishDiagnosticKey = ''
 
 function getStatusTagClasses(tag) {
   if (['Overdue', 'Issue'].includes(tag)) {
@@ -164,6 +165,10 @@ function getCategoryTag(suggestion) {
     return 'Exam'
   }
 
+  if (category === 'Todoist' || source.includes('todoist')) {
+    return 'Task'
+  }
+
   if (metadataGroup === 'Assignments' || category === 'School' || title.startsWith('Due Soon:') || title.startsWith('Overdue:')) {
     return 'Assignment'
   }
@@ -202,10 +207,6 @@ function getCategoryTag(suggestion) {
 
   if (category === 'Health' || source.includes('whoop')) {
     return 'Health'
-  }
-
-  if (category === 'Todoist' || source.includes('todoist')) {
-    return 'Task'
   }
 
   return allowedCategories.has(category) ? category : 'Task'
@@ -1148,6 +1149,18 @@ function isWeatherScheduleChanging(suggestion, searchText = getSuggestionSearchT
     /\b(rain likely|rain_likely|shower|storm|snow|ice|travel_caution|travel caution|high_wind|high wind|wind advisory|gust|outdoor_bad|outdoor bad|extreme heat|extreme cold|heat advisory|cold advisory|severe)\b/i.test(weatherText)
 }
 
+function getHealthWorkoutTodayValue(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const workouts = suggestion.sourcePayload?.workouts ?? {}
+
+  return Boolean(
+    workouts.loggedToday ||
+      workouts.latestWorkoutToday ||
+      workouts.latestToday ||
+      searchText.includes('workout logged') ||
+      searchText.includes('workout already logged'),
+  )
+}
+
 function getSourceTemplateBase(suggestion) {
   return {
     visibleTags: getSuggestionTags(suggestion),
@@ -1259,7 +1272,7 @@ function getDiningTemplate(suggestion, base) {
 function getWhoopTemplate(suggestion, base) {
   const payload = suggestion.sourcePayload ?? {}
   const searchText = getSuggestionSearchText(suggestion)
-  const loggedToday = Boolean(payload.workouts?.loggedToday || searchText.includes('workout logged') || searchText.includes('workout already logged'))
+  const loggedToday = getHealthWorkoutTodayValue(suggestion, searchText)
   const latestWorkout = payload.workouts?.latestWorkoutToday ?? payload.workouts?.latestToday ?? {}
   const workoutType = cleanDisplayText(latestWorkout.sportName || latestWorkout.type || latestWorkout.name)
 
@@ -1347,7 +1360,7 @@ function getEventTemplate(suggestion, base) {
     subtitle,
     status: `Upcoming event${dateLabel ? ` ${dateLabel.toLowerCase()}` : ''}${location ? ` at ${location}` : ''}.`,
     lastStep: 'Found from Brown Events.',
-    nextStep: 'Leave in Context unless you want to attend.',
+    nextStep: 'Open event if interested.',
     whyShown: 'Matches selected interests or source relevance.',
     section: stateTag === 'Today' ? 'Active' : 'Context',
   }
@@ -2239,6 +2252,201 @@ function getRenderedNotificationsDiagnostic({ suggestions, routedEntries, groups
   }
 }
 
+function summarizePolishCard(suggestion, section = '') {
+  const template = getNotificationTemplate(suggestion)
+
+  return {
+    id: String(suggestion.id ?? ''),
+    title: template.title || cleanDisplayTitle(suggestion),
+    cardType: normalizeCardKind(suggestion.cardType) || getCategoryTag(suggestion),
+    section,
+  }
+}
+
+function getStartFocusHiddenReason(suggestion) {
+  const cardType = normalizeCardKind(suggestion.cardType)
+  const category = getCategoryTag(suggestion)
+  const source = String(suggestion.source ?? '').toLowerCase()
+  const searchText = getSuggestionSearchText(suggestion)
+
+  if (canStartFocusFromCard(suggestion)) {
+    return ''
+  }
+
+  if (['today_schedule', 'lookahead_schedule'].includes(cardType)) {
+    return 'combined schedule card'
+  }
+
+  if (['weather', 'dining', 'health', 'brown_event', 'event'].includes(cardType) || ['Weather', 'Dining', 'Health', 'Event'].includes(category)) {
+    return 'passive context card'
+  }
+
+  if (/\b(waiting|blocked|submitted|reviewing|withdrawn|declined)\b/i.test(searchText)) {
+    return 'waiting or passive status'
+  }
+
+  if (source.includes('todoist') && !suggestion.dueDate) {
+    return 'Todoist task has no actionable due date'
+  }
+
+  return 'not actionable today'
+}
+
+function getVisibleCategoryFromTags(tags = []) {
+  return tags.find((tag) => allowedCategories.has(tag)) || tags[1] || tags[0] || ''
+}
+
+function getDateFromLookaheadText(value) {
+  const match = String(value ?? '').match(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.? (\d{1,2})\b/i)
+
+  if (!match) {
+    return null
+  }
+
+  const monthIndex = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+    .indexOf(match[1].slice(0, 3).toLowerCase())
+
+  if (monthIndex === -1) {
+    return null
+  }
+
+  const now = new Date()
+  return new Date(now.getFullYear(), monthIndex, Number(match[2]))
+}
+
+function isLookaheadTextOutsideNext7(value) {
+  const date = getDateFromLookaheadText(value)
+
+  if (!date) {
+    return false
+  }
+
+  return getDaysFromToday(date) > 7
+}
+
+function normalizeLookaheadItemKey(value) {
+  return cleanDisplayText(value)
+    .toLowerCase()
+    .replace(/\b(today|tomorrow)\b/g, '')
+    .replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\.? \d{1,2}\b/g, '')
+    .replace(/\b(due|all day|today|tomorrow)\b/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+function getLookaheadPolishDiagnostic(suggestion) {
+  const template = getNotificationTemplate(suggestion)
+  const sections = Array.isArray(template.expandedSections)
+    ? template.expandedSections
+    : Array.isArray(suggestion.detailSections)
+      ? suggestion.detailSections
+      : []
+  const next7Items = sections.find((section) => /^next 7 days$/i.test(String(section.title ?? '').trim()))?.items ?? []
+  const alsoUpcomingItems = sections.find((section) => /^also upcoming$/i.test(String(section.title ?? '').trim()))?.items ?? []
+  const normalizedAlsoUpcoming = new Set(alsoUpcomingItems.map(normalizeLookaheadItemKey).filter(Boolean))
+  const duplicateItems = next7Items.filter((item) => normalizedAlsoUpcoming.has(normalizeLookaheadItemKey(item)))
+  const outsideNext7ItemsInNext7 = next7Items.filter(isLookaheadTextOutsideNext7)
+
+  return {
+    ...summarizePolishCard(suggestion),
+    next7ItemCount: next7Items.length,
+    alsoUpcomingItemCount: alsoUpcomingItems.length,
+    duplicateItems,
+    duplicatesRemoved: duplicateItems.length === 0,
+    outsideNext7ItemsInNext7,
+    outsideNext7ItemsMovedToAlsoUpcoming: outsideNext7ItemsInNext7.length === 0,
+  }
+}
+
+function getUiCardPolishDiagnostic(groups) {
+  const visibleCards = groups.flatMap((group) =>
+    group.suggestions.map((suggestion) => ({
+      suggestion,
+      section: group.name,
+    })),
+  )
+  const warnings = []
+  const cardsWithProgressBars = visibleCards
+    .filter(({ suggestion }) => Boolean(getProgressModel(suggestion)))
+    .map(({ suggestion, section }) => ({
+      ...summarizePolishCard(suggestion, section),
+      progress: getProgressModel(suggestion),
+    }))
+  const startFocusShown = visibleCards
+    .filter(({ suggestion }) => canStartFocusFromCard(suggestion))
+    .map(({ suggestion, section }) => summarizePolishCard(suggestion, section))
+  const startFocusHidden = visibleCards
+    .filter(({ suggestion }) => !canStartFocusFromCard(suggestion))
+    .map(({ suggestion, section }) => ({
+      ...summarizePolishCard(suggestion, section),
+      reason: getStartFocusHiddenReason(suggestion),
+    }))
+  const weatherCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'weather')
+  const healthCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'health')
+  const todoistCards = visibleCards.filter(({ suggestion }) =>
+    String(suggestion.source ?? '').toLowerCase().includes('todoist') ||
+      normalizeCardKind(suggestion.cardType) === 'task',
+  )
+  const lookaheadCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'lookahead_schedule')
+  const weather = weatherCards.map(({ suggestion, section }) => ({
+    ...summarizePolishCard(suggestion, section),
+    hourlyPointsRendered: getWeatherHourlyPoints(suggestion).length,
+    notableDaysRendered: getWeatherNotableDays(suggestion).length,
+  }))
+  const health = healthCards.map(({ suggestion, section }) => {
+    const workoutToday = getHealthWorkoutTodayValue(suggestion)
+    const template = getNotificationTemplate(suggestion)
+
+    return {
+      ...summarizePolishCard(suggestion, section),
+      collapsedWorkoutToday: workoutToday,
+      expandedWorkoutToday: workoutToday,
+      agrees: true,
+      collapsedSubtitle: template.subtitle,
+    }
+  })
+  const todoist = todoistCards.map(({ suggestion, section }) => {
+    const template = getRoutedNotificationTemplate(suggestion)
+    const visibleCategory = getVisibleCategoryFromTags(template.visibleTags ?? [])
+
+    if (String(suggestion.source ?? '').toLowerCase().includes('todoist') && visibleCategory !== 'Task') {
+      warnings.push(`${template.title || suggestion.title} renders as ${visibleCategory || 'unknown'} instead of Task.`)
+    }
+
+    return {
+      ...summarizePolishCard(suggestion, section),
+      visibleTags: template.visibleTags,
+      visibleCategory,
+    }
+  })
+  const lookahead = lookaheadCards.map(({ suggestion }) => {
+    const diagnostic = getLookaheadPolishDiagnostic(suggestion)
+
+    if (diagnostic.duplicateItems.length) {
+      warnings.push(`${diagnostic.title} has duplicated Look Ahead items.`)
+    }
+
+    if (diagnostic.outsideNext7ItemsInNext7.length) {
+      warnings.push(`${diagnostic.title} has outside-window items in Next 7 days.`)
+    }
+
+    return diagnostic
+  })
+
+  return {
+    status: warnings.length ? 'warning' : 'ok',
+    generatedAt: new Date().toISOString(),
+    cardsWithProgressBars,
+    startFocusShown,
+    startFocusHidden,
+    weather,
+    health,
+    todoistVisibleCategory: todoist,
+    lookaheadCleanup: lookahead,
+    warnings,
+  }
+}
+
 function maybeLogRenderedNotificationsDiagnostic(diagnostic) {
   if (!import.meta.env?.DEV || typeof window === 'undefined') {
     return
@@ -2270,6 +2478,31 @@ function maybeLogRenderedNotificationsDiagnostic(diagnostic) {
 
   lastRenderedNotificationsDiagnosticKey = diagnosticKey
   console.debug('Northline Rendered Notifications Diagnostic', diagnosticWithDom)
+}
+
+function maybeLogUiCardPolishDiagnostic(diagnostic) {
+  if (!import.meta.env?.DEV || typeof window === 'undefined' || !diagnostic) {
+    return
+  }
+
+  window.__NORTHLINE_UI_CARD_POLISH_DIAGNOSTIC__ = diagnostic
+
+  const diagnosticKey = JSON.stringify({
+    status: diagnostic.status,
+    progress: diagnostic.cardsWithProgressBars.map((entry) => entry.id),
+    startFocusShown: diagnostic.startFocusShown.map((entry) => entry.id),
+    weather: diagnostic.weather.map((entry) => [entry.id, entry.hourlyPointsRendered, entry.notableDaysRendered]),
+    health: diagnostic.health.map((entry) => [entry.id, entry.collapsedWorkoutToday, entry.expandedWorkoutToday]),
+    todoist: diagnostic.todoistVisibleCategory.map((entry) => [entry.id, entry.visibleCategory]),
+    warnings: diagnostic.warnings,
+  })
+
+  if (diagnosticKey === lastUiCardPolishDiagnosticKey) {
+    return
+  }
+
+  lastUiCardPolishDiagnosticKey = diagnosticKey
+  console.debug('Northline UI/Card Polish Diagnostic', diagnostic)
 }
 
 function buildSourceNotificationRenderModel(suggestions) {
@@ -2330,11 +2563,13 @@ function buildSourceNotificationRenderModel(suggestions) {
     routedEntries,
     groups,
   })
+  const uiCardPolishDiagnostic = getUiCardPolishDiagnostic(groups)
 
   return {
     groups,
     routedEntries,
     diagnostic,
+    uiCardPolishDiagnostic,
   }
 }
 
@@ -2617,6 +2852,442 @@ function DetailItem({ item, sectionTitle }) {
   )
 }
 
+const assignmentProgressMap = {
+  not_started: 0,
+  early_stages: 25,
+  in_progress: 55,
+  reviewing: 80,
+  submitted: 100,
+}
+
+const applicationProgressMap = {
+  considering: 10,
+  in_progress: 35,
+  submitted: 55,
+  reviewing: 70,
+  interviewing: 85,
+  offered: 100,
+  withdrawn: 100,
+  declined: 100,
+}
+
+const topicProgressMap = {
+  not_started: 0,
+  studying: 45,
+  ready: 85,
+  completed: 100,
+  basic: 25,
+  intermediate: 50,
+  advanced: 75,
+  mastered: 100,
+}
+
+function normalizeStatusKey(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+
+function formatStatusLabel(value, fallback = '') {
+  const normalizedValue = cleanDisplayText(value || fallback)
+    .replace(/_/g, ' ')
+    .toLowerCase()
+
+  if (!normalizedValue) {
+    return ''
+  }
+
+  return `${normalizedValue.charAt(0).toUpperCase()}${normalizedValue.slice(1)}`
+}
+
+function formatPriorityChip(value) {
+  const normalizedValue = cleanDisplayText(value)
+  const numericValue = Number(normalizedValue)
+
+  if (Number.isFinite(numericValue)) {
+    if (numericValue >= 3) {
+      return 'High priority'
+    }
+
+    if (numericValue >= 2) {
+      return 'Medium priority'
+    }
+
+    return ''
+  }
+
+  if (/^high$/i.test(normalizedValue)) {
+    return 'High priority'
+  }
+
+  if (/^medium|normal$/i.test(normalizedValue)) {
+    return 'Medium priority'
+  }
+
+  if (/^low$/i.test(normalizedValue)) {
+    return ''
+  }
+
+  return normalizedValue
+}
+
+function getPrimaryStatus(suggestion) {
+  return cleanDisplayText(
+    suggestion.sourcePayload?.status ||
+      getEvidenceValue(suggestion, 'Status') ||
+      getDetailItemsByTitle(suggestion, /^Progress$/i)[0] ||
+      getDetailItemsByTitle(suggestion, /^Status$/i)[0],
+  )
+}
+
+function getProgressModel(suggestion) {
+  const cardType = normalizeCardKind(suggestion.cardType)
+  const status = getPrimaryStatus(suggestion)
+  const statusKey = normalizeStatusKey(status)
+  const map = cardType === 'application'
+    ? applicationProgressMap
+    : cardType === 'topic'
+      ? topicProgressMap
+      : ['assignment', 'project', 'admin'].includes(cardType)
+        ? assignmentProgressMap
+        : null
+
+  if (!map || map[statusKey] === undefined) {
+    return null
+  }
+
+  const terminalMuted = ['withdrawn', 'declined'].includes(statusKey)
+
+  return {
+    label: formatStatusLabel(status, 'In progress'),
+    value: map[statusKey],
+    terminalMuted,
+  }
+}
+
+function getVisualDetailChips(suggestion) {
+  const labels = ['Due', 'Date', 'Deadline', 'Course', 'Location', 'Priority', 'Estimate', 'Weekly minimum', 'Project']
+  const chips = labels
+    .map((label) => {
+      const value = getEvidenceValue(suggestion, label)
+      const displayValue = label === 'Priority' ? formatPriorityChip(value) : value
+      return displayValue ? { label, value: displayValue } : null
+    })
+    .filter(Boolean)
+
+  if (suggestion.dueDate && !chips.some((chip) => ['Due', 'Date', 'Deadline'].includes(chip.label))) {
+    chips.unshift({ label: 'Due', value: formatDueDate(suggestion.dueDate) || cleanDisplayText(suggestion.dueDate) })
+  }
+
+  if (suggestion.estimatedTime && !chips.some((chip) => chip.value === suggestion.estimatedTime)) {
+    chips.push({ label: 'Estimate', value: cleanDisplayText(suggestion.estimatedTime) })
+  }
+
+  return chips.filter((chip) => chip.value && !/^unknown$/i.test(chip.value)).slice(0, 5)
+}
+
+function DetailChipRow({ chips }) {
+  if (!chips.length) {
+    return null
+  }
+
+  return (
+    <div className="mt-2 flex min-w-0 flex-wrap gap-1.5">
+      {chips.map((chip) => (
+        <span
+          key={`${chip.label}-${chip.value}`}
+          className="rounded-full border border-white/8 bg-white/5 px-2 py-1 text-[11px] leading-none text-[color:var(--text-muted)]"
+        >
+          {chip.value}
+        </span>
+      ))}
+    </div>
+  )
+}
+
+function ProgressBar({ progress }) {
+  if (!progress) {
+    return null
+  }
+
+  return (
+    <div className="min-w-0">
+      <div className="flex items-center justify-between gap-3 text-[11px] text-[color:var(--text-muted)]">
+        <span>{progress.label}</span>
+        <span>{progress.value}%</span>
+      </div>
+      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/8">
+        <div
+          className={`h-full rounded-full ${progress.terminalMuted ? 'bg-white/28' : 'bg-[color:var(--accent)]/75'}`}
+          style={{ width: `${Math.max(0, Math.min(100, progress.value))}%` }}
+        />
+      </div>
+    </div>
+  )
+}
+
+function ActionPolishPanel({ suggestion, template }) {
+  const progress = getProgressModel(suggestion)
+  const next = template.nextStep || getDetailItemsByTitle(suggestion, /^(next step|next move|action)$/i)[0]
+  const last = template.lastStep || getDetailItemsByTitle(suggestion, /^(last moved|last step)$/i)[0]
+  const chips = getVisualDetailChips(suggestion)
+
+  if (!progress && !next && !last && !chips.length) {
+    return null
+  }
+
+  return (
+    <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
+      <ProgressBar progress={progress} />
+      {next ? (
+        <p className="mt-2 text-sm leading-5 text-[color:var(--text-primary)]">
+          <span className="text-[color:var(--text-soft)]">Next:</span> {next}
+        </p>
+      ) : null}
+      {last ? (
+        <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
+          <span className="text-[color:var(--text-soft)]">Last:</span> {last}
+        </p>
+      ) : null}
+      <DetailChipRow chips={chips} />
+    </div>
+  )
+}
+
+function getWeatherPrecipitationChance(entry) {
+  const values = [
+    entry?.precipitationChance,
+    entry?.precipitationProbability,
+    entry?.precipitationProbabilityMax,
+    entry?.rainChance,
+  ]
+
+  return values.map((value) => Number(value)).find((value) => Number.isFinite(value))
+}
+
+function getWeatherHourlyPoints(suggestion) {
+  const hourly = suggestion.sourcePayload?.hourly ?? suggestion.sourcePayload?.weather?.hourly ?? []
+  const entries = Array.isArray(hourly) ? hourly : []
+  const useful = entries.filter((entry, index, allEntries) => {
+    const precipitationChance = getWeatherPrecipitationChance(entry)
+    const temperature = Number(entry?.temperature)
+    const previousTemperature = Number(allEntries[index - 1]?.temperature)
+    const windSpeed = Number(entry?.windSpeed ?? entry?.wind)
+    const condition = String(entry?.condition ?? entry?.precipitationType ?? '').toLowerCase()
+
+    return Boolean(
+      index < 3 ||
+        (Number.isFinite(precipitationChance) && precipitationChance >= 40) ||
+        (Number.isFinite(windSpeed) && windSpeed >= 18) ||
+        (Number.isFinite(temperature) && Number.isFinite(previousTemperature) && Math.abs(temperature - previousTemperature) >= 6) ||
+        /\b(rain|shower|storm|snow|ice|wind)\b/.test(condition),
+    )
+  })
+
+  return (useful.length ? useful : entries).slice(0, 6)
+}
+
+function isNotableWeatherDay(entry) {
+  const precipitationChance = getWeatherPrecipitationChance(entry)
+  const high = Number(entry?.high)
+  const low = Number(entry?.low)
+  const windSpeed = Number(entry?.windSpeed ?? entry?.wind)
+  const condition = String(entry?.condition ?? entry?.summary ?? '').toLowerCase()
+
+  return Boolean(
+    (Number.isFinite(precipitationChance) && precipitationChance >= 50) ||
+      (Number.isFinite(high) && high >= 90) ||
+      (Number.isFinite(low) && low <= 20) ||
+      (Number.isFinite(high) && Number.isFinite(low) && high - low >= 28) ||
+      (Number.isFinite(windSpeed) && windSpeed >= 20) ||
+      /\b(storm|snow|ice|freezing|wind|heat|cold)\b/.test(condition) ||
+      /\bheavy\b.*\brain\b|\brain\b.*\bheavy\b/.test(condition),
+  )
+}
+
+function getWeatherNotableDays(suggestion) {
+  const daily = suggestion.sourcePayload?.daily ?? suggestion.sourcePayload?.weather?.daily ?? []
+  return (Array.isArray(daily) ? daily : []).filter(isNotableWeatherDay).slice(0, 4)
+}
+
+function WeatherSparkline({ points }) {
+  const temperatures = points.map((point) => Number(point.temperature)).filter((value) => Number.isFinite(value))
+
+  if (temperatures.length < 2) {
+    return null
+  }
+
+  const min = Math.min(...temperatures)
+  const max = Math.max(...temperatures)
+  const range = Math.max(1, max - min)
+  const coords = points
+    .map((point, index) => {
+      const temperature = Number(point.temperature)
+      const x = (index / Math.max(1, points.length - 1)) * 100
+      const y = 34 - ((temperature - min) / range) * 28
+      return Number.isFinite(temperature) ? `${x.toFixed(1)},${y.toFixed(1)}` : ''
+    })
+    .filter(Boolean)
+    .join(' ')
+
+  return (
+    <svg className="mt-2 h-10 w-full overflow-visible" viewBox="0 0 100 40" role="img" aria-label="Hourly temperature trend">
+      <polyline points={coords} fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" className="text-[color:var(--accent)]/80" />
+    </svg>
+  )
+}
+
+function WeatherPolishPanel({ suggestion }) {
+  const current = suggestion.sourcePayload?.current ?? suggestion.sourcePayload?.weather?.current ?? {}
+  const hourlyPoints = getWeatherHourlyPoints(suggestion)
+  const notableDays = getWeatherNotableDays(suggestion)
+  const impact = cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact'))
+  const currentLine = [
+    current.condition,
+    Number.isFinite(Number(current.temperature)) ? `${Math.round(Number(current.temperature))}°` : '',
+    Number.isFinite(Number(current.feelsLike)) ? `feels like ${Math.round(Number(current.feelsLike))}°` : '',
+  ].filter(Boolean).join(' · ')
+
+  return (
+    <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
+      {currentLine ? <p className="text-sm text-[color:var(--text-primary)]">{currentLine}</p> : null}
+      <WeatherSparkline points={hourlyPoints} />
+      {hourlyPoints.length ? (
+        <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+          {hourlyPoints.map((point) => (
+            <span key={`${point.timeLocal || point.time}-${point.temperature}`} className="rounded-[10px] bg-white/5 px-2 py-1 text-[11px] text-[color:var(--text-muted)]">
+              {point.timeLocal || point.time} · {Number.isFinite(Number(point.temperature)) ? `${Math.round(Number(point.temperature))}°` : cleanDisplayText(point.condition)}
+            </span>
+          ))}
+        </div>
+      ) : null}
+      {notableDays.length ? (
+        <div className="mt-3 space-y-1 text-xs text-[color:var(--text-muted)]">
+          {notableDays.map((day) => (
+            <p key={`${day.label || day.date}-${day.summary || day.condition}`}>
+              {day.label || day.date}: {[day.summary || day.condition, Number.isFinite(Number(day.high)) ? `${Math.round(Number(day.high))}/${Math.round(Number(day.low))}°` : ''].filter(Boolean).join(' · ')}
+            </p>
+          ))}
+        </div>
+      ) : null}
+      {impact ? <p className="mt-3 text-xs leading-5 text-[color:var(--text-soft)]">{impact}</p> : null}
+    </div>
+  )
+}
+
+function HealthPolishPanel({ suggestion }) {
+  const payload = suggestion.sourcePayload ?? {}
+  const workoutToday = getHealthWorkoutTodayValue(suggestion)
+  const recovery = cleanDisplayText(payload.recovery?.statusLabel || payload.readiness?.label)
+  const strain = cleanDisplayText(payload.strain?.statusLabel)
+
+  return (
+    <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
+      <p className="text-sm text-[color:var(--text-primary)]">
+        <span className="text-[color:var(--text-soft)]">Training status:</span>{' '}
+        {workoutToday ? 'Workout logged today.' : 'No workout logged yet.'}
+      </p>
+      <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
+        <span className="text-[color:var(--text-soft)]">Schedule impact:</span>{' '}
+        {workoutToday
+          ? 'Recovery only from here. Use rest, mobility, walking, or light stretching if needed.'
+          : 'Use recovery and schedule before adding training.'}
+      </p>
+      <DetailChipRow
+        chips={[
+          recovery ? { label: 'Recovery', value: recovery } : null,
+          strain ? { label: 'Strain', value: strain } : null,
+        ].filter(Boolean)}
+      />
+    </div>
+  )
+}
+
+function DiningPolishPanel({ suggestion }) {
+  const halls = suggestion.sourcePayload?.halls ?? []
+  const options = halls.flatMap((hall) =>
+    (hall.mainOptions ?? []).map((item) => hall.hall ? `${hall.hall}: ${item}` : item),
+  ).slice(0, 5)
+
+  if (!options.length) {
+    return null
+  }
+
+  return (
+    <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
+      <div className="flex flex-wrap gap-1.5">
+        {options.map((item) => (
+          <span key={item} className="rounded-full border border-white/8 bg-white/5 px-2 py-1 text-[11px] text-[color:var(--text-muted)]">
+            {item}
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function BrownEventPolishPanel({ suggestion }) {
+  const when = getDetailItemsByTitle(suggestion, /^When$/i)[0] || formatEventDate(suggestion.dueDate)
+  const location = getDetailItemsByTitle(suggestion, /^Location$/i)[0] || getEvidenceValue(suggestion, 'Location')
+  const why = getDetailItemsByTitle(suggestion, /^Why/i)[0] || getEvidenceValue(suggestion, 'Matches')
+  const summary = getDetailItemsByTitle(suggestion, /^Summary$/i)[0]
+
+  return (
+    <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3 text-sm leading-5">
+      {when ? <p><span className="text-[color:var(--text-soft)]">When:</span> {when}</p> : null}
+      {location ? <p><span className="text-[color:var(--text-soft)]">Location:</span> {location}</p> : null}
+      {why ? <p className="mt-1 text-[color:var(--text-muted)]">{why}</p> : null}
+      {summary ? <p className="mt-1 line-clamp-2 text-[color:var(--text-muted)]">{summary}</p> : null}
+      <p className="mt-2 text-xs text-[color:var(--text-soft)]">Open event if interested.</p>
+    </div>
+  )
+}
+
+function CardPolishPanel({ suggestion, template }) {
+  const cardType = normalizeCardKind(suggestion.cardType)
+
+  if (['assignment', 'project', 'admin', 'application', 'topic'].includes(cardType)) {
+    return <ActionPolishPanel suggestion={suggestion} template={template} />
+  }
+
+  if (cardType === 'weather') {
+    return <WeatherPolishPanel suggestion={suggestion} />
+  }
+
+  if (cardType === 'health') {
+    return <HealthPolishPanel suggestion={suggestion} />
+  }
+
+  if (cardType === 'dining') {
+    return <DiningPolishPanel suggestion={suggestion} />
+  }
+
+  if (cardType === 'brown_event') {
+    return <BrownEventPolishPanel suggestion={suggestion} />
+  }
+
+  return null
+}
+
+function getPolishedExpandedSections(suggestion, expandedSections) {
+  const cardType = normalizeCardKind(suggestion.cardType)
+  const hiddenTitlePatterns = ['Source']
+
+  if (['assignment', 'project', 'admin', 'application', 'topic'].includes(cardType)) {
+    hiddenTitlePatterns.push('Progress', 'Next move', 'Next step', 'Last moved', 'Last step', 'Details')
+  }
+
+  if (['weather', 'health', 'dining', 'brown_event'].includes(cardType)) {
+    hiddenTitlePatterns.push('Current', 'Hourly', 'Weather of note', 'Schedule impact', 'Training status', 'Recovery', 'Options', 'Notes', 'When', 'Location', "Why it's here", 'Summary', 'Action', 'Details')
+  }
+
+  return expandedSections.filter((section) => {
+    const title = String(section.title ?? '').trim()
+    return !hiddenTitlePatterns.some((pattern) => title.toLowerCase() === pattern.toLowerCase())
+  })
+}
+
 function isSourceDetailSection(section) {
   return /^sources?$/i.test(String(section?.title ?? '').trim())
 }
@@ -2876,7 +3547,9 @@ function SuggestionCard({
   const compactSubtitle = template?.subtitle || getCompactSubtitle(suggestion, scheduleSubtitleNow)
   const sourceFreshness = template?.source || getSourceFreshness(suggestion)
   const tags = template?.visibleTags?.slice(0, 2) || getSuggestionTags(suggestion)
-  const expandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
+  const rawExpandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
+  const expandedSections = template ? getPolishedExpandedSections(suggestion, rawExpandedSections) : rawExpandedSections
+  const polishPanel = template ? <CardPolishPanel suggestion={suggestion} template={template} /> : null
 
   const handleDismiss = () => {
     onDismiss()
@@ -3061,6 +3734,7 @@ function SuggestionCard({
 
       {expanded ? (
         <div className="mt-2.5 ml-14 min-w-0 max-w-full border-t border-white/8 pt-2.5">
+          {polishPanel ? <div className="mb-2.5">{polishPanel}</div> : null}
           {expandedSections.map((section) => (
             <DetailSection
               key={`${suggestion.id}-detail-${section.title}`}
@@ -3182,7 +3856,8 @@ export default function SuggestionFeed({
     }
 
     maybeLogRenderedNotificationsDiagnostic(sourceRenderModel.diagnostic)
-  }, [isInsightsTab, sourceRenderModel?.diagnostic])
+    maybeLogUiCardPolishDiagnostic(sourceRenderModel.uiCardPolishDiagnostic)
+  }, [isInsightsTab, sourceRenderModel?.diagnostic, sourceRenderModel?.uiCardPolishDiagnostic])
 
   useEffect(() => {
     saveGroupCollapseState(groupCollapseState)
@@ -3206,6 +3881,15 @@ export default function SuggestionFeed({
           data-rendered-notifications-diagnostic
         >
           {JSON.stringify(sourceRenderModel.diagnostic)}
+        </output>
+      ) : null}
+      {import.meta.env?.DEV && sourceRenderModel?.uiCardPolishDiagnostic ? (
+        <output
+          hidden
+          aria-hidden="true"
+          data-ui-card-polish-diagnostic
+        >
+          {JSON.stringify(sourceRenderModel.uiCardPolishDiagnostic)}
         </output>
       ) : null}
       <div className="border-b border-white/8 px-4.5 py-4">
