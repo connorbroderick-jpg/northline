@@ -1009,32 +1009,107 @@ function getDueDaysFromToday(value) {
   return getDaysFromToday(value)
 }
 
-function isProjectAllowedIntoActive(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+function getProjectDaysUntilDeadline(suggestion) {
   const payload = suggestion.sourcePayload ?? {}
-  const daysUntilDeadline =
-    typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDueDaysFromToday(suggestion.dueDate)
+
+  return typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDueDaysFromToday(suggestion.dueDate)
+}
+
+function projectHasHardDeadline(suggestion) {
+  const payload = suggestion.sourcePayload ?? {}
+  const deadlineValue = payload.deadline || suggestion.dueDate || getEvidenceValue(suggestion, 'Deadline')
+
+  return Boolean(deadlineValue && getProjectDaysUntilDeadline(suggestion) !== null)
+}
+
+function isCompletedProject(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const status = String(suggestion.sourcePayload?.status ?? getEvidenceValue(suggestion, 'Status') ?? '').toLowerCase()
+
+  return /\b(completed|complete|done|archived)\b/i.test(`${status} ${searchText}`)
+}
+
+function isProjectAllowedIntoActive(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const daysUntilDeadline = getProjectDaysUntilDeadline(suggestion)
+  const hasHardDeadline = projectHasHardDeadline(suggestion)
 
   return Boolean(
     hasPinnedSignal(suggestion, searchText) ||
       hasTodaySelectedSignal(suggestion, searchText) ||
-      (daysUntilDeadline !== null && daysUntilDeadline <= 1) ||
-      (Number(payload.priority ?? 0) >= 4 && daysUntilDeadline !== null && daysUntilDeadline <= 7 && hasTodaySelectedSignal(suggestion, searchText)) ||
+      (hasHardDeadline && daysUntilDeadline !== null && daysUntilDeadline <= 1) ||
       hasSourceDueTodaySignal(suggestion, searchText),
   )
 }
 
+function isProjectDeadlineReviewCandidate(suggestion) {
+  const daysUntilDeadline = getProjectDaysUntilDeadline(suggestion)
+
+  return projectHasHardDeadline(suggestion) &&
+    daysUntilDeadline !== null &&
+    daysUntilDeadline > 1 &&
+    daysUntilDeadline <= 7
+}
+
 function isProjectHiddenNoise(suggestion, searchText = getSuggestionSearchText(suggestion)) {
-  const payload = suggestion.sourcePayload ?? {}
-  const daysUntilDeadline =
-    typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDueDaysFromToday(suggestion.dueDate)
+  const daysUntilDeadline = getProjectDaysUntilDeadline(suggestion)
+  const protectedByTodaySelection = hasPinnedSignal(suggestion, searchText) || hasTodaySelectedSignal(suggestion, searchText)
 
   return Boolean(
-    !hasPinnedSignal(suggestion, searchText) &&
-      !hasTodaySelectedSignal(suggestion, searchText) &&
+    (isCompletedProject(suggestion, searchText) && !protectedByTodaySelection) ||
+      (!protectedByTodaySelection &&
+      projectHasHardDeadline(suggestion) &&
       daysUntilDeadline !== null &&
       daysUntilDeadline > 60 &&
-      getSafeUrgency(suggestion.urgency) <= 2,
+      getSafeUrgency(suggestion.urgency) <= 2),
   )
+}
+
+function normalizeExamStatusKey(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+
+function getExamStatusKey(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const payloadStatus = normalizeExamStatusKey(suggestion.sourcePayload?.status)
+  const evidenceStatus = normalizeExamStatusKey(getEvidenceValue(suggestion, 'Status'))
+
+  if (payloadStatus || evidenceStatus) {
+    return payloadStatus || evidenceStatus
+  }
+
+  if (/\bready\b/i.test(searchText)) {
+    return 'ready'
+  }
+
+  if (/\bcompleted|complete|done\b/i.test(searchText)) {
+    return 'completed'
+  }
+
+  if (/\bstudying|not started|needs review|review\b/i.test(searchText)) {
+    return 'needs_review'
+  }
+
+  return ''
+}
+
+function isExamHighPriority(suggestion) {
+  const payload = suggestion.sourcePayload ?? {}
+  const priorityValue = payload.priority ?? getEvidenceValue(suggestion, 'Priority')
+  const numericPriority = Number(priorityValue)
+
+  return Boolean(
+    payload.highPriorityWithin7 ||
+      (Number.isFinite(numericPriority) && numericPriority >= 3) ||
+      /\b(high|urgent|priority)\b/i.test(String(priorityValue ?? '')),
+  )
+}
+
+function examNeedsIndependentAttention(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const statusKey = getExamStatusKey(suggestion, searchText)
+  const readyOrCompleted = ['ready', 'completed', 'complete'].includes(statusKey)
+
+  return isExamHighPriority(suggestion) || !readyOrCompleted
 }
 
 function isTodoistTaskAllowedIntoActive(suggestion, searchText = getSuggestionSearchText(suggestion)) {
@@ -1060,8 +1135,16 @@ function isWeatherScheduleChanging(suggestion, searchText = getSuggestionSearchT
     ...(Array.isArray(impacts.next24Hours) ? impacts.next24Hours : []),
     ...(Array.isArray(impacts.next7Days) ? impacts.next7Days : []),
   ].join(' ')
+  const weatherText = [
+    suggestion.sourcePayload?.nearTermSummary,
+    suggestion.sourcePayload?.scheduleImpactSummary,
+    suggestion.sourcePayload?.current?.condition,
+    impactFlags,
+  ].filter(Boolean).join(' ')
+  const hasNoImpact = /\b(no weather issue|no schedule impact|clear tonight|mild|overcast only)\b/i.test(searchText)
 
-  return /\b(rain|storm|snow|ice|travel_caution|travel caution|high_wind|high wind|wind advisory|gust|outdoor_bad|outdoor bad|severe|caution)\b/i.test(`${searchText} ${impactFlags}`)
+  return !hasNoImpact &&
+    /\b(rain likely|rain_likely|shower|storm|snow|ice|travel_caution|travel caution|high_wind|high wind|wind advisory|gust|outdoor_bad|outdoor bad|extreme heat|extreme cold|heat advisory|cold advisory|severe)\b/i.test(weatherText)
 }
 
 function getSourceTemplateBase(suggestion) {
@@ -1637,13 +1720,16 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
       section = 'Active'
       rank = 30
       role = 'action'
-    } else if (statusTag === 'Needs Review') {
+    } else if (
+      statusTag === 'Needs Review' ||
+      (daysUntilDue !== null && daysUntilDue > 1 && daysUntilDue <= 7 && examNeedsIndependentAttention(suggestion, searchText))
+    ) {
       section = 'Needs Review'
-      rank = 60
+      rank = 55
       role = 'review'
     } else {
       section = 'Context'
-      rank = 20
+      rank = daysUntilDue !== null && daysUntilDue > 7 ? 75 : 65
       role = 'context'
     }
   } else if (categoryTag === 'Assignment') {
@@ -1665,6 +1751,10 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
       section = 'Active'
       rank = 80
       role = 'action'
+    } else if (isProjectDeadlineReviewCandidate(suggestion)) {
+      section = 'Needs Review'
+      rank = 75
+      role = 'review'
     } else if (isProjectHiddenNoise(suggestion, searchText)) {
       section = 'Hidden'
       rank = 900
@@ -1753,6 +1843,151 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
     visibleTags,
     title,
   }
+}
+
+function normalizeRouteMatchText(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function getRouteDateKey(value) {
+  if (!value) {
+    return ''
+  }
+
+  const normalizedValue = String(value).trim()
+  const dateOnlyMatch = normalizedValue.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/)
+  const date = dateOnlyMatch
+    ? new Date(Number(dateOnlyMatch[1]), Number(dateOnlyMatch[2]) - 1, Number(dateOnlyMatch[3]))
+    : new Date(value)
+
+  if (Number.isNaN(date.getTime())) {
+    return ''
+  }
+
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+function addExamCoverageKeys(keys, exam) {
+  if (!exam) {
+    return
+  }
+
+  const id = exam.id ?? exam.sheetExamId ?? exam.sourceId
+  const title = normalizeRouteMatchText(exam.title || exam.name || exam.exam)
+  const dateKey = getRouteDateKey(exam.date || exam.dateOnly || exam.dueDate)
+
+  if (id) {
+    keys.add(String(id))
+    keys.add(`sheets-exam-${id}`)
+  }
+
+  if (title && dateKey) {
+    keys.add(`${title}|${dateKey}`)
+  }
+}
+
+function getLookAheadCoveredExamKeys(suggestions) {
+  const keys = new Set()
+
+  for (const suggestion of suggestions) {
+    if (getExplicitCardKind(suggestion) !== 'lookahead_schedule') {
+      continue
+    }
+
+    const scheduleContext = suggestion.sourcePayload?.scheduleContext ?? {}
+    const todayExams = scheduleContext.today?.exams ?? []
+    const lookaheadExams = (scheduleContext.lookahead?.days ?? [])
+      .flatMap((day) => Array.isArray(day.exams) ? day.exams : [])
+
+    for (const exam of [...todayExams, ...lookaheadExams]) {
+      addExamCoverageKeys(keys, exam)
+    }
+  }
+
+  return keys
+}
+
+function getSuggestionExamCoverageKeys(suggestion) {
+  const keys = new Set()
+  const title = normalizeRouteMatchText(suggestion.title)
+  const dateKey = getRouteDateKey(suggestion.dueDate || suggestion.sourcePayload?.dateOnly)
+  const sheetExamId = suggestion.sourcePayload?.sheetExamId
+
+  if (suggestion.id) {
+    keys.add(String(suggestion.id))
+  }
+
+  if (sheetExamId) {
+    keys.add(String(sheetExamId))
+    keys.add(`sheets-exam-${sheetExamId}`)
+  }
+
+  if (title && dateKey) {
+    keys.add(`${title}|${dateKey}`)
+  }
+
+  return keys
+}
+
+function isExamCoveredByLookAhead(suggestion, coveredExamKeys) {
+  return [...getSuggestionExamCoverageKeys(suggestion)].some((key) => coveredExamKeys.has(key))
+}
+
+function getSourceSuppressedCardIds(suggestions) {
+  return new Set(
+    suggestions.flatMap((suggestion) =>
+      Array.isArray(suggestion.sourcePayload?.suppressedCardIds)
+        ? suggestion.sourcePayload.suppressedCardIds.map((id) => String(id))
+        : [],
+    ),
+  )
+}
+
+function getRouteLevelSuppression(suggestion, coveredExamKeys, sourceSuppressedCardIds) {
+  if (sourceSuppressedCardIds.has(String(suggestion.id))) {
+    return {
+      section: 'Hidden',
+      rank: 900,
+      role: 'hidden',
+      demoted: true,
+      visibleTags: getSuggestionTags(suggestion),
+      title: cleanDisplayTitle(suggestion),
+      reason: 'duplicate suppressed by conflict/context card',
+    }
+  }
+
+  if (
+    normalizeCardKind(suggestion.cardType) === 'exam' &&
+    getCategoryTag(suggestion) === 'Exam' &&
+    getExplicitCardKind(suggestion) !== 'exam_conflict'
+  ) {
+    const daysUntilDue = getDueDaysFromToday(suggestion.dueDate)
+    const searchText = getSuggestionSearchText(suggestion)
+
+    if (
+      daysUntilDue !== null &&
+      daysUntilDue > 1 &&
+      daysUntilDue <= 7 &&
+      isExamCoveredByLookAhead(suggestion, coveredExamKeys) &&
+      !examNeedsIndependentAttention(suggestion, searchText)
+    ) {
+      return {
+        section: 'Hidden',
+        rank: 900,
+        role: 'hidden',
+        demoted: true,
+        visibleTags: ['Upcoming', 'Exam'],
+        title: cleanDisplayTitle(suggestion),
+        reason: 'exam suppressed because Look Ahead already covers it',
+      }
+    }
+  }
+
+  return null
 }
 
 function getRoutedNotificationTemplate(suggestion) {
@@ -1851,10 +2086,12 @@ function maybeLogNotificationRoutingDiagnostics(originalSuggestions, routedEntri
 
 function groupSourceSuggestions(suggestions) {
   const groupMap = new Map()
+  const coveredExamKeys = getLookAheadCoveredExamKeys(suggestions)
+  const sourceSuppressedCardIds = getSourceSuppressedCardIds(suggestions)
   const routedEntries = suggestions.map((suggestion, index) => ({
     suggestion,
     index,
-    route: routeNotificationCard(suggestion),
+    route: getRouteLevelSuppression(suggestion, coveredExamKeys, sourceSuppressedCardIds) ?? routeNotificationCard(suggestion),
   }))
 
   maybeLogNotificationRoutingDiagnostics(suggestions, routedEntries)

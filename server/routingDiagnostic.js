@@ -127,6 +127,16 @@ function parseLocalDate(value) {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
+function getLocalDateKey(value) {
+  const date = parseLocalDate(value)
+
+  if (!date) {
+    return ''
+  }
+
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
 function startOfLocalDay(date) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate())
 }
@@ -228,15 +238,89 @@ function hasTodayFocusSignal(card, text) {
   )
 }
 
+function getProjectDaysUntilDeadline(card, now = new Date()) {
+  return typeof card.sourcePayload?.daysUntilDeadline === 'number'
+    ? card.sourcePayload.daysUntilDeadline
+    : getDaysFromToday(card.dueDate, now)
+}
+
+function projectHasHardDeadline(card, now = new Date()) {
+  return Boolean(
+    (card.sourcePayload?.deadline || card.dueDate) &&
+      getProjectDaysUntilDeadline(card, now) !== null,
+  )
+}
+
+function isCompletedProject(card, text) {
+  const status = String(card.sourcePayload?.status ?? '').toLowerCase()
+
+  return /\b(completed|complete|done|archived)\b/i.test(`${status} ${text}`)
+}
+
+function normalizeExamStatusKey(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+
+function getExamStatusKey(card, text) {
+  const payloadStatus = normalizeExamStatusKey(card.sourcePayload?.status)
+
+  if (payloadStatus) {
+    return payloadStatus
+  }
+
+  if (/\bready\b/i.test(text)) {
+    return 'ready'
+  }
+
+  if (/\bcompleted|complete|done\b/i.test(text)) {
+    return 'completed'
+  }
+
+  if (/\bstudying|not started|needs review|review\b/i.test(text)) {
+    return 'needs_review'
+  }
+
+  return ''
+}
+
+function isExamHighPriority(card) {
+  const priorityValue = card.sourcePayload?.priority
+  const numericPriority = Number(priorityValue)
+
+  return Boolean(
+    card.sourcePayload?.highPriorityWithin7 ||
+      (Number.isFinite(numericPriority) && numericPriority >= 3) ||
+      /\b(high|urgent|priority)\b/i.test(String(priorityValue ?? '')),
+  )
+}
+
+function examNeedsIndependentAttention(card, text) {
+  const statusKey = getExamStatusKey(card, text)
+  const readyOrCompleted = ['ready', 'completed', 'complete'].includes(statusKey)
+
+  return isExamHighPriority(card) || !readyOrCompleted
+}
+
 function isWeatherScheduleChanging(card, text) {
   const impacts = card.sourcePayload?.impacts ?? card.sourcePayload?.weather?.impacts ?? {}
-  const flags = [
+  const impactFlags = [
     ...(Array.isArray(impacts.today) ? impacts.today : []),
     ...(Array.isArray(impacts.next24Hours) ? impacts.next24Hours : []),
     ...(Array.isArray(impacts.next7Days) ? impacts.next7Days : []),
   ].join(' ')
+  const weatherText = [
+    card.sourcePayload?.nearTermSummary,
+    card.sourcePayload?.scheduleImpactSummary,
+    card.sourcePayload?.current?.condition,
+    impactFlags,
+  ].filter(Boolean).join(' ')
+  const hasNoImpact = /\b(no weather issue|no schedule impact|clear tonight|mild|overcast only)\b/i.test(text)
 
-  return /\b(rain|storm|snow|ice|travel_caution|travel caution|high_wind|high wind|wind advisory|gust|outdoor_bad|outdoor bad|severe|caution)\b/i.test(`${text} ${flags}`)
+  return !hasNoImpact &&
+    /\b(rain likely|rain_likely|shower|storm|snow|ice|travel_caution|travel caution|high_wind|high wind|wind advisory|gust|outdoor_bad|outdoor bad|extreme heat|extreme cold|heat advisory|cold advisory|severe)\b/i.test(weatherText)
 }
 
 function getRoutingDecision(card, now = new Date()) {
@@ -244,9 +328,8 @@ function getRoutingDecision(card, now = new Date()) {
   const text = getCardText(card)
   const statusTag = getRoutingStatusTag(card, now)
   const daysUntilDue = getDaysFromToday(card.dueDate, now)
-  const projectDeadlineDays = typeof card.sourcePayload?.daysUntilDeadline === 'number'
-    ? card.sourcePayload.daysUntilDeadline
-    : daysUntilDue
+  const projectDeadlineDays = getProjectDaysUntilDeadline(card, now)
+  const hasHardProjectDeadline = projectHasHardDeadline(card, now)
   const base = {
     section: 'Context',
     rank: 90,
@@ -285,7 +368,18 @@ function getRoutingDecision(card, now = new Date()) {
     if (daysUntilDue === 1 || /\btomorrow\b/i.test(text)) {
       return { section: 'Active', rank: 30, role: 'action', reason: 'exam tomorrow' }
     }
-    return { section: 'Context', rank: 60, role: 'context', reason: 'future exam context' }
+    if (
+      statusTag === 'Needs Review' ||
+      (daysUntilDue !== null && daysUntilDue > 1 && daysUntilDue <= 7 && examNeedsIndependentAttention(card, text))
+    ) {
+      return { section: 'Needs Review', rank: 55, role: 'review', reason: 'future exam needs attention' }
+    }
+    return {
+      section: 'Context',
+      rank: daysUntilDue !== null && daysUntilDue > 7 ? 75 : 65,
+      role: 'context',
+      reason: 'future exam context',
+    }
   }
 
   if (cardType === 'assignment') {
@@ -337,11 +431,22 @@ function getRoutingDecision(card, now = new Date()) {
   }
 
   if (cardType === 'project') {
-    if (hasTodayFocusSignal(card, text) || (projectDeadlineDays !== null && projectDeadlineDays <= 1)) {
+    const selectedToday = hasTodayFocusSignal(card, text)
+
+    if (isCompletedProject(card, text) && !selectedToday) {
+      return { section: 'Hidden', rank: 900, role: 'hidden', reason: 'completed project' }
+    }
+    if (selectedToday || (hasHardProjectDeadline && projectDeadlineDays !== null && projectDeadlineDays <= 1)) {
       return { section: 'Active', rank: 80, role: 'action', reason: 'selected/pinned or due now' }
     }
-    if (projectDeadlineDays !== null && projectDeadlineDays > 60 && Number(card.urgency ?? 0) <= 2) {
+    if (hasHardProjectDeadline && projectDeadlineDays !== null && projectDeadlineDays > 1 && projectDeadlineDays <= 7) {
+      return { section: 'Needs Review', rank: 75, role: 'review', reason: 'real project deadline within 7 days' }
+    }
+    if (hasHardProjectDeadline && projectDeadlineDays !== null && projectDeadlineDays > 60 && Number(card.urgency ?? 0) <= 2) {
       return { section: 'Hidden', rank: 900, role: 'hidden', reason: `project due in ${projectDeadlineDays} days` }
+    }
+    if (card.sourcePayload?.weeklyMinimum && !hasHardProjectDeadline) {
+      return { section: 'Context', rank: 90, role: 'context', reason: 'weekly goal is not a hard deadline' }
     }
     return { section: 'Context', rank: 90, role: 'context', reason: 'maintenance project' }
   }
@@ -349,7 +454,7 @@ function getRoutingDecision(card, now = new Date()) {
   if (cardType === 'weather') {
     return isWeatherScheduleChanging(card, text)
       ? { section: 'Needs Review', rank: 60, role: 'review', reason: 'weather affects schedule' }
-      : { section: 'Context', rank: 10, role: 'context', reason: 'ordinary weather context' }
+      : { section: 'Context', rank: 10, role: 'context', reason: 'weather kept in Context because no notable impact' }
   }
 
   if (cardType === 'health') {
@@ -391,7 +496,7 @@ function summarizeEntry(entry) {
   }
 }
 
-function getDuplicateSuppressions(cards) {
+function getSourceDuplicateSuppressions(cards) {
   return cards
     .flatMap((card) =>
       (card.sourcePayload?.suppressedCardIds ?? []).map((suppressedId) => ({
@@ -400,6 +505,113 @@ function getDuplicateSuppressions(cards) {
         reason: 'duplicate/conflict represented by combined card',
       })),
     )
+}
+
+function normalizeRouteMatchText(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function addExamCoverageKeys(keys, exam) {
+  if (!exam) {
+    return
+  }
+
+  const id = exam.id ?? exam.sheetExamId ?? exam.sourceId
+  const title = normalizeRouteMatchText(exam.title || exam.name || exam.exam)
+  const dateKey = getLocalDateKey(exam.date || exam.dateOnly || exam.dueDate)
+
+  if (id) {
+    keys.add(String(id))
+    keys.add(`sheets-exam-${id}`)
+  }
+
+  if (title && dateKey) {
+    keys.add(`${title}|${dateKey}`)
+  }
+}
+
+function getLookAheadCoveredExamKeys(cards) {
+  const keys = new Set()
+
+  for (const card of cards) {
+    if (card.cardType !== 'lookahead_schedule') {
+      continue
+    }
+
+    const scheduleContext = card.sourcePayload?.scheduleContext ?? {}
+    const todayExams = scheduleContext.today?.exams ?? []
+    const lookaheadExams = (scheduleContext.lookahead?.days ?? [])
+      .flatMap((day) => Array.isArray(day.exams) ? day.exams : [])
+
+    for (const exam of [...todayExams, ...lookaheadExams]) {
+      addExamCoverageKeys(keys, exam)
+    }
+  }
+
+  return keys
+}
+
+function getCardExamCoverageKeys(card) {
+  const keys = new Set()
+  const title = normalizeRouteMatchText(card.title)
+  const dateKey = getLocalDateKey(card.dueDate || card.sourcePayload?.dateOnly)
+  const sheetExamId = card.sourcePayload?.sheetExamId
+
+  if (card.id) {
+    keys.add(String(card.id))
+  }
+
+  if (sheetExamId) {
+    keys.add(String(sheetExamId))
+    keys.add(`sheets-exam-${sheetExamId}`)
+  }
+
+  if (title && dateKey) {
+    keys.add(`${title}|${dateKey}`)
+  }
+
+  return keys
+}
+
+function isExamCoveredByLookAhead(card, coveredExamKeys) {
+  return [...getCardExamCoverageKeys(card)].some((key) => coveredExamKeys.has(key))
+}
+
+function getRouteLevelDuplicateSuppressions(cards, now) {
+  const coveredExamKeys = getLookAheadCoveredExamKeys(cards)
+  const lookAheadCard = cards.find((card) => card.cardType === 'lookahead_schedule')
+
+  return cards
+    .filter((card) => {
+      if (card.cardType !== 'exam') {
+        return false
+      }
+
+      const daysUntilDue = getDaysFromToday(card.dueDate, now)
+      const text = getCardText(card)
+
+      return daysUntilDue !== null &&
+        daysUntilDue > 1 &&
+        daysUntilDue <= 7 &&
+        isExamCoveredByLookAhead(card, coveredExamKeys) &&
+        !examNeedsIndependentAttention(card, text)
+    })
+    .map((card) => ({
+      suppressedId: sanitizeText(card.id, 120),
+      byCard: sanitizeText(lookAheadCard?.title || 'Next 7 days', 120),
+      reason: 'exam suppressed because Look Ahead already covers it',
+    }))
+}
+
+function getDuplicateSuppressions(cards, now) {
+  return [
+    ...getSourceDuplicateSuppressions(cards),
+    ...getRouteLevelDuplicateSuppressions(cards, now),
+  ]
 }
 
 async function buildCards(options = {}) {
@@ -489,15 +701,19 @@ export function isRoutingDiagnosticEnabled() {
 
 export async function buildRoutingDiagnostic(options = {}) {
   const { generatedAt, now, timezone, cards } = await buildCards(options)
-  const duplicateSuppressions = getDuplicateSuppressions(cards)
-  const suppressedIds = new Set(duplicateSuppressions.map((entry) => entry.suppressedId))
+  const duplicateSuppressions = getDuplicateSuppressions(cards, now)
+  const suppressionsById = new Map(duplicateSuppressions.map((entry) => [entry.suppressedId, entry]))
   const inputCardCounts = countBy(cards, (card) => card.cardType || 'unknown')
-  const routedEntries = cards.map((card) => ({
-    card,
-    route: suppressedIds.has(card.id)
-      ? { section: 'Hidden', rank: 900, role: 'hidden', reason: 'duplicate suppressed by combined/context card' }
-      : getRoutingDecision(card, now),
-  }))
+  const routedEntries = cards.map((card) => {
+    const suppression = suppressionsById.get(card.id)
+
+    return {
+      card,
+      route: suppression
+        ? { section: 'Hidden', rank: 900, role: 'hidden', reason: suppression.reason }
+        : getRoutingDecision(card, now),
+    }
+  })
   const active = sortRoutedEntries(routedEntries.filter((entry) => entry.route.section === 'Active')).map(summarizeEntry)
   const needsReview = sortRoutedEntries(routedEntries.filter((entry) => entry.route.section === 'Needs Review')).map(summarizeEntry)
   const context = sortRoutedEntries(routedEntries.filter((entry) => entry.route.section === 'Context')).map(summarizeEntry)
