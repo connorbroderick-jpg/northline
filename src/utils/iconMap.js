@@ -227,6 +227,10 @@ export function getSuggestionIcon(suggestion) {
     return MapPin
   }
 
+  if (metadataGroup === 'Tasks' || category === 'Todoist' || category === 'Task' || source.includes('todoist')) {
+    return CheckCircle2
+  }
+
   if (metadataGroup === 'Projects' || category === 'Projects' || category === 'Project') {
     return FolderKanban
   }
@@ -245,10 +249,6 @@ export function getSuggestionIcon(suggestion) {
 
   if (metadataGroup === 'Admin' || category === 'Admin' || category === 'Application') {
     return ClipboardList
-  }
-
-  if (category === 'Todoist' || source.includes('todoist')) {
-    return CheckCircle2
   }
 
   if (suggestion.decisionLabel) {

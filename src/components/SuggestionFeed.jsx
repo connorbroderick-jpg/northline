@@ -18,6 +18,7 @@ const suggestionTabs = [
 ]
 
 const GROUP_COLLAPSE_STORAGE_KEY = 'northline-all-source-group-collapse-v1'
+const APP_LOCAL_TIMEZONE = 'America/New_York'
 const defaultCollapsedGroups = new Set(['Context'])
 const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
 const notificationSections = new Set(['Active', 'Needs Review', 'Context', 'Hidden'])
@@ -290,7 +291,7 @@ function getStatusTag(suggestion) {
     return 'Issue'
   }
 
-  if (searchText.includes('workout logged') || searchText.includes('workout already logged')) {
+  if (categoryTag === 'Health' && getHealthWorkoutTodayValue(suggestion)) {
     return 'Workout Logged'
   }
 
@@ -424,6 +425,131 @@ function getSuggestionSearchText(suggestion) {
     .toLowerCase()
 }
 
+function parseLocalDisplayDate(value) {
+  if (!value) {
+    return null
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value
+  }
+
+  const normalizedValue = String(value).trim()
+  const isoDateParts = normalizedValue.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/)
+  const date = isoDateParts
+    ? new Date(Number(isoDateParts[1]), Number(isoDateParts[2]) - 1, Number(isoDateParts[3]))
+    : new Date(normalizedValue)
+
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function getLocalDateKey(value, timeZone = APP_LOCAL_TIMEZONE) {
+  const date = parseLocalDisplayDate(value)
+
+  if (!date) {
+    return ''
+  }
+
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date)
+    const partValue = (type) => parts.find((part) => part.type === type)?.value ?? ''
+
+    return [partValue('year'), partValue('month'), partValue('day')].filter(Boolean).join('-')
+  } catch {
+    return [
+      date.getFullYear(),
+      String(date.getMonth() + 1).padStart(2, '0'),
+      String(date.getDate()).padStart(2, '0'),
+    ].join('-')
+  }
+}
+
+function getWorkoutStartedAt(workout) {
+  return workout?.startedAt ??
+    workout?.start ??
+    workout?.startTime ??
+    workout?.start_time ??
+    workout?.created_at ??
+    workout?.createdAt ??
+    null
+}
+
+function getExplicitWorkoutRecords(workouts = {}) {
+  const arrayCandidates = [
+    workouts.records,
+    workouts.items,
+    workouts.recent,
+    workouts.recentWorkouts,
+    workouts.todayWorkouts,
+    workouts.workoutRecords,
+    workouts.workouts,
+  ].filter(Array.isArray)
+  const singleCandidates = [
+    workouts.latestWorkoutToday,
+    workouts.latestToday,
+    workouts.latestWorkout,
+  ].filter(Boolean)
+  const seen = new Set()
+
+  return [...arrayCandidates.flat(), ...singleCandidates]
+    .filter((workout) => workout && getWorkoutStartedAt(workout))
+    .filter((workout) => {
+      const key = [
+        getWorkoutStartedAt(workout),
+        workout.sportName ?? workout.sport_name ?? workout.type ?? workout.name ?? '',
+      ].join('|')
+
+      if (seen.has(key)) {
+        return false
+      }
+
+      seen.add(key)
+      return true
+    })
+}
+
+function getHealthWorkoutTrustDiagnostic(suggestion, now = new Date()) {
+  const embeddedDiagnostic = suggestion.sourcePayload?.workoutTrustDiagnostic
+
+  if (
+    embeddedDiagnostic &&
+    typeof embeddedDiagnostic.workoutTodayDerivedFromExplicitWorkout === 'boolean'
+  ) {
+    return {
+      rawWorkoutCountToday: Number(embeddedDiagnostic.rawWorkoutCountToday) || 0,
+      workoutTodayDerivedFromExplicitWorkout: Boolean(embeddedDiagnostic.workoutTodayDerivedFromExplicitWorkout),
+      workoutDatesLocal: Array.isArray(embeddedDiagnostic.workoutDatesLocal)
+        ? embeddedDiagnostic.workoutDatesLocal.filter(Boolean)
+        : [],
+      snapshotWorkoutTodayCount: Number.isFinite(Number(embeddedDiagnostic.snapshotWorkoutTodayCount))
+        ? Number(embeddedDiagnostic.snapshotWorkoutTodayCount)
+        : null,
+    }
+  }
+
+  const workouts = suggestion.sourcePayload?.workouts ?? {}
+  const todayKey = getLocalDateKey(now, APP_LOCAL_TIMEZONE)
+  const explicitRecords = getExplicitWorkoutRecords(workouts)
+  const workoutDatesLocal = explicitRecords
+    .map((workout) => getLocalDateKey(getWorkoutStartedAt(workout), APP_LOCAL_TIMEZONE))
+    .filter(Boolean)
+  const rawWorkoutCountToday = explicitRecords
+    .filter((workout) => getLocalDateKey(getWorkoutStartedAt(workout), APP_LOCAL_TIMEZONE) === todayKey)
+    .length
+
+  return {
+    rawWorkoutCountToday,
+    workoutTodayDerivedFromExplicitWorkout: rawWorkoutCountToday > 0,
+    workoutDatesLocal: [...new Set(workoutDatesLocal)],
+    snapshotWorkoutTodayCount: Number.isFinite(Number(workouts.todayCount)) ? Number(workouts.todayCount) : null,
+  }
+}
+
 function cleanDiningHallName(value) {
   return String(value ?? '').replace(/-/g, ' ').replace(/\s+/g, ' ').trim()
 }
@@ -447,7 +573,7 @@ function cleanDisplayTitle(suggestion) {
     return [hall || 'Dining', String(meal).toLowerCase()].join(' ').trim()
   }
 
-  if (categoryTag === 'Health' && searchText.includes('workout logged')) {
+  if (categoryTag === 'Health' && getHealthWorkoutTodayValue(suggestion)) {
     return 'Training already covered today'
   }
 
@@ -1149,16 +1275,8 @@ function isWeatherScheduleChanging(suggestion, searchText = getSuggestionSearchT
     /\b(rain likely|rain_likely|shower|storm|snow|ice|travel_caution|travel caution|high_wind|high wind|wind advisory|gust|outdoor_bad|outdoor bad|extreme heat|extreme cold|heat advisory|cold advisory|severe)\b/i.test(weatherText)
 }
 
-function getHealthWorkoutTodayValue(suggestion, searchText = getSuggestionSearchText(suggestion)) {
-  const workouts = suggestion.sourcePayload?.workouts ?? {}
-
-  return Boolean(
-    workouts.loggedToday ||
-      workouts.latestWorkoutToday ||
-      workouts.latestToday ||
-      searchText.includes('workout logged') ||
-      searchText.includes('workout already logged'),
-  )
+function getHealthWorkoutTodayValue(suggestion) {
+  return getHealthWorkoutTrustDiagnostic(suggestion).workoutTodayDerivedFromExplicitWorkout
 }
 
 function getSourceTemplateBase(suggestion) {
@@ -1271,8 +1389,7 @@ function getDiningTemplate(suggestion, base) {
 
 function getWhoopTemplate(suggestion, base) {
   const payload = suggestion.sourcePayload ?? {}
-  const searchText = getSuggestionSearchText(suggestion)
-  const loggedToday = getHealthWorkoutTodayValue(suggestion, searchText)
+  const loggedToday = getHealthWorkoutTodayValue(suggestion)
   const latestWorkout = payload.workouts?.latestWorkoutToday ?? payload.workouts?.latestToday ?? {}
   const workoutType = cleanDisplayText(latestWorkout.sportName || latestWorkout.type || latestWorkout.name)
 
@@ -1291,16 +1408,17 @@ function getWhoopTemplate(suggestion, base) {
   }
 
   const recoveryText = cleanDisplayText(payload.recovery?.statusLabel || payload.readiness?.label)
-  const isLowRecovery = /low|red|poor/i.test(recoveryText)
+  const strainText = cleanDisplayText(payload.strain?.statusLabel)
+  const contextLine = joinDisplayParts([recoveryText, strainText])
 
   return {
     ...base,
-    visibleTags: ['Info', 'Health'],
-    title: isLowRecovery ? 'Keep training light today' : 'Movement check',
-    subtitle: isLowRecovery ? 'Recovery first' : 'Use recovery and schedule to choose intensity',
-    status: recoveryText ? `WHOOP shows ${recoveryText}.` : 'WHOOP context is available.',
-    lastStep: 'WHOOP snapshot updated.',
-    nextStep: isLowRecovery ? 'Prioritize light movement or rest.' : 'Use schedule and recovery before adding a workout.',
+    visibleTags: ['Recovery', 'Health'],
+    title: 'WHOOP recovery context',
+    subtitle: contextLine || 'No workout logged today',
+    status: 'No workout logged today.',
+    lastStep: contextLine || 'WHOOP snapshot updated.',
+    nextStep: 'Use recovery and strain as context. Do not mark training complete.',
     whyShown: "Health context may affect today's schedule.",
     section: 'Context',
   }
@@ -2383,26 +2501,55 @@ function getUiCardPolishDiagnostic(groups) {
     }))
   const weatherCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'weather')
   const healthCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'health')
+  const applicationCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'application')
   const todoistCards = visibleCards.filter(({ suggestion }) =>
     String(suggestion.source ?? '').toLowerCase().includes('todoist') ||
       normalizeCardKind(suggestion.cardType) === 'task',
   )
+  const todayScheduleCards = visibleCards.filter(({ suggestion }) => getExplicitCardKind(suggestion) === 'today_schedule')
   const lookaheadCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'lookahead_schedule')
+  const brownEventCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'brown_event')
   const weather = weatherCards.map(({ suggestion, section }) => ({
     ...summarizePolishCard(suggestion, section),
     hourlyPointsRendered: getWeatherHourlyPoints(suggestion).length,
     notableDaysRendered: getWeatherNotableDays(suggestion).length,
+    weatherNotableDaysCount: getWeatherNotableDays(suggestion).length,
   }))
   const health = healthCards.map(({ suggestion, section }) => {
+    const trustDiagnostic = getHealthWorkoutTrustDiagnostic(suggestion)
     const workoutToday = getHealthWorkoutTodayValue(suggestion)
     const template = getNotificationTemplate(suggestion)
 
+    if (!workoutToday && (template.visibleTags ?? []).includes('Workout Logged')) {
+      warnings.push(`${template.title || suggestion.title} says Workout Logged without an explicit today workout.`)
+    }
+
     return {
       ...summarizePolishCard(suggestion, section),
+      rawWorkoutCountToday: trustDiagnostic.rawWorkoutCountToday,
+      workoutTodayDerivedFromExplicitWorkout: trustDiagnostic.workoutTodayDerivedFromExplicitWorkout,
+      workoutDatesLocal: trustDiagnostic.workoutDatesLocal,
+      healthCollapsedWorkoutToday: workoutToday,
+      healthExpandedWorkoutToday: workoutToday,
       collapsedWorkoutToday: workoutToday,
       expandedWorkoutToday: workoutToday,
       agrees: true,
+      collapsedTitle: template.title,
       collapsedSubtitle: template.subtitle,
+      collapsedTags: template.visibleTags,
+    }
+  })
+  const applicationProgressRendering = applicationCards.map(({ suggestion, section }) => {
+    const template = getRoutedNotificationTemplate(suggestion)
+    const stage = getApplicationStageModel(suggestion)
+
+    return {
+      ...summarizePolishCard(suggestion, section),
+      renderingType: 'stage',
+      usesPercentProgress: false,
+      status: stage.label,
+      cue: stage.cue,
+      visibleTags: template.visibleTags,
     }
   })
   const todoist = todoistCards.map(({ suggestion, section }) => {
@@ -2432,6 +2579,15 @@ function getUiCardPolishDiagnostic(groups) {
 
     return diagnostic
   })
+  const hiddenPassedMealWindows = todayScheduleCards.map(({ suggestion, section }) => ({
+    ...summarizePolishCard(suggestion, section),
+    hiddenPassedMealWindowsCount: Number(suggestion.sourcePayload?.todayScheduleSummary?.hiddenPassedMealWindowsCount) || 0,
+  }))
+  const brownEventActionLabels = brownEventCards.map(({ suggestion, section }) => ({
+    ...summarizePolishCard(suggestion, section),
+    actionLabels: getCardSourceUrl(suggestion) ? ['Open event'] : [],
+    genericSourceLinkHidden: true,
+  }))
 
   return {
     status: warnings.length ? 'warning' : 'ok',
@@ -2441,7 +2597,14 @@ function getUiCardPolishDiagnostic(groups) {
     startFocusHidden,
     weather,
     health,
+    applicationProgressRendering,
     todoistVisibleCategory: todoist,
+    hiddenPassedMealWindows,
+    hiddenPassedMealWindowsCount: hiddenPassedMealWindows.reduce(
+      (count, entry) => count + entry.hiddenPassedMealWindowsCount,
+      0,
+    ),
+    brownEventActionLabels,
     lookaheadCleanup: lookahead,
     warnings,
   }
@@ -2860,17 +3023,6 @@ const assignmentProgressMap = {
   submitted: 100,
 }
 
-const applicationProgressMap = {
-  considering: 10,
-  in_progress: 35,
-  submitted: 55,
-  reviewing: 70,
-  interviewing: 85,
-  offered: 100,
-  withdrawn: 100,
-  declined: 100,
-}
-
 const topicProgressMap = {
   not_started: 0,
   studying: 45,
@@ -2881,6 +3033,17 @@ const topicProgressMap = {
   advanced: 75,
   mastered: 100,
 }
+
+const applicationStageKeys = [
+  'considering',
+  'in_progress',
+  'submitted',
+  'reviewing',
+  'interviewing',
+  'offered',
+]
+
+const applicationTerminalStageKeys = new Set(['withdrawn', 'declined'])
 
 function normalizeStatusKey(value) {
   return String(value ?? '')
@@ -2945,9 +3108,7 @@ function getProgressModel(suggestion) {
   const cardType = normalizeCardKind(suggestion.cardType)
   const status = getPrimaryStatus(suggestion)
   const statusKey = normalizeStatusKey(status)
-  const map = cardType === 'application'
-    ? applicationProgressMap
-    : cardType === 'topic'
+  const map = cardType === 'topic'
       ? topicProgressMap
       : ['assignment', 'project', 'admin'].includes(cardType)
         ? assignmentProgressMap
@@ -2963,6 +3124,31 @@ function getProgressModel(suggestion) {
     label: formatStatusLabel(status, 'In progress'),
     value: map[statusKey],
     terminalMuted,
+  }
+}
+
+function getApplicationStageModel(suggestion) {
+  const status = getPrimaryStatus(suggestion) || getStatusTag(suggestion)
+  const statusKey = normalizeStatusKey(status)
+  const label = formatStatusLabel(status, 'Unknown')
+  const stageIndex = applicationStageKeys.indexOf(statusKey)
+  const terminalMuted = applicationTerminalStageKeys.has(statusKey)
+  const cue = statusKey === 'submitted'
+    ? 'waiting on response'
+    : statusKey === 'reviewing'
+      ? 'waiting on response'
+      : statusKey === 'interviewing'
+        ? 'interviewing'
+        : statusKey === 'offered'
+          ? 'decision needed'
+          : ''
+
+  return {
+    key: statusKey,
+    label,
+    stageIndex,
+    terminalMuted,
+    cue,
   }
 }
 
@@ -3048,6 +3234,59 @@ function ActionPolishPanel({ suggestion, template }) {
       {last ? (
         <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
           <span className="text-[color:var(--text-soft)]">Last:</span> {last}
+        </p>
+      ) : null}
+      <DetailChipRow chips={chips} />
+    </div>
+  )
+}
+
+function ApplicationStagePanel({ suggestion, template }) {
+  const stage = getApplicationStageModel(suggestion)
+  const next = template.nextStep || getDetailItemsByTitle(suggestion, /^(next step|next move|action)$/i)[0]
+  const last = template.lastStep || getDetailItemsByTitle(suggestion, /^(last moved|last step|status)$/i)[0]
+  const chips = getVisualDetailChips(suggestion)
+  const stageLabels = ['Considering', 'In progress', 'Submitted', 'Reviewing', 'Interviewing', 'Offered']
+
+  return (
+    <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <span
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+            stage.terminalMuted
+              ? 'border-white/8 bg-white/4 text-[color:var(--text-soft)]'
+              : 'border-emerald-100/18 bg-emerald-100/10 text-[color:var(--text-primary)]'
+          }`}
+        >
+          {stage.label}
+        </span>
+        {stage.cue ? (
+          <span className="text-xs text-[color:var(--text-muted)]">{stage.cue}</span>
+        ) : null}
+      </div>
+
+      {stage.stageIndex >= 0 ? (
+        <div className="mt-3 grid grid-cols-6 gap-1.5" aria-label="Application stage">
+          {stageLabels.map((label, index) => (
+            <span
+              key={label}
+              className={`h-1.5 rounded-full ${
+                index <= stage.stageIndex ? 'bg-[color:var(--accent)]/70' : 'bg-white/8'
+              }`}
+              title={label}
+            />
+          ))}
+        </div>
+      ) : null}
+
+      {next ? (
+        <p className="mt-2 text-sm leading-5 text-[color:var(--text-primary)]">
+          <span className="text-[color:var(--text-soft)]">Next:</span> {next}
+        </p>
+      ) : null}
+      {last ? (
+        <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
+          <span className="text-[color:var(--text-soft)]">Status:</span> {last}
         </p>
       ) : null}
       <DetailChipRow chips={chips} />
@@ -3181,25 +3420,25 @@ function HealthPolishPanel({ suggestion }) {
   const workoutToday = getHealthWorkoutTodayValue(suggestion)
   const recovery = cleanDisplayText(payload.recovery?.statusLabel || payload.readiness?.label)
   const strain = cleanDisplayText(payload.strain?.statusLabel)
+  const recoveryLine = joinDisplayParts([recovery, strain])
 
   return (
     <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
       <p className="text-sm text-[color:var(--text-primary)]">
         <span className="text-[color:var(--text-soft)]">Training status:</span>{' '}
-        {workoutToday ? 'Workout logged today.' : 'No workout logged yet.'}
+        {workoutToday ? 'Workout logged today.' : 'No workout logged today.'}
       </p>
+      {recoveryLine ? (
+        <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
+          <span className="text-[color:var(--text-soft)]">Recovery:</span> {recoveryLine}
+        </p>
+      ) : null}
       <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
         <span className="text-[color:var(--text-soft)]">Schedule impact:</span>{' '}
         {workoutToday
           ? 'Recovery only from here. Use rest, mobility, walking, or light stretching if needed.'
-          : 'Use recovery and schedule before adding training.'}
+          : 'Use recovery and strain as context. Do not mark training complete.'}
       </p>
-      <DetailChipRow
-        chips={[
-          recovery ? { label: 'Recovery', value: recovery } : null,
-          strain ? { label: 'Strain', value: strain } : null,
-        ].filter(Boolean)}
-      />
     </div>
   )
 }
@@ -3232,6 +3471,7 @@ function BrownEventPolishPanel({ suggestion }) {
   const location = getDetailItemsByTitle(suggestion, /^Location$/i)[0] || getEvidenceValue(suggestion, 'Location')
   const why = getDetailItemsByTitle(suggestion, /^Why/i)[0] || getEvidenceValue(suggestion, 'Matches')
   const summary = getDetailItemsByTitle(suggestion, /^Summary$/i)[0]
+  const eventUrl = getCardSourceUrl(suggestion)
 
   return (
     <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3 text-sm leading-5">
@@ -3239,7 +3479,19 @@ function BrownEventPolishPanel({ suggestion }) {
       {location ? <p><span className="text-[color:var(--text-soft)]">Location:</span> {location}</p> : null}
       {why ? <p className="mt-1 text-[color:var(--text-muted)]">{why}</p> : null}
       {summary ? <p className="mt-1 line-clamp-2 text-[color:var(--text-muted)]">{summary}</p> : null}
-      <p className="mt-2 text-xs text-[color:var(--text-soft)]">Open event if interested.</p>
+      {eventUrl ? (
+        <a
+          href={eventUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mt-2 inline-flex rounded-full border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--text-primary)]"
+          data-no-card-toggle
+        >
+          Open event
+        </a>
+      ) : (
+        <p className="mt-2 text-xs text-[color:var(--text-soft)]">Open event</p>
+      )}
     </div>
   )
 }
@@ -3247,7 +3499,11 @@ function BrownEventPolishPanel({ suggestion }) {
 function CardPolishPanel({ suggestion, template }) {
   const cardType = normalizeCardKind(suggestion.cardType)
 
-  if (['assignment', 'project', 'admin', 'application', 'topic'].includes(cardType)) {
+  if (cardType === 'application') {
+    return <ApplicationStagePanel suggestion={suggestion} template={template} />
+  }
+
+  if (['assignment', 'project', 'admin', 'topic'].includes(cardType)) {
     return <ActionPolishPanel suggestion={suggestion} template={template} />
   }
 
@@ -3391,7 +3647,8 @@ function CardActionMenu({
   showFeedbackControls,
   suggestion,
 }) {
-  const sourceUrl = getCardSourceUrl(suggestion)
+  const isBrownEventCard = normalizeCardKind(suggestion.cardType) === 'brown_event'
+  const sourceUrl = isBrownEventCard ? null : getCardSourceUrl(suggestion)
   const snoozeOptions = getSnoozePresetOptions(suggestion)
   const SnoozeIcon = commonIconMap.snooze
   const SourceIcon = commonIconMap.source
@@ -3529,7 +3786,8 @@ function SuggestionCard({
   const isAiInsight = isAiInsightCard(suggestion)
   const template = isAiInsight ? null : getRoutedNotificationTemplate(suggestion)
   const CategoryIcon = template?.icon || getSuggestionIcon(suggestion)
-  const sourceUrl = getCardSourceUrl(suggestion)
+  const isBrownEventCard = normalizeCardKind(suggestion.cardType) === 'brown_event'
+  const sourceUrl = isBrownEventCard ? null : getCardSourceUrl(suggestion)
   const showStartFocus = expanded && canStartFocusFromCard(suggestion)
   const canShowFeedbackControls =
     showFeedbackControls &&

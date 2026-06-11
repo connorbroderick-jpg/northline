@@ -8,6 +8,8 @@ const STALE_TASK_DAYS = 7
 const SOURCE_STALE_AFTER_MS = 6 * 60 * 60 * 1000
 const NEXT_ACTION_FALLBACK = 'Clarify next action'
 const LAST_WORK_FALLBACK = 'No recent update'
+const APP_LOCAL_TIMEZONE = 'America/New_York'
+const MEAL_WINDOW_RELEVANCE_GRACE_MS = 15 * 60 * 1000
 
 const SOURCE_URL_DENYLIST_HOSTS = new Set([
   'api.openai.com',
@@ -223,6 +225,24 @@ function parseLocalDate(value) {
     : new Date(normalizedValue)
 
   return Number.isNaN(date.getTime()) ? null : date
+}
+
+function getLocalDateKey(value, timeZone = APP_LOCAL_TIMEZONE) {
+  const date = parseLocalDate(value)
+
+  if (!date) {
+    return ''
+  }
+
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const partValue = (type) => parts.find((part) => part.type === type)?.value ?? ''
+
+  return [partValue('year'), partValue('month'), partValue('day')].filter(Boolean).join('-')
 }
 
 function formatDate(value) {
@@ -2578,6 +2598,16 @@ function getFocusUseTitle(value, maxLength = 38) {
     .trim()
 }
 
+function isMealWindowRelevantToday(mealWindow, now = new Date()) {
+  const end = parseLocalDate(mealWindow?.end)
+
+  if (!end) {
+    return true
+  }
+
+  return end.getTime() >= now.getTime() - MEAL_WINDOW_RELEVANCE_GRACE_MS
+}
+
 function getFocusBlockUseLabel(scheduleContext) {
   const deadlines = scheduleContext.today.deadlines ?? []
   const exams = scheduleContext.today.exams ?? []
@@ -2843,6 +2873,14 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
         .filter(Boolean)
         .join(' \u00b7 '),
     )
+  const relevantMealWindows = todaySchedule.mealWindows.filter((meal) => isMealWindowRelevantToday(meal, now))
+  const hiddenPassedMealWindowsCount = Math.max(0, todaySchedule.mealWindows.length - relevantMealWindows.length)
+  const workoutTrustDiagnostic = getWhoopWorkoutTrustDiagnostic(
+    (options.whoopSnapshot ?? {}).workouts ?? {},
+    now,
+    APP_LOCAL_TIMEZONE,
+  )
+  const workoutLoggedToday = workoutTrustDiagnostic.workoutTodayDerivedFromExplicitWorkout
   const candidateBlock = todaySchedule.openBlocks.find((block) => block.status === 'active') ??
     todaySchedule.openBlocks.find((block) => block.status === 'upcoming') ??
     todaySchedule.openBlocks[0] ??
@@ -2863,8 +2901,8 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     ...(todaySchedule.todoistDueToday ?? []).map((task) =>
       `${cleanText(task.title, 80)} ${task.timing === 'today' ? 'due today' : task.timing}`,
     ),
-    todaySchedule.workoutStatus?.workoutLoggedToday ? 'Workout logged' : '',
-    ...todaySchedule.mealWindows.map((meal) => `${meal.label}: ${meal.localRange}`),
+    workoutLoggedToday ? 'Workout logged' : '',
+    ...relevantMealWindows.map((meal) => `${meal.label}: ${meal.localRange}`),
   ], 8)
   const inclusionReason =
     "Included because calendar events affect today's schedule or available work blocks."
@@ -2927,7 +2965,9 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
           eventCount: timedEventsToday.length,
           usableBlockCount: todaySchedule.openBlocks.length,
           workloadLevel: todaySchedule.workloadLevel,
+          hiddenPassedMealWindowsCount,
         },
+        workoutTrustDiagnostic,
         scheduleContextDebug: scheduleContext.debug,
       },
     }),
@@ -3557,7 +3597,69 @@ function getWorkoutSplitSetting(settings) {
   )
 }
 
-function getWhoopCandidateCards(snapshot, createdAt) {
+function getWorkoutStartedAt(workout) {
+  return workout?.startedAt ??
+    workout?.start ??
+    workout?.startTime ??
+    workout?.start_time ??
+    workout?.created_at ??
+    workout?.createdAt ??
+    null
+}
+
+function getExplicitWorkoutRecords(workouts = {}) {
+  const arrayCandidates = [
+    workouts.records,
+    workouts.items,
+    workouts.recent,
+    workouts.recentWorkouts,
+    workouts.todayWorkouts,
+    workouts.workoutRecords,
+    workouts.workouts,
+  ].filter(Array.isArray)
+  const singleCandidates = [
+    workouts.latestWorkoutToday,
+    workouts.latestToday,
+    workouts.latestWorkout,
+  ].filter(Boolean)
+  const seen = new Set()
+
+  return [...arrayCandidates.flat(), ...singleCandidates]
+    .filter((workout) => workout && getWorkoutStartedAt(workout))
+    .filter((workout) => {
+      const key = [
+        getWorkoutStartedAt(workout),
+        workout.sportName ?? workout.sport_name ?? workout.type ?? workout.name ?? '',
+      ].join('|')
+
+      if (seen.has(key)) {
+        return false
+      }
+
+      seen.add(key)
+      return true
+    })
+}
+
+function getWhoopWorkoutTrustDiagnostic(workouts = {}, now = new Date(), timeZone = APP_LOCAL_TIMEZONE) {
+  const todayKey = getLocalDateKey(now, timeZone)
+  const explicitRecords = getExplicitWorkoutRecords(workouts)
+  const workoutDatesLocal = explicitRecords
+    .map((workout) => getLocalDateKey(getWorkoutStartedAt(workout), timeZone))
+    .filter(Boolean)
+  const rawWorkoutCountToday = explicitRecords
+    .filter((workout) => getLocalDateKey(getWorkoutStartedAt(workout), timeZone) === todayKey)
+    .length
+
+  return {
+    rawWorkoutCountToday,
+    workoutTodayDerivedFromExplicitWorkout: rawWorkoutCountToday > 0,
+    workoutDatesLocal: [...new Set(workoutDatesLocal)],
+    snapshotWorkoutTodayCount: Number.isFinite(Number(workouts.todayCount)) ? Number(workouts.todayCount) : null,
+  }
+}
+
+function getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic) {
   const readinessLabel = String(snapshot.readiness?.label ?? '').toLowerCase()
   const recoveryLabel = String(snapshot.recovery?.statusLabel ?? '').toLowerCase()
   const sleepLabel = String(snapshot.sleep?.statusLabel ?? '').toLowerCase()
@@ -3571,8 +3673,9 @@ function getWhoopCandidateCards(snapshot, createdAt) {
   const latestWorkoutToday = snapshot.workouts?.latestWorkoutToday ?? null
   const latestWorkoutStrain = Number(latestWorkout?.strain)
   const energyLabels = Array.isArray(snapshot.energy?.planningLabels) ? snapshot.energy.planningLabels : []
+  const workoutLoggedToday = Boolean(workoutTrustDiagnostic?.workoutTodayDerivedFromExplicitWorkout)
 
-  if (snapshot.workouts?.loggedToday) {
+  if (workoutLoggedToday) {
     candidates.push({
       id: `whoop-workout-today-${createdAt.slice(0, 10)}`,
       priority: 48,
@@ -3668,7 +3771,7 @@ function getWhoopCandidateCards(snapshot, createdAt) {
     })
   }
 
-  if (energyLabels.includes('high output day') && !snapshot.workouts?.loggedToday) {
+  if (energyLabels.includes('high output day') && !workoutLoggedToday) {
     candidates.push({
       id: `whoop-high-output-${createdAt.slice(0, 10)}`,
       priority: 32,
@@ -3688,10 +3791,10 @@ function getWhoopCandidateCards(snapshot, createdAt) {
       priority: 22,
       urgency: 1,
       title: 'WHOOP: High readiness',
-      summary: snapshot.workouts?.loggedToday
+      summary: workoutLoggedToday
         ? 'WHOOP readiness is high, and a workout is already logged today, so place intensity into work only if the schedule supports it.'
         : 'WHOOP readiness is high, so a harder workout or deeper work block can fit if the schedule supports it.',
-      action: snapshot.workouts?.loggedToday
+      action: workoutLoggedToday
         ? 'Avoid defaulting to another workout; use the signal for deep work or recovery-aware planning.'
         : snapshot.readiness?.trainingSuggestion || 'Place intensity intentionally instead of adding filler.',
       details: [
@@ -3710,7 +3813,13 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
   }
 
   const createdAt = new Date().toISOString()
-  const candidate = getWhoopCandidateCards(snapshot, createdAt)
+  const workoutTrustDiagnostic = getWhoopWorkoutTrustDiagnostic(
+    snapshot.workouts ?? {},
+    now,
+    APP_LOCAL_TIMEZONE,
+  )
+  const workoutLoggedToday = workoutTrustDiagnostic.workoutTodayDerivedFromExplicitWorkout
+  const candidate = getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic)
     .sort((left, right) => right.priority - left.priority)[0]
 
   if (!candidate) {
@@ -3725,7 +3834,7 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
     snapshot.recovery?.statusLabel ? { label: 'Recovery', value: snapshot.recovery.statusLabel } : null,
     snapshot.sleep?.statusLabel ? { label: 'Sleep', value: snapshot.sleep.statusLabel } : null,
     snapshot.strain?.statusLabel ? { label: 'Strain', value: snapshot.strain.statusLabel } : null,
-    snapshot.workouts?.loggedToday ? { label: 'Workout today', value: 'Logged' } : null,
+    workoutLoggedToday ? { label: 'Workout today', value: 'Logged' } : null,
     workoutSplit ? { label: 'Workout split', value: workoutSplit } : null,
   ].filter(Boolean)
 
@@ -3740,7 +3849,7 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
       title: candidate.title,
       summary: candidate.summary,
       detailSections: [
-        { title: 'Training status', items: [snapshot.workouts?.loggedToday ? 'Workout logged today' : 'No workout logged today'] },
+        { title: 'Training status', items: [workoutLoggedToday ? 'Workout logged today' : 'No workout logged today'] },
         {
           title: 'Recovery',
           items: [
@@ -3759,7 +3868,7 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
       actionLabel: 'Plan intensity',
       source: 'WHOOP',
       sourceStatus: getSourceStatus(snapshot.status, 'Live read-only sync'),
-      estimatedTime: candidate.id.includes('workout-today') ? 'Workout logged \u00b7 recovery only' : snapshot.readiness?.label || 'Readiness',
+      estimatedTime: workoutLoggedToday ? 'Workout logged \u00b7 recovery only' : snapshot.readiness?.label || 'Readiness',
       dueDate: null,
       createdAt,
       inclusionReason,
@@ -3781,6 +3890,7 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
         readiness: snapshot.readiness,
         energy: snapshot.energy,
         workouts: snapshot.workouts,
+        workoutTrustDiagnostic,
       },
     }),
   ]
@@ -3819,6 +3929,28 @@ function cleanEventName(title) {
       .replace(/\s*\|\s*Events.*$/i, ''),
     44,
   )
+}
+
+function cleanEventDescription(value, maxLength = 180) {
+  const text = cleanText(value)
+    .replace(/\uFFFD/g, '')
+    .replace(/\u00c3[\u0080-\u00bf]?/g, ' ')
+    .replace(/\u00c2[\u0080-\u00bf]?/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (!text) {
+    return ''
+  }
+
+  const cleanSentences = text
+    .split(/(?<=[.!?])\s+/)
+    .filter((sentence) => !/[\u00c2\u00c3]/.test(sentence))
+  const description = cleanSentences.length
+    ? cleanSentences.slice(0, 2).join(' ')
+    : text
+
+  return cleanText(description, maxLength)
 }
 
 function escapeRegExp(value) {
@@ -4140,7 +4272,7 @@ export function buildBrownEventsSuggestionCards(snapshot, now, options = {}) {
           : ''
     const eventTimeLabel = event.start ? formatRange(event.start, event.end) : ''
     const relevanceReasons = (event.relevanceReasons ?? []).slice(0, 3)
-    const description = cleanText(event.description, 220)
+    const description = cleanEventDescription(event.description, 180)
     const inclusionReason = relevanceReasons.length
       ? `Included because this Brown event matches ${relevanceReasons.join(', ')}.`
       : 'Included because this Brown event is upcoming and relevant to the current event filters.'
@@ -4182,10 +4314,10 @@ export function buildBrownEventsSuggestionCards(snapshot, now, options = {}) {
           ],
         },
         description ? { title: 'Summary', items: [description] } : null,
-        { title: 'Action', items: ['Open event if interested.'] },
+        { title: 'Action', items: ['Open event'] },
         { title: 'Source', items: ['Brown Events public feed'] },
       ].filter(Boolean),
-      actionLabel: 'Consider event',
+      actionLabel: 'Open event',
       source: 'Brown Events',
       sourceStatus,
       estimatedTime: '10 min review',
