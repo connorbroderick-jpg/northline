@@ -596,6 +596,10 @@ export function canStartFocusFromCard(card) {
     return !isWaiting && daysUntilDue !== null && daysUntilDue <= 0
   }
 
+  if (cardType === 'topic') {
+    return false
+  }
+
   if (source.includes('todoist')) {
     return !isWaiting && daysUntilDue !== null && daysUntilDue <= 0
   }

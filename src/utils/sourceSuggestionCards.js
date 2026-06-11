@@ -876,6 +876,111 @@ function splitListLikeValue(value) {
   )]
 }
 
+function normalizeLookupKey(value) {
+  return cleanText(value)
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+function normalizeTopicStatusLabel(value) {
+  const normalizedStatus = normalizeLookupKey(value)
+  const labels = {
+    'not started': 'Not started',
+    studying: 'Studying',
+    ready: 'Ready',
+    completed: 'Completed',
+  }
+
+  return labels[normalizedStatus] ?? formatStatusLabel(value, '')
+}
+
+function normalizeTopicLevelLabel(value) {
+  const normalizedLevel = normalizeLookupKey(value)
+  const labels = {
+    basic: 'Basic',
+    intermediate: 'Intermediate',
+    advanced: 'Advanced',
+    mastered: 'Mastered',
+  }
+
+  return labels[normalizedLevel] ?? formatStatusLabel(value, '')
+}
+
+function buildTopicLookup(topics = []) {
+  const lookup = new Map()
+
+  for (const topic of Array.isArray(topics) ? topics : []) {
+    const title = cleanText(topic.topic ?? topic.title ?? topic.name, 100)
+
+    if (!title) {
+      continue
+    }
+
+    const normalizedTopic = {
+      id: topic.id ?? null,
+      title,
+      status: normalizeTopicStatusLabel(topic.status),
+      level: normalizeTopicLevelLabel(topic.level),
+      studyBy: topic.reviewDate || topic.learnedDate || '',
+      reviewDate: topic.reviewDate || '',
+      learnedDate: topic.learnedDate || '',
+      notes: cleanText(topic.notes, 90),
+    }
+    const keys = [
+      topic.id,
+      topic.topic,
+      topic.title,
+      topic.name,
+      title,
+    ].map(normalizeLookupKey).filter(Boolean)
+
+    for (const key of keys) {
+      if (!lookup.has(key)) {
+        lookup.set(key, normalizedTopic)
+      }
+    }
+  }
+
+  return lookup
+}
+
+function resolveExamTopics(rawTopicsValue, topicLookup) {
+  const parsedTopicNames = splitListLikeValue(rawTopicsValue)
+
+  return parsedTopicNames.map((topicName) => {
+    const match = topicLookup.get(normalizeLookupKey(topicName)) ?? null
+
+    return {
+      rawName: topicName,
+      matched: Boolean(match),
+      topic: match,
+    }
+  })
+}
+
+function formatExamTopicLine(resolvedTopic) {
+  if (!resolvedTopic.matched) {
+    return `${resolvedTopic.rawName} \u00b7 details missing`
+  }
+
+  const topic = resolvedTopic.topic
+  const dateLabel = topic.reviewDate
+    ? `Review by ${formatDate(topic.reviewDate)}`
+    : topic.studyBy
+      ? `Study by ${formatDate(topic.studyBy)}`
+      : ''
+
+  return [
+    topic.title || resolvedTopic.rawName,
+    topic.status,
+    topic.level,
+    dateLabel,
+    topic.notes && topic.notes.length <= 70 ? topic.notes : '',
+  ].filter(Boolean).join(' \u00b7 ')
+}
+
 function normalizeExamStatus(status) {
   const normalizedStatus = String(status ?? '').trim().toLowerCase()
 
@@ -1065,7 +1170,8 @@ function logExamNotificationDiagnostics(parsedExams, visibleExams, visibleCards)
   logMethod('Northline Google Sheets Exams notification diagnostics.', diagnostics)
 }
 
-function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
+function buildExamCards(exams, topics, now, metadataOptions, sourceStatus, createdAt) {
+  const topicLookup = buildTopicLookup(topics)
   const parsedExams = exams.map((exam) => {
       const dateObject = parseSheetDateOnly(exam.date)
       const daysUntilExam = dateObject ? getDaysUntil(dateObject, now) : null
@@ -1080,6 +1186,11 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
       const unclearStatus = Boolean(exam.status) && !status
       const priority = getPriorityValue(exam)
       const priorityKey = normalizeExamPriorityLabel(exam)
+      const topicMatches = resolveExamTopics(exam.topics, topicLookup)
+      const renderedTopicLines = topicMatches.map(formatExamTopicLine)
+      const unmatchedTopicNames = topicMatches
+        .filter((topic) => !topic.matched)
+        .map((topic) => topic.rawName)
       const highPriorityWithin7 =
         (priority >= 3 || priorityKey === 'high') &&
         daysUntilExam !== null &&
@@ -1112,6 +1223,16 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
         highPriorityWithin7,
         locationLabel: normalizeExamLocation(exam.location),
         topicsList: splitListLikeValue(exam.topics),
+        topicMatches,
+        renderedTopicLines,
+        topicDiagnostics: {
+          examTitle: cleanText(exam.title || exam.exam || exam.name, 100),
+          rawTopicsValue: cleanText(exam.topics, 160),
+          parsedTopicNames: splitListLikeValue(exam.topics),
+          matchedTopicCount: topicMatches.filter((topic) => topic.matched).length,
+          unmatchedTopicNames,
+          renderedTopicCount: renderedTopicLines.length,
+        },
       }
     })
 
@@ -1186,18 +1307,8 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
           },
           exam.course ? { title: 'Course', items: [exam.course] } : null,
           { title: 'Status', items: [getExamStatusText(exam)] },
-          {
-            title: 'Topics',
-            items: [
-              exam.topicsList.length ? exam.topicsList.join(', ') : '',
-              exam.notes ? `Notes: ${cleanText(exam.notes, 140)}` : '',
-            ].filter(Boolean).length
-              ? [
-                  exam.topicsList.length ? exam.topicsList.join(', ') : '',
-                  exam.notes ? `Notes: ${cleanText(exam.notes, 140)}` : '',
-                ].filter(Boolean)
-              : ['No study detail recorded.'],
-          },
+          exam.renderedTopicLines.length ? { title: 'Topics', items: exam.renderedTopicLines } : null,
+          exam.notes ? { title: 'Notes', items: [cleanText(exam.notes, 140)] } : null,
           { title: 'Next move', items: [getExamNextStep(exam.statusKey)] },
           { title: 'Source', items: ['Google Sheets Exams tab'] },
         ].filter(Boolean),
@@ -1227,6 +1338,15 @@ function buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt) {
           priority: exam.priorityKey,
           status: exam.statusKey,
           topics: exam.topicsList,
+          topicDiagnostics: exam.topicDiagnostics,
+          topicMatches: exam.topicMatches.map((topic) => ({
+            name: topic.rawName,
+            matched: topic.matched,
+            title: topic.topic?.title ?? null,
+            status: topic.topic?.status ?? null,
+            level: topic.topic?.level ?? null,
+            studyBy: topic.topic?.studyBy ?? null,
+          })),
           needsReview: exam.needsReview,
         },
       })
@@ -1633,7 +1753,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
     return buildCard({
       id: `todoist-${titlePrefix.toLowerCase().replace(/\s+/g, '-')}-${task.id}`,
       cardType: 'task',
-      category: task.isOverdue ? 'Urgent' : inferTodoistCategory(task),
+      category: 'Todoist',
       tone: 'Todoist signal',
       urgency: task.isOverdue || task.isHighPriority ? 3 : task.isDueSoon ? 2 : 1,
       title: task.content,
@@ -1683,6 +1803,8 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
       sourcePayload: {
         taskId: task.id,
         url: task.url ?? null,
+        todoistCategory: inferTodoistCategory(task),
+        projectName: task.projectName ?? null,
       },
     })
   })
@@ -1880,7 +2002,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     )
   }
 
-  cards.push(...buildExamCards(exams, now, metadataOptions, sourceStatus, createdAt))
+  cards.push(...buildExamCards(exams, topics, now, metadataOptions, sourceStatus, createdAt))
 
   const openAssignments = assignments
     .filter((assignment) => assignment.assignment && isOpenSheetStatus(assignment.status))
@@ -3183,6 +3305,21 @@ function getWeatherPrecipitationChance(entry) {
     .find((candidate) => Number.isFinite(candidate))
 }
 
+function getWeatherEntryTime(entry) {
+  const parsedTime = entry?.time ? new Date(entry.time) : null
+
+  if (parsedTime && !Number.isNaN(parsedTime.getTime())) {
+    return parsedTime.getTime()
+  }
+
+  const fallback = parseWeatherWindowTime(entry)
+  return fallback ? fallback.getTime() : Number.POSITIVE_INFINITY
+}
+
+function sortWeatherEntriesChronologically(entries = []) {
+  return [...entries].sort((left, right) => getWeatherEntryTime(left) - getWeatherEntryTime(right))
+}
+
 function isMeaningfulWeatherDay(entry) {
   const condition = String(entry?.condition ?? entry?.summary ?? '').toLowerCase()
   const precipitationChance = getWeatherPrecipitationChance(entry)
@@ -3202,7 +3339,8 @@ function isMeaningfulWeatherDay(entry) {
 }
 
 function getUsefulHourlyWeatherPoints(hourly = []) {
-  const notable = hourly.filter((entry, index, entries) => {
+  const chronological = sortWeatherEntriesChronologically(hourly)
+  const notable = chronological.filter((entry, index, entries) => {
     const precipitationChance = getWeatherPrecipitationChance(entry)
     const previousTemperature = Number(entries[index - 1]?.temperature)
     const temperature = Number(entry?.temperature)
@@ -3218,7 +3356,7 @@ function getUsefulHourlyWeatherPoints(hourly = []) {
     )
   })
 
-  return (notable.length ? notable : hourly).slice(0, 6)
+  return (notable.length ? notable : chronological).slice(0, 6)
 }
 
 function getLikelyHourlyImpact(hourly = []) {
@@ -3389,7 +3527,7 @@ function getWeatherScheduleImpactSummary(weather) {
   }
 
   if (flags.has('rain_likely')) {
-    return 'Rain later may affect outdoor workouts, campus events, or walking blocks.'
+    return 'Rain likely; have an indoor backup.'
   }
 
   if (flags.has('high_wind')) {
@@ -3397,7 +3535,7 @@ function getWeatherScheduleImpactSummary(weather) {
   }
 
   if (flags.has('very_hot')) {
-    return 'Heat may affect workouts, errands, or outdoor focus breaks.'
+    return 'Heat today; keep outdoor blocks short.'
   }
 
   if (flags.has('very_cold')) {
@@ -3437,7 +3575,7 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
 
   const weather = snapshot.weather
   const current = getWeatherCurrent(weather)
-  const hourly = Array.isArray(weather.hourly) ? weather.hourly : []
+  const hourly = sortWeatherEntriesChronologically(Array.isArray(weather.hourly) ? weather.hourly : [])
   const daily = Array.isArray(weather.daily) ? weather.daily : []
   const nearTermSummary = getWeatherNearTermSummary(weather, now, options.settings)
   const scheduleImpactSummary = getWeatherScheduleImpactSummary(weather)
@@ -3470,11 +3608,25 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
   const dailyItems = daily.filter(isMeaningfulWeatherDay).slice(0, 5).map((entry) => {
     const range =
       Number.isFinite(Number(entry.high)) && Number.isFinite(Number(entry.low))
-        ? `${Math.round(Number(entry.high))}/${Math.round(Number(entry.low))}`
+        ? `${Math.round(Number(entry.high))}\u00b0/${Math.round(Number(entry.low))}\u00b0`
         : ''
+    const precipitationChance = getWeatherPrecipitationChance(entry)
+    const high = Number(entry.high)
+    const low = Number(entry.low)
+    const windSpeed = Number(entry.windSpeed ?? entry.wind)
+    const condition = String(entry.summary || entry.condition || '').toLowerCase()
+    const note = Number.isFinite(high) && high >= 90
+      ? 'Hot'
+      : Number.isFinite(low) && low <= 20
+        ? 'Cold'
+        : Number.isFinite(windSpeed) && windSpeed >= 20
+          ? 'Windy'
+          : Number.isFinite(precipitationChance) && precipitationChance >= 50
+            ? `${condition.includes('drizzle') ? 'Light drizzle' : condition.includes('heavy') ? 'Heavy showers' : 'Rain likely'} \u00b7 ${Math.round(precipitationChance)}% rain`
+            : entry.summary || entry.condition
     const details = [
       range,
-      entry.summary || entry.condition,
+      note,
     ].filter(Boolean)
 
     return `${entry.label || entry.date}: ${details.join(' / ')}`
@@ -3659,7 +3811,41 @@ function getWhoopWorkoutTrustDiagnostic(workouts = {}, now = new Date(), timeZon
   }
 }
 
-function getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic) {
+function getWorkoutPlanningContext(options = {}, now = new Date()) {
+  const scheduleContext = options.scheduleContext ??
+    (Array.isArray(options.scheduleSuggestionCards)
+      ? options.scheduleSuggestionCards.find((card) => card?.sourcePayload?.scheduleContext)?.sourcePayload?.scheduleContext
+      : null)
+  const openBlocks = Array.isArray(scheduleContext?.today?.openBlocks)
+    ? scheduleContext.today.openBlocks
+    : []
+  const usableWorkoutBlocks = openBlocks.filter((block) => {
+    const end = parseLocalDate(block.end)
+    const durationMinutes = Number(block.durationMinutes)
+
+    return (
+      end &&
+      end > now &&
+      Number.isFinite(durationMinutes) &&
+      durationMinutes >= 30 &&
+      block.status !== 'passed' &&
+      block.isBeforeSleepCutoff !== false
+    )
+  })
+  const usableWorkoutMinutesBeforeSleep = usableWorkoutBlocks.reduce(
+    (total, block) => total + (Number(block.durationMinutes) || 0),
+    0,
+  )
+
+  return {
+    enoughTimeForWorkout: usableWorkoutBlocks.length > 0,
+    usableWorkoutBlockCount: usableWorkoutBlocks.length,
+    usableWorkoutMinutesBeforeSleep,
+    firstWorkoutBlock: usableWorkoutBlocks[0] ?? null,
+  }
+}
+
+function getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic, workoutPlanningContext) {
   const readinessLabel = String(snapshot.readiness?.label ?? '').toLowerCase()
   const recoveryLabel = String(snapshot.recovery?.statusLabel ?? '').toLowerCase()
   const sleepLabel = String(snapshot.sleep?.statusLabel ?? '').toLowerCase()
@@ -3674,6 +3860,7 @@ function getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic) {
   const latestWorkoutStrain = Number(latestWorkout?.strain)
   const energyLabels = Array.isArray(snapshot.energy?.planningLabels) ? snapshot.energy.planningLabels : []
   const workoutLoggedToday = Boolean(workoutTrustDiagnostic?.workoutTodayDerivedFromExplicitWorkout)
+  const enoughTimeForWorkout = Boolean(workoutPlanningContext?.enoughTimeForWorkout)
 
   if (workoutLoggedToday) {
     candidates.push({
@@ -3687,6 +3874,34 @@ function getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic) {
         latestWorkoutToday?.durationMinutes ? `${latestWorkoutToday.durationMinutes} min` : '',
         latestWorkoutToday?.strain ? `Strain: ${latestWorkoutToday.strain}` : '',
       ],
+    })
+  }
+
+  if (!workoutLoggedToday && enoughTimeForWorkout) {
+    candidates.push({
+      id: `whoop-workout-window-${createdAt.slice(0, 10)}`,
+      priority: 46,
+      urgency: 2,
+      title: 'WHOOP: Workout window available',
+      summary: 'No workout logged today; schedule has a usable open block.',
+      action: 'Choose a normal workout, climb, lift, walk, or mobility block based on time available.',
+      details: [
+        workoutPlanningContext.firstWorkoutBlock?.localRange
+          ? `Open block: ${workoutPlanningContext.firstWorkoutBlock.localRange}`
+          : '',
+      ],
+    })
+  }
+
+  if (!workoutLoggedToday && !enoughTimeForWorkout) {
+    candidates.push({
+      id: `whoop-recovery-context-${createdAt.slice(0, 10)}`,
+      priority: 35,
+      urgency: 1,
+      title: 'WHOOP: Recovery context',
+      summary: 'No workout logged today; no normal workout block remains.',
+      action: 'Too late for a normal workout. Mobility, stretching, or a short walk only if useful.',
+      details: [],
     })
   }
 
@@ -3818,8 +4033,9 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
     now,
     APP_LOCAL_TIMEZONE,
   )
+  const workoutPlanningContext = getWorkoutPlanningContext(options, now)
   const workoutLoggedToday = workoutTrustDiagnostic.workoutTodayDerivedFromExplicitWorkout
-  const candidate = getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic)
+  const candidate = getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic, workoutPlanningContext)
     .sort((left, right) => right.priority - left.priority)[0]
 
   if (!candidate) {
@@ -3891,6 +4107,7 @@ export function buildWhoopSuggestionCards(snapshot, now, options = {}) {
         energy: snapshot.energy,
         workouts: snapshot.workouts,
         workoutTrustDiagnostic,
+        workoutPlanning: workoutPlanningContext,
       },
     }),
   ]

@@ -44,6 +44,60 @@ function parseDate(value) {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
+function getWorkoutStartedAt(workout) {
+  return workout?.startedAt ??
+    workout?.start ??
+    workout?.startTime ??
+    workout?.start_time ??
+    workout?.created_at ??
+    workout?.createdAt ??
+    null
+}
+
+function getLocalDateKey(value) {
+  const date = parseDate(value)
+
+  if (!date) {
+    return ''
+  }
+
+  return getDateKey(date)
+}
+
+function getExplicitWorkoutRecords(workouts = {}) {
+  const arrayCandidates = [
+    workouts.records,
+    workouts.items,
+    workouts.recent,
+    workouts.recentWorkouts,
+    workouts.todayWorkouts,
+    workouts.workoutRecords,
+    workouts.workouts,
+  ].filter(Array.isArray)
+  const singleCandidates = [
+    workouts.latestWorkoutToday,
+    workouts.latestToday,
+    workouts.latestWorkout,
+  ].filter(Boolean)
+  const seen = new Set()
+
+  return [...arrayCandidates.flat(), ...singleCandidates]
+    .filter((workout) => workout && getWorkoutStartedAt(workout))
+    .filter((workout) => {
+      const key = [
+        getWorkoutStartedAt(workout),
+        workout.sportName ?? workout.sport_name ?? workout.type ?? workout.name ?? '',
+      ].join('|')
+
+      if (seen.has(key)) {
+        return false
+      }
+
+      seen.add(key)
+      return true
+    })
+}
+
 function startOfLocalDay(date = new Date()) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate())
 }
@@ -681,9 +735,11 @@ function itemTimingLabel(days) {
   return `in ${days} days`
 }
 
-function getWorkoutStatus(whoopSnapshot = {}) {
+function getWorkoutStatus(whoopSnapshot = {}, now = new Date()) {
   const workouts = whoopSnapshot.workouts ?? {}
-  const workoutLoggedToday = Boolean(workouts.loggedToday)
+  const todayKey = getLocalDateKey(now)
+  const workoutLoggedToday = getExplicitWorkoutRecords(workouts)
+    .some((workout) => getLocalDateKey(getWorkoutStartedAt(workout)) === todayKey)
   return {
     workoutLoggedToday,
     label: workoutLoggedToday ? 'Workout logged today' : 'No workout logged today',
@@ -881,7 +937,7 @@ export function buildScheduleContext({
     .filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline <= 1)
     .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDeadline), type: 'admin' }))
   const todayExams = exams
-    .filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 1)
+    .filter((item) => item.daysUntilExam === 0)
     .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilExam), type: 'exam' }))
   const openBlocks = (engine.todaySchedule?.candidateWorkBlocks ?? []).map(normalizeOpenBlockForContext)
   const lookaheadDays = Array.from({ length: 7 }, (_, offset) => {
@@ -936,7 +992,7 @@ export function buildScheduleContext({
       todoistDueToday: engine.todaySchedule?.todoistDueToday ?? [],
       todoistActionableToday: engine.todaySchedule?.todoistActionableToday ?? [],
       mealWindows: engine.todaySchedule?.mealWindows ?? [],
-      workoutStatus: engine.todaySchedule?.workoutStatus ?? getWorkoutStatus(whoopSnapshot),
+      workoutStatus: engine.todaySchedule?.workoutStatus ?? getWorkoutStatus(whoopSnapshot, now),
       workloadLevel: engine.todaySchedule?.workloadLevel ?? 'normal',
       travelWarnings: buildTravelWarnings(todayEvents),
     },
@@ -1010,7 +1066,7 @@ export function buildScheduleEngine({
     todoistTasks,
   })
   const todayLookahead = lookAheadSchedule.days[0] ?? { workloadLevel: 'normal' }
-  const workoutStatus = getWorkoutStatus(whoopSnapshot)
+  const workoutStatus = getWorkoutStatus(whoopSnapshot, now)
   const candidateWorkBlocks = buildCandidateBlocks({
     openBlocks: mealProtectedOpenBlocks,
     mealWindows,

@@ -1,6 +1,8 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { getEnvValueSource } from './loadEnv.js'
 import { getRuntimeDataPath } from './runtimePaths.js'
 
 const WHOOP_AUTHORIZATION_URL = 'https://api.prod.whoop.com/oauth/oauth2/auth'
@@ -14,6 +16,8 @@ const TOKEN_REFRESH_WINDOW_MS = 5 * 60 * 1000
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000
 const DAY_IN_MS = 24 * 60 * 60 * 1000
 const KILOJOULE_PER_CALORIE = 4.184
+const WHOOP_CODE_TOKEN_FIELDS = ['grant_type', 'code', 'redirect_uri', 'client_id', 'client_secret']
+const WHOOP_REFRESH_TOKEN_FIELDS = ['grant_type', 'client_id', 'client_secret', 'scope', 'refresh_token']
 const SENSITIVE_WHOOP_FIELDS = new Set([
   'access_token',
   'authorization',
@@ -28,12 +32,34 @@ const SENSITIVE_WHOOP_FIELD_PATTERN = [...SENSITIVE_WHOOP_FIELDS]
   .map((fieldName) => fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
   .join('|')
 
+let activeWhoopRefreshPromise = null
+let activeWhoopRefreshStartedAt = null
+const whoopRefreshDiagnostics = {
+  lastRefreshAttemptAt: null,
+  lastRefreshHttpStatus: null,
+  lastRefreshErrorType: null,
+  lastRefreshRequestShapeValid: null,
+  reauthRequired: false,
+}
+
 function hasEnvValue(name) {
   return Boolean(String(process.env[name] ?? '').trim())
 }
 
 function getEnvValue(name) {
   return String(process.env[name] ?? '').trim()
+}
+
+function getSafeEnvValueSource(name) {
+  return getEnvValueSource(name) || (hasEnvValue(name) ? 'process.env' : null)
+}
+
+function pathExistsSafe(filePath) {
+  try {
+    return existsSync(filePath)
+  } catch {
+    return false
+  }
 }
 
 function isEnvFlagEnabled(name, defaultValue = false) {
@@ -92,20 +118,27 @@ function getWhoopSafeRuntimeDiagnostics(token = null, configuration = getWhoopCo
   const hasRefreshToken = Boolean(token?.refresh_token)
   const expiresAt = token?.expires_at ?? token?.expiresAt ?? null
   const lastSyncedAt = token?.last_synced_at ?? token?.lastSyncedAt ?? null
+  const currentTime = new Date().toISOString()
   const connected = overrides.connected ?? Boolean(hasAccessToken || hasRefreshToken)
+  const reauthRequired = overrides.reauthRequired ?? isWhoopReauthRequired(token, configuration, {
+    connected,
+    now: new Date(currentTime),
+  })
 
   return {
     tokenPath: WHOOP_TOKEN_PATH,
+    tokenFileExists: pathExistsSafe(WHOOP_TOKEN_PATH),
     hasAccessToken,
     hasRefreshToken,
     expiresAt,
+    currentTime,
+    tokenExpired: isTokenExpired(token, new Date(currentTime)),
     lastSyncedAt,
     configured: configuration.configured,
     connected,
-    reauthRequired: Boolean(
-      configuration.configured &&
-        (!connected || (!hasRefreshToken && (!hasAccessToken || isTokenExpiringSoon(token)))),
-    ),
+    clientIdPresent: hasEnvValue('WHOOP_CLIENT_ID'),
+    clientSecretPresent: hasEnvValue('WHOOP_CLIENT_SECRET'),
+    reauthRequired,
   }
 }
 
@@ -230,16 +263,19 @@ function buildNotConnectedSnapshot(message = 'WHOOP is not connected.') {
   }, null, { connected: false })
 }
 
-function buildErrorSnapshot(message, token = null) {
+function buildErrorSnapshot(message, token = null, overrides = {}) {
   const configuration = getWhoopConfiguration()
+  const reauthRequired = Boolean(overrides.reauthRequired)
+  const connected = overrides.connected ?? !reauthRequired
 
   return withWhoopRuntimeDiagnostics({
     mode: 'error',
     configured: configuration.configured,
-    connected: true,
+    connected,
+    reauthRequired,
     syncedAt: new Date().toISOString(),
     message: message || 'Unable to load WHOOP snapshot.',
-  }, token, { connected: true })
+  }, token, { connected, reauthRequired })
 }
 
 function parseScopes(scopeValue) {
@@ -269,6 +305,40 @@ function isTokenExpiringSoon(token, now = new Date()) {
   }
 
   return expiresAt.getTime() - now.getTime() <= TOKEN_REFRESH_WINDOW_MS
+}
+
+function isTokenExpired(token, now = new Date()) {
+  const expiresAt = getTokenExpiresAt(token)
+
+  if (!expiresAt) {
+    return false
+  }
+
+  return expiresAt.getTime() <= now.getTime()
+}
+
+function getStoredWhoopReauthRequired(token) {
+  return Boolean(token?.reauth_required ?? token?.reauthRequired)
+}
+
+function isWhoopReauthRequired(
+  token,
+  configuration = getWhoopConfiguration(),
+  { connected = Boolean(token?.access_token || token?.refresh_token), now = new Date() } = {},
+) {
+  if (!configuration.configured) {
+    return false
+  }
+
+  const hasAccessToken = Boolean(token?.access_token)
+  const hasRefreshToken = Boolean(token?.refresh_token)
+
+  return Boolean(
+    getStoredWhoopReauthRequired(token) ||
+      (whoopRefreshDiagnostics.reauthRequired && hasRefreshToken) ||
+      (!connected && Boolean(token)) ||
+      (!hasRefreshToken && (!hasAccessToken || isTokenExpired(token, now))),
+  )
 }
 
 function redactSensitiveText(value) {
@@ -332,6 +402,157 @@ export function sanitizeWhoopErrorPayload(value) {
   }
 }
 
+function normalizeTokenRequestEntries(formFields) {
+  const entries = formFields instanceof URLSearchParams
+    ? Array.from(formFields.entries())
+    : Array.isArray(formFields)
+      ? formFields
+      : Object.entries(formFields ?? {})
+
+  return entries.map(([key, value]) => [String(key ?? '').trim(), value])
+}
+
+function validateWhoopTokenRequestShape(formFields, { requiredFields = [], exactFields = false } = {}) {
+  const entries = normalizeTokenRequestEntries(formFields)
+  const requiredFieldSet = new Set(requiredFields)
+  const fieldCounts = new Map()
+  const emptyFields = new Set()
+  const unexpectedFields = new Set()
+  let hasBlankFieldName = false
+
+  for (const [fieldName, value] of entries) {
+    if (!fieldName) {
+      hasBlankFieldName = true
+      continue
+    }
+
+    fieldCounts.set(fieldName, (fieldCounts.get(fieldName) ?? 0) + 1)
+
+    if (value === undefined || value === null || String(value).trim() === '') {
+      emptyFields.add(fieldName)
+    }
+
+    if (exactFields && !requiredFieldSet.has(fieldName)) {
+      unexpectedFields.add(fieldName)
+    }
+  }
+
+  const missingFields = requiredFields.filter((fieldName) => !fieldCounts.has(fieldName))
+  const duplicateFields = [...fieldCounts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([fieldName]) => fieldName)
+  const valid = !hasBlankFieldName &&
+    missingFields.length === 0 &&
+    duplicateFields.length === 0 &&
+    emptyFields.size === 0 &&
+    unexpectedFields.size === 0
+
+  return {
+    valid,
+    missingFields,
+    duplicateFields,
+    emptyFields: [...emptyFields],
+    unexpectedFields: [...unexpectedFields],
+    hasBlankFieldName,
+  }
+}
+
+function describeTokenRequestShapeFailure(validation) {
+  const reasons = []
+
+  if (validation.hasBlankFieldName) {
+    reasons.push('blank field name')
+  }
+
+  if (validation.missingFields.length) {
+    reasons.push(`missing fields: ${validation.missingFields.join(', ')}`)
+  }
+
+  if (validation.duplicateFields.length) {
+    reasons.push(`duplicate fields: ${validation.duplicateFields.join(', ')}`)
+  }
+
+  if (validation.emptyFields.length) {
+    reasons.push(`empty fields: ${validation.emptyFields.join(', ')}`)
+  }
+
+  if (validation.unexpectedFields.length) {
+    reasons.push(`unexpected fields: ${validation.unexpectedFields.join(', ')}`)
+  }
+
+  return reasons.join('; ') || 'unknown request shape issue'
+}
+
+function buildWhoopTokenRequestShapeError(validation) {
+  const error = new Error(`WHOOP token request shape is invalid: ${describeTokenRequestShapeFailure(validation)}`)
+
+  error.errorType = 'invalid_request_shape'
+  error.safeMessage = sanitizeWhoopErrorMessage(error.message)
+  return error
+}
+
+function buildUrlEncodedTokenRequestBody(formFields, validationOptions) {
+  const entries = normalizeTokenRequestEntries(formFields)
+  const validation = validateWhoopTokenRequestShape(entries, validationOptions)
+
+  if (!validation.valid) {
+    throw buildWhoopTokenRequestShapeError(validation)
+  }
+
+  const body = new URLSearchParams()
+
+  for (const [fieldName, value] of entries) {
+    body.append(fieldName, String(value).trim())
+  }
+
+  return {
+    body,
+    validation,
+  }
+}
+
+function getWhoopRefreshRequestFields({ clientId, clientSecret, refreshToken }) {
+  return [
+    ['grant_type', 'refresh_token'],
+    ['client_id', clientId],
+    ['client_secret', clientSecret],
+    ['scope', 'offline'],
+    ['refresh_token', refreshToken],
+  ]
+}
+
+function getWhoopRefreshRequestShape({ clientId, clientSecret, refreshToken }) {
+  return validateWhoopTokenRequestShape(
+    getWhoopRefreshRequestFields({ clientId, clientSecret, refreshToken }),
+    { requiredFields: WHOOP_REFRESH_TOKEN_FIELDS, exactFields: true },
+  )
+}
+
+function getWhoopTokenErrorType(status, errorText) {
+  const safeBody = sanitizeWhoopErrorPayload(errorText)
+
+  try {
+    const parsedBody = JSON.parse(String(errorText ?? ''))
+    const parsedError = String(parsedBody?.error ?? parsedBody?.error_type ?? '').trim()
+
+    if (parsedError) {
+      return sanitizeWhoopErrorMessage(parsedError).toLowerCase()
+    }
+  } catch {
+    // WHOOP may return plain text error bodies.
+  }
+
+  if (/invalid_request/i.test(safeBody)) {
+    return 'invalid_request'
+  }
+
+  if (/invalid_grant/i.test(safeBody)) {
+    return 'invalid_grant'
+  }
+
+  return status ? `http_${status}` : 'request_failed'
+}
+
 function buildWhoopTokenRequestError(status, errorText) {
   const safeBody = sanitizeWhoopErrorPayload(errorText)
   const error = new Error(
@@ -343,6 +564,7 @@ function buildWhoopTokenRequestError(status, errorText) {
   error.status = status
   error.safeBody = safeBody
   error.safeMessage = sanitizeWhoopErrorMessage(error.message)
+  error.errorType = getWhoopTokenErrorType(status, errorText)
   return error
 }
 
@@ -361,12 +583,31 @@ function normalizeTokenPayload(payload, previousToken = {}) {
     scope: payload.scope ?? previousToken.scope ?? getWhoopScopeString(),
     token_type: payload.token_type ?? previousToken.token_type ?? 'Bearer',
     saved_at: savedAt,
+    synced_at: savedAt,
     last_synced_at: previousToken.last_synced_at ?? previousToken.lastSyncedAt ?? null,
+    reauth_required: false,
+    reauth_reason: null,
+    last_refresh_failed_at: null,
   }
 }
 
-async function ensureWhoopTokenDirectory() {
-  await fs.mkdir(path.dirname(WHOOP_TOKEN_PATH), { recursive: true })
+async function writeJsonFileAtomically(filePath, value) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true })
+
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}.tmp`
+
+  try {
+    await fs.writeFile(tempPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+    await fs.rename(tempPath, filePath)
+  } catch (error) {
+    try {
+      await fs.rm(tempPath, { force: true })
+    } catch {
+      // Best effort cleanup for failed atomic writes.
+    }
+
+    throw error
+  }
 }
 
 export async function readWhoopToken() {
@@ -383,13 +624,20 @@ export async function readWhoopToken() {
 }
 
 export async function saveWhoopToken(token) {
-  await ensureWhoopTokenDirectory()
-  await fs.writeFile(`${WHOOP_TOKEN_PATH}.tmp`, `${JSON.stringify(token, null, 2)}\n`, 'utf8')
-  await fs.rename(`${WHOOP_TOKEN_PATH}.tmp`, WHOOP_TOKEN_PATH)
+  await writeJsonFileAtomically(WHOOP_TOKEN_PATH, token)
   return token
 }
 
 export async function deleteWhoopToken() {
+  if (activeWhoopRefreshPromise) {
+    try {
+      await activeWhoopRefreshPromise
+    } catch {
+      // Deleting the token should still proceed after a failed in-flight refresh.
+    }
+  }
+
+  whoopRefreshDiagnostics.reauthRequired = false
   await fs.rm(WHOOP_TOKEN_PATH, { force: true })
 }
 
@@ -416,9 +664,7 @@ export async function saveWhoopOAuthState(state) {
     createdAt: new Date().toISOString(),
   }
 
-  await ensureWhoopTokenDirectory()
-  await fs.writeFile(`${WHOOP_STATE_PATH}.tmp`, `${JSON.stringify(stateRecord, null, 2)}\n`, 'utf8')
-  await fs.rename(`${WHOOP_STATE_PATH}.tmp`, WHOOP_STATE_PATH)
+  await writeJsonFileAtomically(WHOOP_STATE_PATH, stateRecord)
 
   return stateRecord
 }
@@ -525,14 +771,15 @@ export function buildWhoopAuthorizationUrl({ state } = {}) {
   return url.toString()
 }
 
-async function requestWhoopToken(formFields) {
+async function requestWhoopToken(formFields, validationOptions = {}) {
+  const { body } = buildUrlEncodedTokenRequestBody(formFields, validationOptions)
   const response = await fetch(WHOOP_TOKEN_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'application/json',
     },
-    body: new URLSearchParams(formFields),
+    body,
   })
 
   if (!response.ok) {
@@ -552,13 +799,13 @@ export async function exchangeWhoopCodeForToken(code) {
     throw new Error('WHOOP OAuth is not fully configured.')
   }
 
-  const payload = await requestWhoopToken({
-    grant_type: 'authorization_code',
-    code,
-    redirect_uri: redirectUri,
-    client_id: clientId,
-    client_secret: clientSecret,
-  })
+  const payload = await requestWhoopToken([
+    ['grant_type', 'authorization_code'],
+    ['code', code],
+    ['redirect_uri', redirectUri],
+    ['client_id', clientId],
+    ['client_secret', clientSecret],
+  ], { requiredFields: WHOOP_CODE_TOKEN_FIELDS, exactFields: true })
   const token = normalizeTokenPayload(payload)
 
   if (!token.access_token) {
@@ -566,6 +813,7 @@ export async function exchangeWhoopCodeForToken(code) {
   }
 
   await saveWhoopToken(token)
+  whoopRefreshDiagnostics.reauthRequired = false
 
   return {
     mode: 'live',
@@ -577,6 +825,159 @@ export async function exchangeWhoopCodeForToken(code) {
   }
 }
 
+function updateWhoopRefreshDiagnostics(update) {
+  Object.assign(whoopRefreshDiagnostics, update)
+}
+
+function getWhoopRefreshErrorType(error) {
+  return String(error?.errorType ?? '').trim() ||
+    (error?.status ? `http_${error.status}` : 'request_failed')
+}
+
+function isWhoopRefreshReconnectRequired(error) {
+  return error?.status === 400 && ['invalid_grant', 'invalid_request'].includes(getWhoopRefreshErrorType(error))
+}
+
+async function markWhoopTokenReauthRequired(currentToken, reason) {
+  try {
+    const latestToken = await readWhoopToken()
+    const tokenToSave = latestToken ?? currentToken
+
+    if (!tokenToSave) {
+      return
+    }
+
+    if (
+      latestToken?.refresh_token &&
+      currentToken?.refresh_token &&
+      latestToken.refresh_token !== currentToken.refresh_token
+    ) {
+      return
+    }
+
+    await saveWhoopToken({
+      ...tokenToSave,
+      reauth_required: true,
+      reauth_reason: reason,
+      last_refresh_failed_at: new Date().toISOString(),
+    })
+  } catch {
+    // Snapshot/status responses still carry in-memory diagnostics if metadata could not be persisted.
+  }
+}
+
+async function performWhoopTokenRefresh(currentToken) {
+  const clientId = getEnvValue('WHOOP_CLIENT_ID')
+  const clientSecret = getEnvValue('WHOOP_CLIENT_SECRET')
+
+  if (!clientId || !clientSecret) {
+    return {
+      ok: false,
+      mode: 'not_connected',
+      reauthRequired: false,
+      message: 'WHOOP_CLIENT_ID and WHOOP_CLIENT_SECRET must be configured to refresh tokens.',
+    }
+  }
+
+  if (!currentToken.refresh_token) {
+    updateWhoopRefreshDiagnostics({
+      lastRefreshErrorType: 'missing_refresh_token',
+      lastRefreshRequestShapeValid: false,
+      reauthRequired: true,
+    })
+
+    return {
+      ok: false,
+      mode: 'error',
+      reauthRequired: true,
+      message: 'WHOOP refresh token is missing. Reconnect WHOOP.',
+    }
+  }
+
+  const requestFields = getWhoopRefreshRequestFields({
+    clientId,
+    clientSecret,
+    refreshToken: currentToken.refresh_token,
+  })
+  const requestShape = getWhoopRefreshRequestShape({
+    clientId,
+    clientSecret,
+    refreshToken: currentToken.refresh_token,
+  })
+
+  updateWhoopRefreshDiagnostics({
+    lastRefreshAttemptAt: new Date().toISOString(),
+    lastRefreshHttpStatus: null,
+    lastRefreshErrorType: requestShape.valid ? null : 'invalid_request_shape',
+    lastRefreshRequestShapeValid: requestShape.valid,
+  })
+
+  try {
+    const payload = await requestWhoopToken(requestFields, {
+      requiredFields: WHOOP_REFRESH_TOKEN_FIELDS,
+      exactFields: true,
+    })
+    const nextToken = normalizeTokenPayload(payload, currentToken)
+
+    if (!nextToken.access_token || !nextToken.refresh_token) {
+      updateWhoopRefreshDiagnostics({
+        lastRefreshHttpStatus: 200,
+        lastRefreshErrorType: 'missing_token_pair',
+        reauthRequired: true,
+      })
+      await markWhoopTokenReauthRequired(currentToken, 'missing_token_pair')
+
+      return {
+        ok: false,
+        mode: 'error',
+        reauthRequired: true,
+        message: 'WHOOP token refresh did not return a usable token pair. Reconnect WHOOP.',
+      }
+    }
+
+    await saveWhoopToken(nextToken)
+    updateWhoopRefreshDiagnostics({
+      lastRefreshHttpStatus: 200,
+      lastRefreshErrorType: null,
+      lastRefreshRequestShapeValid: true,
+      reauthRequired: false,
+    })
+
+    return {
+      ok: true,
+      token: nextToken,
+      refreshed: true,
+    }
+  } catch (error) {
+    const errorType = getWhoopRefreshErrorType(error)
+    const reauthRequired = isWhoopRefreshReconnectRequired(error)
+
+    updateWhoopRefreshDiagnostics({
+      lastRefreshHttpStatus: error?.status ?? null,
+      lastRefreshErrorType: errorType,
+      reauthRequired,
+    })
+
+    if (reauthRequired) {
+      await markWhoopTokenReauthRequired(currentToken, errorType)
+    }
+
+    return {
+      ok: false,
+      mode: 'error',
+      status: error?.status ?? null,
+      safeBody: error?.safeBody ?? '',
+      errorType,
+      reauthRequired,
+      message: reauthRequired
+        ? 'WHOOP refresh failed. Reconnect WHOOP.'
+        : error instanceof Error
+          ? sanitizeWhoopErrorMessage(error.safeMessage ?? error.message)
+          : 'WHOOP token refresh failed.',
+    }
+  }
+}
+
 export async function refreshWhoopTokenIfNeeded(token = null, options = {}) {
   const currentToken = token ?? await readWhoopToken()
 
@@ -584,6 +985,7 @@ export async function refreshWhoopTokenIfNeeded(token = null, options = {}) {
     return {
       ok: false,
       mode: 'not_connected',
+      reauthRequired: false,
       message: 'WHOOP is not connected.',
     }
   }
@@ -596,61 +998,18 @@ export async function refreshWhoopTokenIfNeeded(token = null, options = {}) {
     }
   }
 
-  const clientId = getEnvValue('WHOOP_CLIENT_ID')
-  const clientSecret = getEnvValue('WHOOP_CLIENT_SECRET')
-
-  if (!clientId || !clientSecret) {
-    return {
-      ok: false,
-      mode: 'not_connected',
-      message: 'WHOOP_CLIENT_ID and WHOOP_CLIENT_SECRET must be configured to refresh tokens.',
-    }
+  if (activeWhoopRefreshPromise) {
+    return activeWhoopRefreshPromise
   }
 
-  if (!currentToken.refresh_token) {
-    return {
-      ok: false,
-      mode: 'error',
-      message: 'WHOOP refresh token is missing. Reconnect WHOOP after the access token expires.',
-    }
-  }
+  activeWhoopRefreshStartedAt = new Date().toISOString()
+  activeWhoopRefreshPromise = performWhoopTokenRefresh(currentToken)
 
   try {
-    const payload = await requestWhoopToken({
-      grant_type: 'refresh_token',
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: currentToken.refresh_token,
-      scope: 'offline',
-    })
-    const nextToken = normalizeTokenPayload(payload, currentToken)
-
-    if (!nextToken.access_token || !nextToken.refresh_token) {
-      return {
-        ok: false,
-        mode: 'error',
-        message: 'WHOOP token refresh did not return a usable token pair.',
-      }
-    }
-
-    await saveWhoopToken(nextToken)
-
-    return {
-      ok: true,
-      token: nextToken,
-      refreshed: true,
-    }
-  } catch (error) {
-    return {
-      ok: false,
-      mode: 'error',
-      status: error?.status ?? null,
-      safeBody: error?.safeBody ?? '',
-      message:
-        error instanceof Error
-          ? sanitizeWhoopErrorMessage(error.safeMessage ?? error.message)
-          : 'WHOOP token refresh failed.',
-    }
+    return await activeWhoopRefreshPromise
+  } finally {
+    activeWhoopRefreshPromise = null
+    activeWhoopRefreshStartedAt = null
   }
 }
 
@@ -666,6 +1025,7 @@ export async function getValidWhoopAccessToken() {
     return {
       ok: false,
       mode: 'error',
+      reauthRequired: true,
       message: 'WHOOP access token is missing. Reconnect WHOOP.',
     }
   }
@@ -683,29 +1043,41 @@ export async function getWhoopStatus() {
 
   try {
     const token = await readWhoopToken()
-    const connected = Boolean(token?.access_token || token?.refresh_token)
+    const rawConnected = Boolean(token?.access_token || token?.refresh_token)
+    const reauthRequired = isWhoopReauthRequired(token, configuration, { connected: rawConnected })
+    const connected = rawConnected && !reauthRequired
     const refreshAvailable = Boolean(token?.refresh_token)
+    const mode = configuration.configured && connected
+      ? 'live'
+      : reauthRequired
+        ? 'error'
+        : 'not_connected'
 
     return withWhoopRuntimeDiagnostics({
       configured: configuration.configured,
       connected,
-      mode: configuration.configured && connected ? 'live' : 'not_connected',
-      scopes: connected ? parseScopes(token.scope) : [],
-      expiresAt: connected ? token.expires_at ?? null : null,
-      lastSyncedAt: connected ? token.last_synced_at ?? null : null,
-      savedAt: connected ? token.saved_at ?? null : null,
+      mode,
+      reauthRequired,
+      scopes: rawConnected ? parseScopes(token.scope) : [],
+      expiresAt: rawConnected ? token.expires_at ?? null : null,
+      lastSyncedAt: rawConnected ? token.last_synced_at ?? null : null,
+      savedAt: rawConnected ? token.saved_at ?? null : null,
+      message: reauthRequired ? 'WHOOP refresh failed. Reconnect WHOOP.' : undefined,
       refreshAvailable,
-      refreshStatus: connected
+      refreshStatus: rawConnected
         ? refreshAvailable
-          ? 'available'
+          ? reauthRequired
+            ? 'reconnect_required'
+            : 'available'
           : 'unavailable_reconnect_required_after_expiration'
         : 'not_connected',
-    }, token, { connected })
+    }, token, { connected, reauthRequired })
   } catch (error) {
     return withWhoopRuntimeDiagnostics({
       configured: configuration.configured,
-      connected: true,
+      connected: false,
       mode: 'error',
+      reauthRequired: true,
       scopes: [],
       expiresAt: null,
       lastSyncedAt: null,
@@ -713,7 +1085,63 @@ export async function getWhoopStatus() {
         error instanceof Error
           ? sanitizeWhoopErrorMessage(error.message)
           : 'Unable to read WHOOP status.',
-    }, null, { connected: true })
+    }, null, { connected: false, reauthRequired: true })
+  }
+}
+
+export function isWhoopOAuthDiagnosticEnabled() {
+  return shouldExposeWhoopRuntimeDiagnostics()
+}
+
+export async function getWhoopOAuthDiagnostic() {
+  const configuration = getWhoopConfiguration()
+  const currentTime = new Date().toISOString()
+  let token = null
+  let tokenReadError = ''
+
+  try {
+    token = await readWhoopToken()
+  } catch (error) {
+    tokenReadError = error instanceof Error
+      ? sanitizeWhoopErrorMessage(error.message)
+      : 'Unable to read WHOOP token.'
+  }
+
+  const clientId = getEnvValue('WHOOP_CLIENT_ID')
+  const clientSecret = getEnvValue('WHOOP_CLIENT_SECRET')
+  const requestShape = getWhoopRefreshRequestShape({
+    clientId,
+    clientSecret,
+    refreshToken: token?.refresh_token,
+  })
+  const rawConnected = Boolean(token?.access_token || token?.refresh_token)
+  const reauthRequired = isWhoopReauthRequired(token, configuration, {
+    connected: rawConnected,
+    now: new Date(currentTime),
+  })
+
+  return {
+    whoopOAuthDiagnostic: {
+      configured: configuration.configured,
+      tokenPath: WHOOP_TOKEN_PATH,
+      tokenFileExists: pathExistsSafe(WHOOP_TOKEN_PATH),
+      hasAccessToken: Boolean(token?.access_token),
+      hasRefreshToken: Boolean(token?.refresh_token),
+      expiresAt: token?.expires_at ?? token?.expiresAt ?? null,
+      currentTime,
+      tokenExpired: isTokenExpired(token, new Date(currentTime)),
+      clientIdPresent: hasEnvValue('WHOOP_CLIENT_ID'),
+      clientSecretPresent: hasEnvValue('WHOOP_CLIENT_SECRET'),
+      clientIdSource: getSafeEnvValueSource('WHOOP_CLIENT_ID'),
+      refreshRequestShapeValid: requestShape.valid,
+      refreshInProgress: Boolean(activeWhoopRefreshPromise),
+      refreshStartedAt: activeWhoopRefreshStartedAt,
+      lastRefreshAttemptAt: whoopRefreshDiagnostics.lastRefreshAttemptAt,
+      lastRefreshHttpStatus: whoopRefreshDiagnostics.lastRefreshHttpStatus,
+      lastRefreshErrorType: whoopRefreshDiagnostics.lastRefreshErrorType,
+      reauthRequired,
+      ...(tokenReadError ? { tokenReadError } : {}),
+    },
   }
 }
 
@@ -1198,6 +1626,7 @@ async function fetchWhoopCollectionsWithRefresh(accessToken) {
     if (!refreshResult.ok || !refreshResult.token?.access_token) {
       const retryError = new Error(refreshResult.message || 'WHOOP token refresh failed after an unauthorized request.')
       retryError.status = 401
+      retryError.reauthRequired = Boolean(refreshResult.reauthRequired)
       throw retryError
     }
 
@@ -1245,8 +1674,11 @@ export async function getWhoopSnapshot() {
   const accessTokenResult = await getValidWhoopAccessToken()
 
   if (!accessTokenResult.ok) {
+    const reauthRequired = Boolean(accessTokenResult.reauthRequired)
+    const connected = Boolean(token?.access_token || token?.refresh_token) && !reauthRequired
+
     return {
-      ...buildErrorSnapshot(accessTokenResult.message, token),
+      ...buildErrorSnapshot(accessTokenResult.message, token, { connected, reauthRequired }),
       scopes: parseScopes(token.scope),
       expiresAt: token.expires_at ?? null,
       lastSyncedAt: token.last_synced_at ?? null,
@@ -1280,6 +1712,10 @@ export async function getWhoopSnapshot() {
           ? sanitizeWhoopErrorMessage(error.message)
           : 'Unable to load WHOOP snapshot.',
         accessTokenResult.token,
+        {
+          connected: !error?.reauthRequired,
+          reauthRequired: Boolean(error?.reauthRequired),
+        },
       ),
       scopes: parseScopes(accessTokenResult.token?.scope),
       expiresAt: accessTokenResult.token?.expires_at ?? null,

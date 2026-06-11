@@ -88,9 +88,11 @@ const {
   exchangeWhoopCodeForToken,
   getWhoopAuthStartDiagnostics,
   getWhoopConfiguration,
+  getWhoopOAuthDiagnostic,
   getWhoopRedirectUriWarnings,
   getWhoopSnapshot,
   getWhoopStatus,
+  isWhoopOAuthDiagnosticEnabled,
   isWhoopDebugEnabled,
   sanitizeWhoopErrorPayload,
   validateWhoopOAuthState,
@@ -516,6 +518,26 @@ app.get('/api/dev/routing-diagnostic', async (request, response) => {
         error instanceof Error
           ? sanitizeDiagnosticErrorMessage(error.message)
           : 'Unable to build routing diagnostic.',
+    })
+  }
+})
+
+app.get('/api/dev/whoop-oauth-diagnostic', async (_request, response) => {
+  if (!isWhoopOAuthDiagnosticEnabled()) {
+    response.status(404).json({
+      error: 'WHOOP OAuth diagnostics are available only in development.',
+    })
+    return
+  }
+
+  try {
+    response.json(await getWhoopOAuthDiagnostic())
+  } catch (error) {
+    response.status(500).json({
+      error:
+        error instanceof Error
+          ? sanitizeDiagnosticErrorMessage(error.message)
+          : 'Unable to build WHOOP OAuth diagnostic.',
     })
   }
 })

@@ -8,6 +8,7 @@ let lastEnvLoadStatus = {
   loadedPaths: [],
   error: '',
 }
+const loadedEnvValueSources = {}
 
 export function loadLocalEnv() {
   const envPathCandidates = getEnvFileCandidates()
@@ -68,6 +69,7 @@ export function loadLocalEnv() {
       }
 
       process.env[key] = value
+      loadedEnvValueSources[key] = envPath
     }
   }
 
@@ -83,4 +85,14 @@ export function loadLocalEnv() {
 
 export function getEnvLoadStatus() {
   return { ...lastEnvLoadStatus }
+}
+
+export function getEnvValueSource(name) {
+  const envName = String(name ?? '').trim()
+
+  if (!envName || process.env[envName] === undefined) {
+    return ''
+  }
+
+  return loadedEnvValueSources[envName] ?? 'process.env'
 }

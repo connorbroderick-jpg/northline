@@ -2031,9 +2031,10 @@ function App() {
       {
         settings: googleSheetsState.tabs.settings,
         syncedAt: whoopState.syncedAt,
+        scheduleSuggestionCards: googleCalendarSuggestions,
       },
     ),
-    [googleSheetsState.tabs.settings, now, whoopState],
+    [googleCalendarSuggestions, googleSheetsState.tabs.settings, now, whoopState],
   )
   const dataIssueSuggestions = useMemo(() => {
     const failures = [
