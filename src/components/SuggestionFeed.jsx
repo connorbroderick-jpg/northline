@@ -22,6 +22,7 @@ const defaultCollapsedGroups = new Set(['Context'])
 const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
 const notificationSections = new Set(['Active', 'Needs Review', 'Context', 'Hidden'])
 let lastNotificationRoutingDiagnosticsKey = ''
+let lastRenderedNotificationsDiagnosticKey = ''
 
 function getStatusTagClasses(tag) {
   if (['Overdue', 'Issue'].includes(tag)) {
@@ -2005,23 +2006,21 @@ function getRoutedNotificationTemplate(suggestion) {
   }
 }
 
-function sortSourceGroupSuggestions(suggestions) {
-  return [...suggestions].sort((left, right) => {
-    const leftRoute = routeNotificationCard(left)
-    const rightRoute = routeNotificationCard(right)
-    const priorityDifference = leftRoute.rank - rightRoute.rank
+function sortRoutedSuggestionEntries(entries) {
+  return [...entries].sort((left, right) => {
+    const priorityDifference = left.route.rank - right.route.rank
 
     if (priorityDifference !== 0) {
       return priorityDifference
     }
 
-    const urgencyDifference = getSafeUrgency(right.urgency) - getSafeUrgency(left.urgency)
+    const urgencyDifference = getSafeUrgency(right.suggestion.urgency) - getSafeUrgency(left.suggestion.urgency)
 
     if (urgencyDifference !== 0) {
       return urgencyDifference
     }
 
-    return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
+    return new Date(right.suggestion.createdAt).getTime() - new Date(left.suggestion.createdAt).getTime()
   })
 }
 
@@ -2084,7 +2083,196 @@ function maybeLogNotificationRoutingDiagnostics(originalSuggestions, routedEntri
   console.debug('Northline Notification Router v1 diagnostics', diagnostics)
 }
 
-function groupSourceSuggestions(suggestions) {
+function summarizeNotificationEntry(entry) {
+  const template = getNotificationTemplate(entry.suggestion)
+
+  return {
+    id: String(entry.suggestion.id ?? ''),
+    title: entry.route.title || template.title || cleanDisplayTitle(entry.suggestion),
+    cardType: normalizeCardKind(entry.suggestion.cardType) || getCategoryTag(entry.suggestion),
+    source: template.source || getDisplaySource(entry.suggestion.source),
+    section: entry.route.section,
+    rank: entry.route.rank,
+    role: entry.route.role,
+    reason: entry.route.reason || '',
+  }
+}
+
+function groupEntriesBySection(entries) {
+  return sourceGroupOrder.reduce((sections, sectionName) => {
+    sections[sectionName] = sortRoutedSuggestionEntries(
+      entries.filter((entry) => entry.route.section === sectionName),
+    ).map(summarizeNotificationEntry)
+    return sections
+  }, {})
+}
+
+function getDuplicateRenderedCards(renderedSections) {
+  const seen = new Map()
+  const duplicates = []
+
+  for (const [sectionName, entries] of Object.entries(renderedSections)) {
+    for (const entry of entries) {
+      const existing = seen.get(entry.id)
+
+      if (existing) {
+        duplicates.push({
+          id: entry.id,
+          title: entry.title,
+          sections: [existing.section, sectionName],
+        })
+      } else {
+        seen.set(entry.id, { section: sectionName })
+      }
+    }
+  }
+
+  return duplicates
+}
+
+function compareRenderedSections(routedSections, renderedSections) {
+  const renderedIds = new Set(
+    Object.values(renderedSections).flatMap((entries) => entries.map((entry) => entry.id)),
+  )
+  const routedVisibleIds = new Set(
+    Object.values(routedSections).flatMap((entries) => entries.map((entry) => entry.id)),
+  )
+  const missingFromUi = Object.entries(routedSections).flatMap(([sectionName, entries]) =>
+    entries
+      .filter((entry) => !renderedIds.has(entry.id))
+      .map((entry) => ({ ...entry, expectedSection: sectionName })),
+  )
+  const unexpectedRendered = Object.entries(renderedSections).flatMap(([sectionName, entries]) =>
+    entries
+      .filter((entry) => !routedVisibleIds.has(entry.id))
+      .map((entry) => ({ ...entry, renderedSection: sectionName })),
+  )
+  const orderMismatches = sourceGroupOrder
+    .map((sectionName) => {
+      const routedIds = (routedSections[sectionName] ?? []).map((entry) => entry.id)
+      const renderedIdsForSection = (renderedSections[sectionName] ?? []).map((entry) => entry.id)
+
+      return routedIds.join('|') === renderedIdsForSection.join('|')
+        ? null
+        : {
+            section: sectionName,
+            routed: routedIds,
+            rendered: renderedIdsForSection,
+          }
+    })
+    .filter(Boolean)
+
+  return {
+    missingFromUi,
+    unexpectedRendered,
+    orderMismatches,
+    duplicateCards: getDuplicateRenderedCards(renderedSections),
+  }
+}
+
+function getDomMountedNotificationSections() {
+  if (typeof document === 'undefined') {
+    return {}
+  }
+
+  return sourceGroupOrder.reduce((sections, sectionName) => {
+    const sectionElement = document.querySelector(`[data-notification-section-group="${sectionName}"]`)
+    const cards = sectionElement
+      ? Array.from(sectionElement.querySelectorAll('[data-notification-card-id]')).map((cardElement) => ({
+          id: cardElement.getAttribute('data-notification-card-id') || '',
+          title: cardElement.getAttribute('data-notification-card-title') || '',
+          cardType: cardElement.getAttribute('data-notification-card-type') || '',
+          section: cardElement.getAttribute('data-notification-section') || sectionName,
+          renderIndex: Number(cardElement.getAttribute('data-notification-render-index') ?? -1),
+        }))
+      : []
+
+    sections[sectionName] = cards
+    return sections
+  }, {})
+}
+
+function getRenderedNotificationsDiagnostic({ suggestions, routedEntries, groups }) {
+  const visibleRoutedEntries = routedEntries.filter((entry) => sourceGroupOrder.includes(entry.route.section))
+  const hiddenEntries = routedEntries.filter((entry) => entry.route.section === 'Hidden')
+  const routedSections = groupEntriesBySection(visibleRoutedEntries)
+  const renderedSections = sourceGroupOrder.reduce((sections, sectionName) => {
+    const group = groups.find((entry) => entry.name === sectionName)
+    sections[sectionName] = (group?.suggestions ?? []).map((suggestion, index) => {
+      const route = group.routes?.[index] ?? routeNotificationCard(suggestion)
+      return summarizeNotificationEntry({ suggestion, route })
+    })
+    return sections
+  }, {})
+  const hiddenIds = new Set(hiddenEntries.map((entry) => String(entry.suggestion.id ?? '')))
+  const hiddenRendered = Object.values(renderedSections)
+    .flat()
+    .filter((entry) => hiddenIds.has(entry.id))
+  const comparison = compareRenderedSections(routedSections, renderedSections)
+  const mismatches = [
+    ...comparison.missingFromUi,
+    ...comparison.unexpectedRendered,
+    ...comparison.orderMismatches,
+    ...comparison.duplicateCards,
+    ...hiddenRendered,
+  ]
+
+  return {
+    status: mismatches.length ? 'warning' : 'ok',
+    generatedAt: new Date().toISOString(),
+    dataPassedToFrontend: {
+      count: suggestions.length,
+      cards: suggestions.map((suggestion) => ({
+        id: String(suggestion.id ?? ''),
+        title: cleanDisplayTitle(suggestion),
+        cardType: normalizeCardKind(suggestion.cardType) || getCategoryTag(suggestion),
+      })),
+    },
+    routed: routedSections,
+    rendered: renderedSections,
+    hidden: hiddenEntries.map(summarizeNotificationEntry),
+    hiddenRendered,
+    missingFromUi: comparison.missingFromUi,
+    unexpectedRendered: comparison.unexpectedRendered,
+    orderMismatches: comparison.orderMismatches,
+    duplicateCards: comparison.duplicateCards,
+  }
+}
+
+function maybeLogRenderedNotificationsDiagnostic(diagnostic) {
+  if (!import.meta.env?.DEV || typeof window === 'undefined') {
+    return
+  }
+
+  const diagnosticWithDom = {
+    ...diagnostic,
+    domMounted: getDomMountedNotificationSections(),
+  }
+  const diagnosticKey = JSON.stringify({
+    status: diagnosticWithDom.status,
+    routed: sourceGroupOrder.map((sectionName) =>
+      (diagnosticWithDom.routed[sectionName] ?? []).map((entry) => entry.id),
+    ),
+    rendered: sourceGroupOrder.map((sectionName) =>
+      (diagnosticWithDom.rendered[sectionName] ?? []).map((entry) => entry.id),
+    ),
+    hiddenRendered: diagnosticWithDom.hiddenRendered.map((entry) => entry.id),
+    missingFromUi: diagnosticWithDom.missingFromUi.map((entry) => entry.id),
+    orderMismatches: diagnosticWithDom.orderMismatches.map((entry) => entry.section),
+    duplicateCards: diagnosticWithDom.duplicateCards.map((entry) => entry.id),
+  })
+
+  window.__NORTHLINE_RENDERED_NOTIFICATIONS_DIAGNOSTIC__ = diagnosticWithDom
+
+  if (diagnosticKey === lastRenderedNotificationsDiagnosticKey) {
+    return
+  }
+
+  lastRenderedNotificationsDiagnosticKey = diagnosticKey
+  console.debug('Northline Rendered Notifications Diagnostic', diagnosticWithDom)
+}
+
+function buildSourceNotificationRenderModel(suggestions) {
   const groupMap = new Map()
   const coveredExamKeys = getLookAheadCoveredExamKeys(suggestions)
   const sourceSuppressedCardIds = getSourceSuppressedCardIds(suggestions)
@@ -2096,7 +2284,7 @@ function groupSourceSuggestions(suggestions) {
 
   maybeLogNotificationRoutingDiagnostics(suggestions, routedEntries)
 
-  for (const { suggestion, route } of routedEntries) {
+  for (const { suggestion, route, index } of routedEntries) {
     if (route.section === 'Hidden') {
       continue
     }
@@ -2105,16 +2293,30 @@ function groupSourceSuggestions(suggestions) {
     const currentGroup = groupMap.get(groupName) ?? {
       name: groupName,
       suggestions: [],
+      routes: [],
+      indexes: [],
     }
 
     currentGroup.suggestions.push(suggestion)
+    currentGroup.routes.push(route)
+    currentGroup.indexes.push(index)
     groupMap.set(groupName, currentGroup)
   }
 
-  return Array.from(groupMap.values()).map((group) => ({
-    ...group,
-    suggestions: sortSourceGroupSuggestions(group.suggestions),
-  })).sort((left, right) => {
+  const groups = Array.from(groupMap.values()).map((group) => {
+    const sortedEntries = sortRoutedSuggestionEntries(group.suggestions.map((suggestion, index) => ({
+      suggestion,
+      route: group.routes[index],
+      index: group.indexes[index],
+    })))
+
+    return {
+      ...group,
+      suggestions: sortedEntries.map((entry) => entry.suggestion),
+      routes: sortedEntries.map((entry) => entry.route),
+      indexes: sortedEntries.map((entry) => entry.index),
+    }
+  }).sort((left, right) => {
     const leftIndex = sourceGroupOrder.indexOf(left.name)
     const rightIndex = sourceGroupOrder.indexOf(right.name)
     const safeLeftIndex = leftIndex === -1 ? sourceGroupOrder.length : leftIndex
@@ -2122,6 +2324,18 @@ function groupSourceSuggestions(suggestions) {
 
     return safeLeftIndex - safeRightIndex
   })
+
+  const diagnostic = getRenderedNotificationsDiagnostic({
+    suggestions,
+    routedEntries,
+    groups,
+  })
+
+  return {
+    groups,
+    routedEntries,
+    diagnostic,
+  }
 }
 
 function formatFreshnessLabel(timestamp) {
@@ -2628,6 +2842,8 @@ function SuggestionCard({
   onSnooze,
   onStartFocus,
   onToggle,
+  renderIndex = null,
+  renderSection = '',
   showFeedbackControls,
   suggestion,
 }) {
@@ -2737,6 +2953,11 @@ function SuggestionCard({
     <article
       ref={cardRef}
       className="min-w-0 max-w-full cursor-pointer rounded-[20px] border border-white/8 bg-white/4 px-3.5 py-3 backdrop-blur-xl transition duration-300 hover:bg-white/6 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--accent)]"
+      data-notification-card-id={suggestion.id}
+      data-notification-card-title={displayTitle}
+      data-notification-card-type={normalizeCardKind(suggestion.cardType) || getCategoryTag(suggestion)}
+      data-notification-render-index={renderIndex ?? undefined}
+      data-notification-section={renderSection || undefined}
       onClick={handleCardToggle}
       onKeyDown={handleCardKeyDown}
       role="button"
@@ -2950,11 +3171,18 @@ export default function SuggestionFeed({
     : isRefreshing
       ? 'Refreshing suggestions'
       : 'Refresh suggestions'
-  const sourceGroups = isInsightsTab
-    ? []
-    : groupSourceSuggestions(suggestions).filter((group) => group.suggestions.length)
+  const sourceRenderModel = isInsightsTab ? null : buildSourceNotificationRenderModel(suggestions)
+  const sourceGroups = sourceRenderModel?.groups.filter((group) => group.suggestions.length) ?? []
   const insightGroups = isInsightsTab ? groupInsightSuggestions(suggestions) : []
   const isFullPanelState = (isInsightsTab && isRefreshing) || !suggestions.length
+
+  useEffect(() => {
+    if (isInsightsTab || !sourceRenderModel?.diagnostic) {
+      return
+    }
+
+    maybeLogRenderedNotificationsDiagnostic(sourceRenderModel.diagnostic)
+  }, [isInsightsTab, sourceRenderModel?.diagnostic])
 
   useEffect(() => {
     saveGroupCollapseState(groupCollapseState)
@@ -2971,6 +3199,15 @@ export default function SuggestionFeed({
 
   return (
     <GlassCard className="flex h-full min-h-0 flex-col overflow-hidden rounded-[34px] border-white/10 bg-white/5 p-0 shadow-[0_14px_42px_rgba(0,0,0,0.12)]">
+      {import.meta.env?.DEV && sourceRenderModel?.diagnostic ? (
+        <output
+          hidden
+          aria-hidden="true"
+          data-rendered-notifications-diagnostic
+        >
+          {JSON.stringify(sourceRenderModel.diagnostic)}
+        </output>
+      ) : null}
       <div className="border-b border-white/8 px-4.5 py-4">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -3303,14 +3540,18 @@ export default function SuggestionFeed({
                   : isGroupCollapsed(group.name, groupCollapseState)
 
                 return (
-                  <section key={group.name} className="min-w-0 space-y-2">
+                  <section
+                    key={group.name}
+                    className="min-w-0 space-y-2"
+                    data-notification-section-group={group.name}
+                  >
                     <SourceGroupHeader
                       group={group}
                       isCollapsed={isCollapsed}
                       onToggleCollapsed={() => toggleGroupCollapsed(group.name)}
                     />
                     {!isCollapsed
-                      ? group.suggestions.map((suggestion) => (
+                      ? group.suggestions.map((suggestion, index) => (
                           <SuggestionCard
                             key={suggestion.id}
                             expanded={Boolean(expandedIds[suggestion.id])}
@@ -3323,6 +3564,8 @@ export default function SuggestionFeed({
                             onSnooze={onSnooze}
                             onStartFocus={onStartFocus}
                             onToggle={() => onToggle(suggestion.id)}
+                            renderIndex={index}
+                            renderSection={group.name}
                             showFeedbackControls={false}
                             suggestion={suggestion}
                           />
