@@ -18,6 +18,7 @@ const [
   googleCalendar,
   googleSheets,
   parsingFilteringDiagnostic,
+  routingDiagnostic,
   sourceSnapshotDiagnostic,
   templateDiagnostic,
   todoistTasks,
@@ -33,6 +34,7 @@ const [
   import('./googleCalendar.js'),
   import('./googleSheets.js'),
   import('./parsingFilteringDiagnostic.js'),
+  import('./routingDiagnostic.js'),
   import('./sourceSnapshotDiagnostic.js'),
   import('./templateDiagnostic.js'),
   import('./todoistTasks.js'),
@@ -62,6 +64,11 @@ const {
   isParsingFilteringDiagnosticEnabled,
   renderParsingFilteringDiagnostic,
 } = parsingFilteringDiagnostic
+const {
+  buildRoutingDiagnostic,
+  isRoutingDiagnosticEnabled,
+  renderRoutingDiagnostic,
+} = routingDiagnostic
 const {
   buildSourceSnapshotDiagnostic,
   isSourceSnapshotDiagnosticEnabled,
@@ -477,6 +484,38 @@ app.get('/api/dev/template-diagnostic', async (request, response) => {
         error instanceof Error
           ? sanitizeDiagnosticErrorMessage(error.message)
           : 'Unable to build template diagnostic.',
+    })
+  }
+})
+
+app.get('/api/dev/routing-diagnostic', async (request, response) => {
+  if (!isRoutingDiagnosticEnabled()) {
+    response.status(404).json({
+      error: 'Routing diagnostics are available only in development.',
+    })
+    return
+  }
+
+  try {
+    const diagnostic = await buildRoutingDiagnostic({
+      weatherLocation:
+        getQueryStringValue(request.query, 'weatherLocation') ||
+        getQueryStringValue(request.query, 'location'),
+    })
+    const format = getQueryStringValue(request.query, 'format').toLowerCase()
+
+    if (format === 'text') {
+      response.type('text/plain').send(renderRoutingDiagnostic(diagnostic))
+      return
+    }
+
+    response.json(diagnostic)
+  } catch (error) {
+    response.status(500).json({
+      error:
+        error instanceof Error
+          ? sanitizeDiagnosticErrorMessage(error.message)
+          : 'Unable to build routing diagnostic.',
     })
   }
 })

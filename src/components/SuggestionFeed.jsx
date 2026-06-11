@@ -1017,8 +1017,23 @@ function isProjectAllowedIntoActive(suggestion, searchText = getSuggestionSearch
   return Boolean(
     hasPinnedSignal(suggestion, searchText) ||
       hasTodaySelectedSignal(suggestion, searchText) ||
-      (daysUntilDeadline !== null && daysUntilDeadline <= 7) ||
+      (daysUntilDeadline !== null && daysUntilDeadline <= 1) ||
+      (Number(payload.priority ?? 0) >= 4 && daysUntilDeadline !== null && daysUntilDeadline <= 7 && hasTodaySelectedSignal(suggestion, searchText)) ||
       hasSourceDueTodaySignal(suggestion, searchText),
+  )
+}
+
+function isProjectHiddenNoise(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const payload = suggestion.sourcePayload ?? {}
+  const daysUntilDeadline =
+    typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDueDaysFromToday(suggestion.dueDate)
+
+  return Boolean(
+    !hasPinnedSignal(suggestion, searchText) &&
+      !hasTodaySelectedSignal(suggestion, searchText) &&
+      daysUntilDeadline !== null &&
+      daysUntilDeadline > 60 &&
+      getSafeUrgency(suggestion.urgency) <= 2,
   )
 }
 
@@ -1036,6 +1051,17 @@ function isTodoistTaskAllowedIntoActive(suggestion, searchText = getSuggestionSe
 function isCriticalDataIssue(suggestion) {
   return getSafeUrgency(suggestion.urgency) >= 4 ||
     /\b(critical|failed to load|sync failed)\b/i.test(getSuggestionSearchText(suggestion))
+}
+
+function isWeatherScheduleChanging(suggestion, searchText = getSuggestionSearchText(suggestion)) {
+  const impacts = suggestion.sourcePayload?.impacts ?? suggestion.sourcePayload?.weather?.impacts ?? {}
+  const impactFlags = [
+    ...(Array.isArray(impacts.today) ? impacts.today : []),
+    ...(Array.isArray(impacts.next24Hours) ? impacts.next24Hours : []),
+    ...(Array.isArray(impacts.next7Days) ? impacts.next7Days : []),
+  ].join(' ')
+
+  return /\b(rain|storm|snow|ice|travel_caution|travel caution|high_wind|high wind|wind advisory|gust|outdoor_bad|outdoor bad|severe|caution)\b/i.test(`${searchText} ${impactFlags}`)
 }
 
 function getSourceTemplateBase(suggestion) {
@@ -1631,38 +1657,37 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
       role = 'context'
     }
   } else if (categoryTag === 'Data') {
-    if (isCriticalDataIssue(suggestion)) {
-      section = 'Active'
-      rank = 50
-      role = 'action'
-    } else {
-      section = 'Needs Review'
-      rank = 60
-      role = 'review'
-    }
+    section = 'Needs Review'
+    rank = isCriticalDataIssue(suggestion) ? 20 : 25
+    role = 'review'
   } else if (categoryTag === 'Project') {
     if (isProjectAllowedIntoActive(suggestion, searchText)) {
       section = 'Active'
-      rank = 60
+      rank = 80
       role = 'action'
+    } else if (isProjectHiddenNoise(suggestion, searchText)) {
+      section = 'Hidden'
+      rank = 900
+      role = 'hidden'
+      demoted = fallbackSection !== 'Hidden'
     } else {
       section = 'Context'
-      rank = 70
+      rank = 90
       role = 'context'
       demoted = fallbackSection === 'Active'
     }
   } else if (categoryTag === 'Task') {
-    if (hasFollowUpDueSignal(suggestion, searchText)) {
+    if (statusTag === 'Waiting' || hasFollowUpDueSignal(suggestion, searchText)) {
       section = 'Needs Review'
-      rank = 20
+      rank = 30
       role = 'review'
     } else if (statusTag === 'Stale') {
       section = 'Needs Review'
-      rank = 50
+      rank = 35
       role = 'review'
     } else if (isTodoistTaskAllowedIntoActive(suggestion, searchText)) {
       section = 'Active'
-      rank = 70
+      rank = 60
       role = 'action'
     } else {
       section = 'Context'
@@ -1673,26 +1698,33 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
   } else if (categoryTag === 'Admin' || categoryTag === 'Application') {
     if (statusTag === 'Waiting') {
       section = 'Needs Review'
-      rank = 30
+      rank = 40
       role = 'review'
     } else if (statusTag === 'Submitted') {
       section = 'Needs Review'
-      rank = 40
+      rank = 50
       role = 'review'
-    } else if (['Overdue', 'Today'].includes(statusTag) || (daysUntilDue !== null && daysUntilDue <= 0)) {
+    } else if (['Overdue', 'Today', 'Tomorrow'].includes(statusTag) || (daysUntilDue !== null && daysUntilDue <= 1)) {
       section = 'Active'
-      rank = 80
+      rank = 70
       role = 'action'
     } else {
       section = 'Context'
-      rank = 65
+      rank = 70
       role = 'context'
     }
   } else if (['Dining', 'Weather', 'Event', 'Health'].includes(categoryTag)) {
-    section = 'Context'
-    rank = categoryTag === 'Event' ? 20 : categoryTag === 'Dining' ? 30 : categoryTag === 'Weather' ? 40 : 50
-    role = 'context'
-    demoted = fallbackSection === 'Active'
+    if (categoryTag === 'Weather' && isWeatherScheduleChanging(suggestion, searchText)) {
+      section = 'Needs Review'
+      rank = 60
+      role = 'review'
+      demoted = fallbackSection === 'Active'
+    } else {
+      section = 'Context'
+      rank = categoryTag === 'Weather' ? 10 : categoryTag === 'Health' ? 20 : categoryTag === 'Dining' ? 30 : 40
+      role = 'context'
+      demoted = fallbackSection === 'Active'
+    }
   } else if (fallbackSection === 'Needs Review') {
     section = 'Needs Review'
     rank = ['Waiting', 'Blocked'].includes(statusTag) ? 30 : ['Submitted'].includes(statusTag) ? 40 : statusTag === 'Stale' ? 50 : 80
