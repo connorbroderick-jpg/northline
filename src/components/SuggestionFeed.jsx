@@ -3236,6 +3236,20 @@ function getNonAiPolishDiagnostic(groups, routedEntries = []) {
       const weatherDiagnostic = suggestion.sourcePayload?.weatherDiagnostic ?? {}
       const hourlyPoints = getWeatherHourlyPoints(suggestion)
       const hourlyChronological = areWeatherPointsChronological(hourlyPoints)
+      const dailyRendered = getWeatherNotableDays(suggestion)
+      const daily = suggestion.sourcePayload?.daily ?? suggestion.sourcePayload?.weather?.daily ?? []
+      const dailyRenderedDates = (dailyRendered.length ? dailyRendered : (Array.isArray(daily) ? daily : []).slice(0, 2))
+        .slice(0, 4)
+        .map((day) => day.date || day.label || '')
+      const rainLikelyDays = (Array.isArray(daily) ? daily : [])
+        .filter((day) => Number(getWeatherPrecipitationChance(day)) >= 50)
+        .map((day) => day.date || day.label || '')
+      const rainPossibleDays = (Array.isArray(daily) ? daily : [])
+        .filter((day) => {
+          const chance = Number(getWeatherPrecipitationChance(day))
+          return Number.isFinite(chance) && chance >= 25 && chance < 50
+        })
+        .map((day) => day.date || day.label || '')
 
       if (!hourlyChronological || weatherDiagnostic.hourlyChronological === false) {
         warnings.push(`${suggestion.title} has non-chronological weather hourly points.`)
@@ -3243,24 +3257,46 @@ function getNonAiPolishDiagnostic(groups, routedEntries = []) {
 
       return {
         ...summarizePolishCard(suggestion, section),
+        provider: weatherDiagnostic.provider ?? weatherDiagnostic.source ?? 'Open-Meteo',
+        source: weatherDiagnostic.source ?? 'Open-Meteo',
         location: weatherDiagnostic.location ?? suggestion.sourcePayload?.weather?.location ?? '',
         snapshotGeneratedAt: weatherDiagnostic.snapshotGeneratedAt ?? suggestion.sourcePayload?.weather?.updatedAt ?? '',
+        cacheHit: Boolean(weatherDiagnostic.cacheHit),
+        cacheAgeMinutes: weatherDiagnostic.cacheAgeMinutes ?? null,
+        currentLocalTime: weatherDiagnostic.currentLocalTime ?? '',
         currentCondition: weatherDiagnostic.currentCondition ?? suggestion.sourcePayload?.current?.condition ?? '',
         currentTemp: weatherDiagnostic.currentTemp ?? suggestion.sourcePayload?.current?.temperature ?? null,
+        hourlySampleFirst12: weatherDiagnostic.hourlySampleFirst12 ?? [],
         hourlyCount: weatherDiagnostic.hourlyCount ?? (suggestion.sourcePayload?.hourly?.length ?? 0),
         first6HourlyTimestampsLocal: weatherDiagnostic.first6HourlyTimestampsLocal ?? hourlyPoints.slice(0, 6).map((entry) => entry.timeLocal || entry.time || ''),
         hourlyChronological: weatherDiagnostic.hourlyChronological !== false && hourlyChronological,
+        dailySampleNext7: weatherDiagnostic.dailySampleNext7 ?? [],
         dailyCount: weatherDiagnostic.dailyCount ?? (suggestion.sourcePayload?.daily?.length ?? 0),
         notableWeatherReasons: weatherDiagnostic.notableWeatherReasons ?? [],
+        fieldMapping: weatherDiagnostic.fieldMapping ?? {},
+        staleWeatherWarning: Boolean(weatherDiagnostic.staleWeatherWarning),
+        hourlyRenderedTimes: hourlyPoints.slice(0, 6).map((entry) => entry.timeLocal || entry.time || ''),
+        dailyRenderedDates,
+        notableDaysRendered: dailyRendered.length,
+        weatherImpactText: cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact')) || 'No major weather impact.',
+        rainLikelyDays,
+        rainPossibleDays,
+        visualVariantName: 'compact-structured-weather-v2',
       }
     })
   const scheduleDebug = scheduleContext?.debug ?? {}
-  const scheduleDurationDiagnostic = {
-    todayLocalDate: scheduleContext?.today?.date ?? '',
-    eventDurations: scheduleDebug.scheduleEventDurations ?? [],
+  const scheduleDurationDiagnostic = scheduleDebug.scheduleDurationDiagnostic ?? {
+    localToday: scheduleContext?.today?.date ?? '',
+    currentLocalTime: '',
+    sleepCutoffLocal: scheduleContext?.today?.sleepTimeLocal ?? '',
+    rawCalendarEventsCount: scheduleDebug.calendarEventsTodayCount ?? 0,
+    normalizedCalendarEvents: scheduleDebug.scheduleEventDurations ?? [],
+    busyIntervalsBeforeMerge: scheduleDebug.busyIntervalsBeforeMerge ?? [],
     busyIntervalsAfterMerge: scheduleDebug.busyIntervalsAfterMerge ?? [],
     generatedUsableBlocks: scheduleDebug.generatedUsableBlocks ?? [],
-    blocksExcludedBecauseOverlapEvent: scheduleDebug.blocksExcludedBecauseOverlapEvent ?? 0,
+    blocksRejectedForOverlap: scheduleDebug.blocksRejectedForOverlap ?? scheduleDebug.blocksExcludedBecauseOverlapEvent ?? 0,
+    focusBlockSelected: null,
+    scheduleSummaryText: '',
   }
   const examTopicVisuals = allCards
     .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'exam')
@@ -3348,6 +3384,30 @@ function getNonAiPolishDiagnostic(groups, routedEntries = []) {
     status: warnings.length ? 'warning' : 'ok',
     generatedAt: new Date().toISOString(),
     weather,
+    weatherProbabilityDiagnostic: weather.map((entry) => ({
+      provider: entry.provider ?? entry.source ?? 'Open-Meteo',
+      location: entry.location,
+      snapshotGeneratedAt: entry.snapshotGeneratedAt,
+      cacheHit: entry.cacheHit,
+      cacheAgeMinutes: entry.cacheAgeMinutes,
+      currentLocalTime: entry.currentLocalTime,
+      currentCondition: entry.currentCondition,
+      currentTemp: entry.currentTemp,
+      hourlySampleFirst12: entry.hourlySampleFirst12,
+      dailySampleNext7: entry.dailySampleNext7,
+      fieldMapping: entry.fieldMapping,
+      staleWeatherWarning: entry.staleWeatherWarning,
+    })),
+    weatherRenderDiagnostic: weather.map((entry) => ({
+      hourlyChronological: entry.hourlyChronological,
+      hourlyRenderedTimes: entry.hourlyRenderedTimes,
+      dailyRenderedDates: entry.dailyRenderedDates,
+      notableDaysRendered: entry.notableDaysRendered,
+      weatherImpactText: entry.weatherImpactText,
+      rainLikelyDays: entry.rainLikelyDays,
+      rainPossibleDays: entry.rainPossibleDays,
+      visualVariantName: entry.visualVariantName,
+    })),
     iconResolution,
     iconFallbackCount: fallbackIconCards.length,
     cardsUsingFallbackIcon: fallbackIconCards,
@@ -4376,14 +4436,19 @@ function ExamTopicPolishPanel({ suggestion }) {
 }
 
 function getWeatherPrecipitationChance(entry) {
-  const values = [
-    entry?.precipitationChance,
-    entry?.precipitationProbability,
-    entry?.precipitationProbabilityMax,
-    entry?.rainChance,
-  ]
+  const value = Number(entry?.precipitationChance)
 
-  return values.map((value) => Number(value)).find((value) => Number.isFinite(value))
+  return Number.isFinite(value) ? value : undefined
+}
+
+function getWeatherRainLabel(entry) {
+  const precipitationChance = getWeatherPrecipitationChance(entry)
+
+  if (!Number.isFinite(precipitationChance) || precipitationChance < 25) {
+    return ''
+  }
+
+  return precipitationChance >= 50 ? 'Rain likely' : 'Rain possible'
 }
 
 function getWeatherEntryTimestamp(entry) {
@@ -4430,7 +4495,7 @@ function getWeatherHourlyPoints(suggestion) {
     const condition = String(entry?.condition ?? entry?.precipitationType ?? '').toLowerCase()
 
     return Boolean(
-      index < 3 ||
+      index < 4 ||
         (Number.isFinite(precipitationChance) && precipitationChance >= 40) ||
         (Number.isFinite(windSpeed) && windSpeed >= 18) ||
         (Number.isFinite(temperature) && Number.isFinite(previousTemperature) && Math.abs(temperature - previousTemperature) >= 6) ||
@@ -4450,6 +4515,7 @@ function isNotableWeatherDay(entry) {
 
   return Boolean(
     (Number.isFinite(precipitationChance) && precipitationChance >= 50) ||
+      (Number.isFinite(precipitationChance) && precipitationChance >= 25 && /\b(rain|drizzle|shower|storm)\b/.test(condition)) ||
       (Number.isFinite(high) && high >= 90) ||
       (Number.isFinite(low) && low <= 20) ||
       (Number.isFinite(high) && Number.isFinite(low) && high - low >= 28) ||
@@ -4470,19 +4536,19 @@ function getWeatherNotableDayLine(day) {
   const low = Number(day?.low)
   const windSpeed = Number(day?.windSpeed ?? day?.wind)
   const condition = cleanDisplayText(day?.summary || day?.condition)
-  const conditionText = condition.toLowerCase()
   const label = cleanDisplayText(day?.label || day?.date || 'Day')
   const range = Number.isFinite(high) && Number.isFinite(low)
     ? `${Math.round(high)}\u00b0/${Math.round(low)}\u00b0`
     : ''
+  const rainLabel = getWeatherRainLabel(day)
   const reason = Number.isFinite(high) && high >= 90
     ? 'Hot'
     : Number.isFinite(low) && low <= 20
       ? 'Cold'
       : Number.isFinite(windSpeed) && windSpeed >= 20
         ? 'Windy'
-        : Number.isFinite(precipitationChance) && precipitationChance >= 50
-          ? `${conditionText.includes('drizzle') ? 'Light drizzle' : conditionText.includes('heavy') ? 'Heavy showers' : 'Rain likely'} \u00b7 ${Math.round(precipitationChance)}% rain`
+        : rainLabel
+          ? `${rainLabel} \u00b7 ${Math.round(precipitationChance)}% rain`
           : condition
 
   return `${label}: ${[reason, range].filter(Boolean).join(' \u00b7 ')}`
@@ -4572,6 +4638,105 @@ function WeatherPolishPanel({ suggestion }) {
           ))}
         </div>
       ) : null}
+    </div>
+  )
+}
+
+function WeatherPolishPanelV2({ suggestion }) {
+  const current = suggestion.sourcePayload?.current ?? suggestion.sourcePayload?.weather?.current ?? {}
+  const hourlyPoints = getWeatherHourlyPoints(suggestion)
+  const notableDays = getWeatherNotableDays(suggestion)
+  const daily = suggestion.sourcePayload?.daily ?? suggestion.sourcePayload?.weather?.daily ?? []
+  const impact = cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact')) || 'No major weather impact.'
+  const currentCondition = cleanDisplayText(current.condition || suggestion.sourcePayload?.weather?.condition || suggestion.title)
+  const currentTemp = Number.isFinite(Number(current.temperature)) ? `${Math.round(Number(current.temperature))}\u00b0` : ''
+  const feelsLike = Number.isFinite(Number(current.feelsLike)) ? `feels like ${Math.round(Number(current.feelsLike))}\u00b0` : ''
+  const high = Number(current.high)
+  const low = Number(current.low)
+  const rainLabel = getWeatherRainLabel(current) || 'Rain not expected'
+  const primaryBadges = [
+    Number.isFinite(high) && high >= 90 ? `Hot today · High ${Math.round(high)}\u00b0` : '',
+    Number.isFinite(low) ? `Tonight ${low <= 45 ? 'cool' : 'clear'} · Low ${Math.round(low)}\u00b0` : '',
+    rainLabel === 'Rain not expected' ? rainLabel : `${rainLabel} · ${Math.round(getWeatherPrecipitationChance(current))}%`,
+  ].filter(Boolean)
+  const dailyRows = (notableDays.length ? notableDays : (Array.isArray(daily) ? daily : []).slice(0, 2))
+    .slice(0, 4)
+    .map((day) => {
+      const label = cleanDisplayText(day.label || day.date)
+      const range = Number.isFinite(Number(day.high)) && Number.isFinite(Number(day.low))
+        ? `${Math.round(Number(day.high))}\u00b0/${Math.round(Number(day.low))}\u00b0`
+        : ''
+      const chance = getWeatherPrecipitationChance(day)
+      const rain = getWeatherRainLabel(day)
+      const condition = cleanDisplayText(day.condition || day.summary)
+      const useful = Number.isFinite(Number(day.high)) && Number(day.high) >= 90
+        ? 'Hot'
+        : rain
+          ? `${Math.round(chance)}% rain`
+          : condition
+
+      return [label, useful, range].filter(Boolean).join(' · ')
+    })
+
+  if (!currentCondition && !hourlyPoints.length && !dailyRows.length) {
+    return <WeatherPolishPanel suggestion={suggestion} />
+  }
+
+  return (
+    <div className="rounded-[14px] border border-white/8 bg-white/[0.035] px-3 py-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-sm font-semibold leading-tight text-[color:var(--text-primary)]">
+            {currentCondition || 'Weather'}
+          </p>
+          <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
+            {[currentTemp, feelsLike].filter(Boolean).join(' · ')}
+          </p>
+        </div>
+        {Number.isFinite(high) && Number.isFinite(low) ? (
+          <p className="shrink-0 text-xs text-[color:var(--text-soft)]">
+            {Math.round(high)}\u00b0/{Math.round(low)}\u00b0
+          </p>
+        ) : null}
+      </div>
+
+      {primaryBadges.length ? (
+        <div className="mt-3 grid gap-1.5 sm:grid-cols-3">
+          {primaryBadges.slice(0, 3).map((badge) => (
+            <span key={badge} className="rounded-[10px] border border-white/8 bg-white/5 px-2 py-1.5 text-[11px] leading-4 text-[color:var(--text-muted)]">
+              {badge}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      {hourlyPoints.length ? (
+        <div className="mt-3 border-t border-white/8 pt-3">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[color:var(--text-soft)]">
+            Hourly temp
+          </p>
+          <WeatherSparkline points={hourlyPoints} />
+          <div className="mt-2 grid grid-cols-3 gap-1.5">
+            {hourlyPoints.slice(0, 6).map((point) => (
+              <span key={`${point.timeLocal || point.time}-${point.temperature}`} className="rounded-[10px] bg-white/5 px-2 py-1 text-[11px] text-[color:var(--text-muted)]">
+                {point.timeLocal || point.time} · {Number.isFinite(Number(point.temperature)) ? `${Math.round(Number(point.temperature))}\u00b0` : cleanDisplayText(point.condition)}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {dailyRows.length ? (
+        <div className="mt-3 space-y-1 border-t border-white/8 pt-2 text-xs text-[color:var(--text-muted)]">
+          {dailyRows.map((line) => (
+            <p key={line}>{line}</p>
+          ))}
+        </div>
+      ) : null}
+
+      <p className="mt-3 border-t border-white/8 pt-2 text-xs leading-5 text-[color:var(--text-muted)]">
+        {impact}
+      </p>
     </div>
   )
 }
@@ -4704,7 +4869,7 @@ function CardPolishPanel({ suggestion, template }) {
   }
 
   if (cardType === 'weather') {
-    return <WeatherPolishPanel suggestion={suggestion} />
+    return <WeatherPolishPanelV2 suggestion={suggestion} />
   }
 
   if (cardType === 'health') {

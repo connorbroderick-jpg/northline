@@ -3389,16 +3389,19 @@ function formatWeatherPrecipitation(entry) {
 }
 
 function getWeatherPrecipitationChance(entry) {
-  const candidates = [
-    entry?.precipitationChance,
-    entry?.precipitationProbability,
-    entry?.precipitationProbabilityMax,
-    entry?.rainChance,
-  ]
+  const candidate = Number(entry?.precipitationChance)
 
-  return candidates
-    .map((candidate) => Number(candidate))
-    .find((candidate) => Number.isFinite(candidate))
+  return Number.isFinite(candidate) ? candidate : undefined
+}
+
+function getWeatherRainLabel(entry) {
+  const precipitationChance = getWeatherPrecipitationChance(entry)
+
+  if (!Number.isFinite(precipitationChance) || precipitationChance < 25) {
+    return ''
+  }
+
+  return precipitationChance >= 50 ? 'Rain likely' : 'Rain possible'
 }
 
 function getWeatherEntryTime(entry) {
@@ -3425,6 +3428,7 @@ function isMeaningfulWeatherDay(entry) {
 
   return Boolean(
     (Number.isFinite(precipitationChance) && precipitationChance >= 50) ||
+      (Number.isFinite(precipitationChance) && precipitationChance >= 25 && /\b(rain|drizzle|shower|storm)\b/.test(condition)) ||
       Number.isFinite(windSpeed) && windSpeed >= 20 ||
       Number.isFinite(high) && high >= 90 ||
       Number.isFinite(low) && low <= 20 ||
@@ -3444,7 +3448,7 @@ function getWeatherNotableReasons(entry) {
 
   if (Number.isFinite(precipitationChance) && precipitationChance >= 50) {
     reasons.push('rain_likely')
-  } else if (Number.isFinite(precipitationChance) && precipitationChance > 0 && /\b(rain|drizzle|shower)\b/.test(condition)) {
+  } else if (Number.isFinite(precipitationChance) && precipitationChance >= 25 && /\b(rain|drizzle|shower)\b/.test(condition)) {
     reasons.push('rain_possible')
   }
 
@@ -3477,7 +3481,7 @@ function getUsefulHourlyWeatherPoints(hourly = []) {
     const condition = String(entry?.condition ?? entry?.precipitationType ?? '').toLowerCase()
 
     return Boolean(
-      index < 3 ||
+      index < 4 ||
         (Number.isFinite(precipitationChance) && precipitationChance >= 40) ||
         (Number.isFinite(windSpeed) && windSpeed >= 18) ||
         (Number.isFinite(temperature) && Number.isFinite(previousTemperature) && Math.abs(temperature - previousTemperature) >= 6) ||
@@ -3627,13 +3631,18 @@ function getWeatherNearTermSummary(weather, now = new Date(), settings = []) {
     const precipitationChance = Number(impactHour.precipitationChance)
     const isPrecipitation = /\b(rain|drizzle|shower|storm|snow|ice|freezing)\b/.test(`${condition} ${precipitationType}`)
     const isLikelyPrecipitation = Number.isFinite(precipitationChance) && precipitationChance >= 50
+    const isPossiblePrecipitation = Number.isFinite(precipitationChance) && precipitationChance >= 25
     const riskLabel =
       isLikelyPrecipitation && impactHour.precipitationType
         ? `${impactHour.precipitationType} likely`
         : condition
 
-    if (isPrecipitation && !isLikelyPrecipitation) {
+    if (isPrecipitation && isPossiblePrecipitation && !isLikelyPrecipitation) {
       return 'rain possible overnight'
+    }
+
+    if (isPrecipitation && !isPossiblePrecipitation) {
+      return getNeutralWeatherSummary(weather)
     }
 
     return `${riskLabel} after ${impactHour.timeLocal}`
@@ -3743,15 +3752,15 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
     const high = Number(entry.high)
     const low = Number(entry.low)
     const windSpeed = Number(entry.windSpeed ?? entry.wind)
-    const condition = String(entry.summary || entry.condition || '').toLowerCase()
+    const rainLabel = getWeatherRainLabel(entry)
     const note = Number.isFinite(high) && high >= 90
       ? 'Hot'
       : Number.isFinite(low) && low <= 20
         ? 'Cold'
         : Number.isFinite(windSpeed) && windSpeed >= 20
           ? 'Windy'
-          : Number.isFinite(precipitationChance) && precipitationChance >= 50
-            ? `${condition.includes('drizzle') ? 'Light drizzle' : condition.includes('heavy') ? 'Heavy showers' : 'Rain likely'} \u00b7 ${Math.round(precipitationChance)}% rain`
+          : rainLabel
+            ? `${rainLabel} \u00b7 ${Math.round(precipitationChance)}% rain`
             : entry.summary || entry.condition
     const details = [
       range,
@@ -3797,13 +3806,43 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
     { title: 'Source', items: ['Open-Meteo weather snapshot'] },
   ].filter(Boolean)
   const weatherDiagnostic = {
+    provider: weather.provider ?? weather.source ?? 'Open-Meteo',
+    source: weather.source ?? 'Open-Meteo',
     location: weather.location ?? '',
-    snapshotGeneratedAt: weather.updatedAt ?? snapshot.fetchedAt ?? createdAt,
+    snapshotGeneratedAt: weather.diagnostics?.snapshotGeneratedAt ?? weather.updatedAt ?? snapshot.fetchedAt ?? createdAt,
+    cacheHit: Boolean(weather.diagnostics?.cacheHit ?? snapshot.isCached),
+    cacheAgeMinutes: weather.diagnostics?.cacheAgeMinutes ?? snapshot.cacheAgeMinutes ?? null,
+    currentLocalTime: weather.diagnostics?.currentLocalTime ?? new Date().toLocaleString(),
     currentCondition: current.condition ?? '',
     currentTemp: current.temperature ?? null,
+    hourlySampleFirst12: hourly.slice(0, 12).map((entry) => ({
+      localTime: entry.timeLocal || entry.time || '',
+      temp: entry.temperature ?? null,
+      condition: entry.condition ?? '',
+      precipitationProbabilityRaw: entry.precipitationProbabilityRaw ?? entry.precipitationChance ?? null,
+      precipitationAmountRaw: entry.precipitationAmountRaw ?? null,
+      humidity: entry.humidity ?? null,
+      cloudCover: entry.cloudCover ?? null,
+    })),
     hourlyCount: hourly.length,
     first6HourlyTimestampsLocal: hourly.slice(0, 6).map((entry) => entry.timeLocal || entry.time || ''),
     hourlyChronological: hourly.every((entry, index) => index === 0 || getWeatherEntryTime(entry) >= getWeatherEntryTime(hourly[index - 1])),
+    dailySampleNext7: daily.slice(0, 7).map((entry) => {
+      const label = getWeatherRainLabel(entry)
+      const reasons = getWeatherNotableReasons(entry)
+
+      return {
+        localDate: entry.date ?? '',
+        high: entry.high ?? null,
+        low: entry.low ?? null,
+        condition: entry.condition ?? '',
+        precipitationProbabilityRaw: entry.precipitationProbabilityRaw ?? entry.precipitationChance ?? null,
+        precipitationAmountRaw: entry.precipitationAmountRaw ?? null,
+        displayedPrecipProbability: getWeatherPrecipitationChance(entry) ?? null,
+        displayedRainLabel: label,
+        reasonIncludedAsNotable: reasons.join(', '),
+      }
+    }),
     dailyCount: daily.length,
     notableWeatherReasons: [
       ...new Set([
@@ -3812,6 +3851,18 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
         ...hourly.slice(0, 12).flatMap(getWeatherNotableReasons),
       ]),
     ],
+    fieldMapping: weather.diagnostics?.fieldMapping ?? {
+      precipitationProbability: {
+        hourly: 'hourly.precipitation_probability -> precipitationChance',
+        daily: 'daily.precipitation_probability_max -> precipitationChance',
+      },
+      precipitationAmount: {
+        hourly: 'hourly.precipitation -> precipitationAmountRaw',
+        daily: 'daily.precipitation_sum -> precipitationAmountRaw',
+      },
+      condition: 'weather_code -> condition label',
+    },
+    staleWeatherWarning: Boolean(weather.diagnostics?.staleWeatherWarning),
     sourceStatus: snapshot.isCached ? 'cached' : 'live',
   }
 

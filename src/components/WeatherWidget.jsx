@@ -22,6 +22,34 @@ export default function WeatherWidget({ weather, weatherState, onLocationChange,
       : weatherState.isCached
         ? 'bg-sky-200'
       : 'bg-amber-200'
+  const precipitationChance = Number(weather.precipitationChance ?? weather.current?.precipitationChance)
+  const rainLabel = Number.isFinite(precipitationChance) && precipitationChance >= 50
+    ? 'Rain likely'
+    : Number.isFinite(precipitationChance) && precipitationChance >= 25
+      ? 'Rain possible'
+      : 'Rain not expected'
+  const hourlyPreview = (Array.isArray(weather.hourly) ? weather.hourly : [])
+    .slice()
+    .sort((left, right) => new Date(left.time).getTime() - new Date(right.time).getTime())
+    .slice(0, 4)
+  const nextLikelyRainDay = (Array.isArray(weather.daily) ? weather.daily : [])
+    .find((day) => Number(day.precipitationChance) >= 50)
+  const dailyPreview = (Array.isArray(weather.daily) ? weather.daily : [])
+    .filter((day, index) => {
+      const chance = Number(day.precipitationChance)
+      const high = Number(day.high)
+      const low = Number(day.low)
+
+      return index < 2 || chance >= 25 || high >= 90 || low <= 20
+    })
+    .slice(0, 3)
+  const impactSentence = Number(weather.high) >= 90
+    ? 'Hot today; keep outdoor blocks short.'
+    : Number.isFinite(precipitationChance) && precipitationChance >= 50
+      ? 'Rain likely; have indoor backup.'
+      : nextLikelyRainDay
+        ? `Rain likely ${nextLikelyRainDay.label || nextLikelyRainDay.date}; have indoor backup.`
+      : 'No major weather impact.'
 
   const cancelLocationEdit = () => {
     setDraftLocation(weather.location ?? '')
@@ -41,8 +69,8 @@ export default function WeatherWidget({ weather, weatherState, onLocationChange,
   }
 
   return (
-    <GlassCard className="aspect-[1.04/1] h-auto min-h-0 rounded-[18px] border-white/12 bg-white/7 p-3.5 shadow-none sm:p-3.5">
-      <div className="grid h-full min-h-0 grid-rows-[auto_minmax(0,1fr)_auto] gap-2">
+    <GlassCard className="h-auto min-h-0 rounded-[16px] border-white/12 bg-white/7 p-3.5 shadow-none sm:p-3.5">
+      <div className="grid h-full min-h-0 grid-rows-[auto_1fr_auto] gap-3">
         <div className="flex min-w-0 items-start justify-between gap-3">
           <p className="text-[13px] font-medium leading-tight text-[color:var(--text-primary)]">
             Weather
@@ -90,21 +118,59 @@ export default function WeatherWidget({ weather, weatherState, onLocationChange,
           </div>
         </div>
 
-        <div className="flex min-h-0 items-center justify-center">
-          <div className="flex min-w-0 items-center justify-center gap-3">
-            <div className="flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-[16px] border border-white/10 bg-white/8 text-[color:var(--icon-primary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
-              {createElement(WeatherIcon, { className: 'h-8 w-8', strokeWidth: 1.75 })}
+        <div className="min-h-0">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border border-white/10 bg-white/8 text-[color:var(--icon-primary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
+              {createElement(WeatherIcon, { className: 'h-7 w-7', strokeWidth: 1.75 })}
             </div>
 
-            <div className="min-w-0">
-              <p className="text-[2.12rem] font-medium leading-none tracking-normal text-[color:var(--text-primary)]">
-                {weather.temperature}&deg;
-              </p>
-              <p className="mt-0.5 max-w-[7.5rem] truncate text-[13px] font-medium leading-tight text-[color:var(--text-primary)]">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[15px] font-semibold leading-tight text-[color:var(--text-primary)]">
                 {weather.condition}
+              </p>
+              <p className="mt-0.5 text-[22px] font-semibold leading-none text-[color:var(--text-primary)]">
+                {weather.temperature}&deg;
+                {Number.isFinite(Number(weather.feelsLike)) ? (
+                  <span className="ml-1.5 text-[12px] font-medium text-[color:var(--text-muted)]">
+                    {' '}feels {weather.feelsLike}&deg;
+                  </span>
+                ) : null}
               </p>
             </div>
           </div>
+
+          <div className="mt-3 grid grid-cols-3 gap-1.5">
+            <span className="rounded-[10px] border border-white/8 bg-white/5 px-2 py-1.5 text-[10.5px] leading-4 text-[color:var(--text-muted)]">
+              High {weather.high}&deg;
+            </span>
+            <span className="rounded-[10px] border border-white/8 bg-white/5 px-2 py-1.5 text-[10.5px] leading-4 text-[color:var(--text-muted)]">
+              Low {weather.low}&deg;
+            </span>
+            <span className="rounded-[10px] border border-white/8 bg-white/5 px-2 py-1.5 text-[10.5px] leading-4 text-[color:var(--text-muted)]">
+              {rainLabel}
+            </span>
+          </div>
+
+          {hourlyPreview.length ? (
+            <div className="mt-3 grid grid-cols-4 gap-1.5">
+              {hourlyPreview.map((hour) => (
+                <span key={hour.time} className="rounded-[10px] bg-black/10 px-2 py-1.5 text-center text-[10.5px] leading-4 text-[color:var(--text-muted)]">
+                  <span className="block text-[color:var(--text-soft)]">{hour.timeLocal || hour.time}</span>
+                  {Number.isFinite(Number(hour.temperature)) ? `${hour.temperature}\u00b0` : hour.condition}
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {dailyPreview.length ? (
+            <div className="mt-3 space-y-1 text-[11px] leading-4 text-[color:var(--text-muted)]">
+              {dailyPreview.map((day) => (
+                <p key={day.date || day.label} className="truncate">
+                  {day.label || day.date} · {Number(day.precipitationChance) >= 25 ? `${day.precipitationChance}% rain` : day.condition} · {day.high}&deg;/{day.low}&deg;
+                </p>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         <div className="min-w-0">
@@ -114,8 +180,8 @@ export default function WeatherWidget({ weather, weatherState, onLocationChange,
             </p>
           ) : null}
           <div className="flex min-w-0 items-center justify-between gap-3">
-            <p className="min-w-0 text-[13px] leading-none text-[color:var(--text-muted)]">
-              H {weather.high}&deg;&nbsp;&nbsp; L {weather.low}&deg;
+            <p className="min-w-0 truncate text-[12px] leading-none text-[color:var(--text-muted)]">
+              {impactSentence}
             </p>
 
             <div className="flex shrink-0 items-center gap-2">

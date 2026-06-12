@@ -1871,6 +1871,7 @@ function App() {
     isCached: false,
     error: '',
     fetchedAt: null,
+    cacheAgeMinutes: null,
   })
   const [todoistState, setTodoistState] = useState(() => {
     const snapshot = getCachedSourceSnapshot(sourceSnapshotCache, SOURCE_CACHE_KEYS.todoist)
@@ -3009,6 +3010,7 @@ function App() {
         isCached: snapshot.isCached,
         error: snapshot.error,
         fetchedAt: snapshot.fetchedAt,
+        cacheAgeMinutes: snapshot.cacheAgeMinutes ?? null,
       })
     }
 
@@ -3873,6 +3875,7 @@ function App() {
       isCached: snapshot.isCached,
       error: snapshot.error,
       fetchedAt: snapshot.fetchedAt,
+      cacheAgeMinutes: snapshot.cacheAgeMinutes ?? null,
     })
   }
 
@@ -3921,6 +3924,7 @@ function App() {
       isCached: snapshot.isCached,
       error: '',
       fetchedAt: snapshot.fetchedAt,
+      cacheAgeMinutes: snapshot.cacheAgeMinutes ?? null,
     })
   }
 
@@ -4061,6 +4065,7 @@ function App() {
         isCached: snapshot.isCached,
         error: snapshot.error,
         fetchedAt: snapshot.fetchedAt,
+        cacheAgeMinutes: snapshot.cacheAgeMinutes ?? null,
       })
     } else if (results.weather?.status === 'rejected') {
       setWeatherState((currentState) => ({

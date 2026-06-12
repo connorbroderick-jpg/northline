@@ -207,6 +207,16 @@ function formatExactScheduleRange(start, end) {
   return startLabel && endLabel ? `${startLabel}-${endLabel}` : startLabel || endLabel
 }
 
+function formatDiagnosticLocalDateTime(value) {
+  const date = parseDate(value)
+
+  if (!date) {
+    return ''
+  }
+
+  return `${getDateKey(date)} ${formatExactScheduleTime(date)}`
+}
+
 function normalizeSettings(settingsInput = {}) {
   const rows = Array.isArray(settingsInput)
     ? settingsInput
@@ -436,7 +446,7 @@ function normalizeEvents(calendarSnapshot = {}) {
     .map((event) => {
       const start = parseDate(event.start)
       const parsedEnd = parseDate(event.end)
-      const usedFallbackDuration = Boolean(start && !parsedEnd && !event.isAllDay)
+      const usedFallbackEnd = Boolean(start && !parsedEnd && !event.isAllDay)
       const end = parsedEnd ?? (start && !event.isAllDay
         ? new Date(start.getTime() + DEFAULTS.fallbackEventDurationMinutes * 60 * 1000)
         : null)
@@ -450,10 +460,14 @@ function normalizeEvents(calendarSnapshot = {}) {
         end: end.toISOString(),
         startLocal: formatScheduleTime(start),
         endLocal: formatScheduleTime(end),
+        startLocalDateTime: formatDiagnosticLocalDateTime(start),
+        endLocalDateTime: formatDiagnosticLocalDateTime(end),
         localRange: formatScheduleRange(start, end),
         durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
-        usedFallbackDuration,
+        usedFallbackDuration: usedFallbackEnd,
+        usedFallbackEnd,
         isAllDay: Boolean(event.isAllDay),
+        transparency: cleanText(event.transparency, 40) || '',
         location: cleanText(event.location, 100) || '',
         htmlLink: event.htmlLink || '',
         source: 'Google Calendar',
@@ -467,7 +481,7 @@ function normalizeContextEvents(calendarSnapshot = {}) {
     .map((event) => {
       const start = parseDate(event.start)
       const parsedEnd = parseDate(event.end)
-      const usedFallbackDuration = Boolean(start && !parsedEnd && !event.isAllDay)
+      const usedFallbackEnd = Boolean(start && !parsedEnd && !event.isAllDay)
       const end = parsedEnd ?? (start && !event.isAllDay
         ? new Date(start.getTime() + DEFAULTS.fallbackEventDurationMinutes * 60 * 1000)
         : null)
@@ -482,10 +496,14 @@ function normalizeContextEvents(calendarSnapshot = {}) {
         end: end.toISOString(),
         startLocal: formatExactScheduleTime(start),
         endLocal: formatExactScheduleTime(end),
+        startLocalDateTime: formatDiagnosticLocalDateTime(start),
+        endLocalDateTime: formatDiagnosticLocalDateTime(end),
         localRange: formatExactScheduleRange(start, end),
         durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
-        usedFallbackDuration,
+        usedFallbackDuration: usedFallbackEnd,
+        usedFallbackEnd,
         isAllDay: Boolean(event.isAllDay),
+        transparency: cleanText(event.transparency, 40) || '',
         location: cleanText(event.location, 100) || '',
         source: 'Google Calendar',
       }
@@ -534,16 +552,27 @@ function computeOpenBlocks({ dayStart, dayEnd, busyBlocks, now, minMinutes }) {
   let cursor = new Date(Math.max(dayStart.getTime(), now.getTime()))
 
   for (const busy of mergedBusy) {
+    if (busy.start >= dayEnd) {
+      break
+    }
+
     if (busy.end <= cursor) {
       continue
     }
+
     if (busy.start > cursor) {
-      const durationMinutes = Math.floor((busy.start.getTime() - cursor.getTime()) / 60000)
+      const gapEnd = new Date(Math.min(busy.start.getTime(), dayEnd.getTime()))
+      const durationMinutes = Math.floor((gapEnd.getTime() - cursor.getTime()) / 60000)
       if (durationMinutes >= minMinutes) {
-        openBlocks.push(normalizeBlock(cursor, busy.start, openBlocks.length))
+        openBlocks.push(normalizeBlock(cursor, gapEnd, openBlocks.length))
       }
     }
+
     cursor = new Date(Math.max(cursor.getTime(), busy.end.getTime()))
+
+    if (cursor >= dayEnd) {
+      break
+    }
   }
 
   if (dayEnd > cursor) {
@@ -565,6 +594,28 @@ function blockOverlapsBusyInterval(block, busy) {
   }
 
   return blockStart < busy.end && blockEnd > busy.start
+}
+
+function getBlockBusyOverlap(block, busyBlocks) {
+  return busyBlocks.find((busy) => blockOverlapsBusyInterval(block, busy)) ?? null
+}
+
+function rejectOverlappingBlocks(blocks, busyBlocks) {
+  const usableBlocks = []
+  let rejectedCount = 0
+
+  for (const block of blocks) {
+    if (getBlockBusyOverlap(block, busyBlocks)) {
+      rejectedCount += 1
+    } else {
+      usableBlocks.push(block)
+    }
+  }
+
+  return {
+    usableBlocks,
+    rejectedCount,
+  }
 }
 
 function normalizeBlock(start, end, index) {
@@ -1038,10 +1089,13 @@ export function buildScheduleContext({
       calendarEventsNext7DaysCount: lookaheadDays.reduce((count, day) => count + day.calendarEvents.length, 0),
       lookaheadDaysCount: lookaheadDays.length,
       openBlocksCount: openBlocks.length,
-      scheduleEventDurations: engine.todaySchedule?.scheduleDiagnostics?.events ?? [],
+      scheduleDurationDiagnostic: engine.todaySchedule?.scheduleDiagnostics ?? null,
+      scheduleEventDurations: engine.todaySchedule?.scheduleDiagnostics?.normalizedCalendarEvents ?? [],
+      busyIntervalsBeforeMerge: engine.todaySchedule?.scheduleDiagnostics?.busyIntervalsBeforeMerge ?? [],
       busyIntervalsAfterMerge: engine.todaySchedule?.scheduleDiagnostics?.busyIntervalsAfterMerge ?? [],
       generatedUsableBlocks: engine.todaySchedule?.scheduleDiagnostics?.generatedUsableBlocks ?? [],
-      blocksExcludedBecauseOverlapEvent: engine.todaySchedule?.scheduleDiagnostics?.blocksExcludedBecauseOverlapEvent ?? 0,
+      blocksRejectedForOverlap: engine.todaySchedule?.scheduleDiagnostics?.blocksRejectedForOverlap ?? 0,
+      blocksExcludedBecauseOverlapEvent: engine.todaySchedule?.scheduleDiagnostics?.blocksRejectedForOverlap ?? 0,
       assignmentsIncludedCount: assignments.filter((item) => item.daysUntilDue !== null && item.daysUntilDue <= 7).length,
       examsIncludedCount: exams.filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 7).length,
       todoistDueTodayCount: todoistTasks.filter((item) => item.isDueToday).length,
@@ -1071,13 +1125,25 @@ export function buildScheduleEngine({
   }
 
   const events = normalizeEvents(calendarSnapshot)
-  const fixedCalendarEvents = events.filter((event) => isSameLocalDay(event.start, now)).sort((left, right) => parseDate(left.start) - parseDate(right.start))
+  const fixedCalendarEvents = events
+    .filter((event) => {
+      const start = parseDate(event.start)
+      const end = parseDate(event.end)
+
+      return start && end && start < sleepTime && end > wakeTime && isSameLocalDay(event.start, now)
+    })
+    .sort((left, right) => parseDate(left.start) - parseDate(right.start))
   const mealWindows = getMealWindows(today, settings)
   const travelWarnings = buildTravelWarnings(fixedCalendarEvents)
-  const busyBlocks = fixedCalendarEvents
-    .filter((event) => !event.isAllDay)
-    .map((event) => ({ start: parseDate(event.start), end: parseDate(event.end) }))
+  const busyBlocks = events
+    .filter((event) => !event.isAllDay && event.transparency !== 'transparent')
+    .map((event) => ({
+      title: event.title,
+      start: parseDate(event.start),
+      end: parseDate(event.end),
+    }))
     .filter((block) => block.start && block.end)
+    .filter((block) => block.start < sleepTime && block.end > wakeTime)
   const mergedBusyBlocks = mergeBusyBlocks(busyBlocks)
   const openBlocks = computeOpenBlocks({
     dayStart: wakeTime,
@@ -1087,7 +1153,7 @@ export function buildScheduleEngine({
     minMinutes: settings.minimumUsefulWorkBlock,
   })
   const blocksExcludedBecauseOverlapEvent = openBlocks
-    .filter((block) => mergedBusyBlocks.some((busy) => blockOverlapsBusyInterval(block, busy)))
+    .filter((block) => getBlockBusyOverlap(block, mergedBusyBlocks))
     .length
   const mealProtectedOpenBlocks = splitBlocksAroundMeals(openBlocks, mealWindows, settings.minimumUsefulWorkBlock)
   const assignments = normalizeAssignments(sheetsTabs, now)
@@ -1108,7 +1174,7 @@ export function buildScheduleEngine({
   })
   const todayLookahead = lookAheadSchedule.days[0] ?? { workloadLevel: 'normal' }
   const workoutStatus = getWorkoutStatus(whoopSnapshot, now)
-  const candidateWorkBlocks = buildCandidateBlocks({
+  const rawCandidateWorkBlocks = buildCandidateBlocks({
     openBlocks: mealProtectedOpenBlocks,
     mealWindows,
     travelWarnings,
@@ -1117,8 +1183,10 @@ export function buildScheduleEngine({
     settings,
     type: 'work',
   })
+  const candidateWorkBlockValidation = rejectOverlappingBlocks(rawCandidateWorkBlocks, mergedBusyBlocks)
+  const candidateWorkBlocks = candidateWorkBlockValidation.usableBlocks
   const workoutAllowed = !workoutStatus.workoutLoggedToday && todayLookahead.workloadLevel !== 'heavy'
-  const candidateWorkoutBlocks = workoutAllowed
+  const rawCandidateWorkoutBlocks = workoutAllowed
     ? buildCandidateBlocks({
         openBlocks: mealProtectedOpenBlocks.filter((block) => block.durationMinutes >= 30),
         mealWindows,
@@ -1129,6 +1197,7 @@ export function buildScheduleEngine({
         type: 'workout',
       }).slice(0, 3)
     : []
+  const candidateWorkoutBlocks = rejectOverlappingBlocks(rawCandidateWorkoutBlocks, mergedBusyBlocks).usableBlocks
 
   const deadlinesTodayTomorrow = [
     ...assignments
@@ -1177,20 +1246,48 @@ export function buildScheduleEngine({
       workoutStatus,
       workloadLevel: todayLookahead.workloadLevel,
       scheduleDiagnostics: {
+        localToday: getDateKey(today),
         todayLocalDate: getDateKey(today),
+        currentLocalTime: formatDiagnosticLocalDateTime(now),
+        sleepCutoffLocal: formatDiagnosticLocalDateTime(sleepTime),
+        rawCalendarEventsCount: Array.isArray(calendarSnapshot.events) ? calendarSnapshot.events.length : 0,
+        normalizedCalendarEvents: fixedCalendarEvents.map((event) => ({
+          title: event.title,
+          startLocal: event.startLocalDateTime,
+          endLocal: event.endLocalDateTime,
+          durationMinutes: event.durationMinutes,
+          usedFallbackEnd: Boolean(event.usedFallbackEnd),
+        })),
         events: fixedCalendarEvents.map((event) => ({
           title: event.title,
-          startLocal: event.startLocal,
-          endLocal: event.endLocal,
+          startLocal: event.startLocalDateTime,
+          endLocal: event.endLocalDateTime,
           durationMinutes: event.durationMinutes,
-          usedFallbackDuration: Boolean(event.usedFallbackDuration),
+          usedFallbackEnd: Boolean(event.usedFallbackEnd),
         })),
+        busyIntervalsBeforeMerge: busyBlocks.map(formatBusyInterval),
         busyIntervalsAfterMerge: mergedBusyBlocks.map(formatBusyInterval),
-        generatedUsableBlocks: openBlocks.map((block) => ({
+        generatedUsableBlocks: candidateWorkBlocks.map((block) => ({
+          startLocal: formatDiagnosticLocalDateTime(block.start),
+          endLocal: formatDiagnosticLocalDateTime(block.end),
           localRange: block.localRange,
           durationMinutes: block.durationMinutes,
+          overlapsBusyInterval: Boolean(getBlockBusyOverlap(block, mergedBusyBlocks)),
         })),
-        blocksExcludedBecauseOverlapEvent,
+        blocksRejectedForOverlap: blocksExcludedBecauseOverlapEvent + candidateWorkBlockValidation.rejectedCount,
+        blocksExcludedBecauseOverlapEvent: blocksExcludedBecauseOverlapEvent + candidateWorkBlockValidation.rejectedCount,
+        focusBlockSelected: candidateWorkBlocks[0]
+          ? {
+              startLocal: formatDiagnosticLocalDateTime(candidateWorkBlocks[0].start),
+              endLocal: formatDiagnosticLocalDateTime(candidateWorkBlocks[0].end),
+              durationMinutes: candidateWorkBlocks[0].durationMinutes,
+              localRange: candidateWorkBlocks[0].localRange,
+            }
+          : null,
+        scheduleSummaryText: [
+          `${fixedCalendarEvents.filter((event) => !event.isAllDay).length} timed event${fixedCalendarEvents.filter((event) => !event.isAllDay).length === 1 ? '' : 's'}`,
+          `${candidateWorkBlocks.length} usable block${candidateWorkBlocks.length === 1 ? '' : 's'}`,
+        ].join(' - '),
       },
       sourceFreshness: {
         calendar: calendarSnapshot.syncedAt ?? null,

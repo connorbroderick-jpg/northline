@@ -6,6 +6,7 @@ const MIN_FREE_BLOCK_MINUTES = 30
 const LOOKAHEAD_DAYS = 7
 const WAKING_DAY_START_HOUR = 7
 const WAKING_DAY_END_HOUR = 23
+const FALLBACK_EVENT_DURATION_MINUTES = 60
 
 function startOfLocalDay(date = new Date()) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate())
@@ -132,12 +133,28 @@ function normalizeFreeBlock(start, end, index) {
   }
 }
 
+function getEventBusyEnd(event, start) {
+  const end = parseCalendarDateTime(event.end)
+
+  if (end) {
+    return {
+      end,
+      usedFallbackEnd: false,
+    }
+  }
+
+  return {
+    end: new Date(start.getTime() + FALLBACK_EVENT_DURATION_MINUTES * 60 * 1000),
+    usedFallbackEnd: true,
+  }
+}
+
 function computeFreeBlocks(events, now = new Date()) {
   const todayStart = startOfLocalDay(now)
   const { start: wakingStart, end: wakingEnd } = getWakingWindow(todayStart)
   const busyBlocks = events
     .filter((event) => {
-      if (!event.start || !event.end || event.transparency === 'transparent') {
+      if (!event.start || event.transparency === 'transparent') {
         return false
       }
 
@@ -147,10 +164,19 @@ function computeFreeBlocks(events, now = new Date()) {
 
       return event.transparency === 'opaque'
     })
-    .map((event) => ({
-      start: new Date(event.start),
-      end: new Date(event.end),
-    }))
+    .map((event) => {
+      const start = parseCalendarDateTime(event.start)
+      const { end, usedFallbackEnd } = start
+        ? getEventBusyEnd(event, start)
+        : { end: null, usedFallbackEnd: false }
+
+      return {
+        start,
+        end,
+        usedFallbackEnd,
+      }
+    })
+    .filter((block) => block.start && block.end)
     .filter((block) => block.end > wakingStart && block.start < wakingEnd)
     .map((block) => ({
       start: new Date(Math.max(block.start.getTime(), wakingStart.getTime())),

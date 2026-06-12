@@ -869,6 +869,16 @@ function roundOptional(value) {
   return Number.isFinite(numericValue) ? Math.round(numericValue) : null
 }
 
+function getDiagnosticRainLabel(precipitationChance) {
+  const chance = Number(precipitationChance)
+
+  if (!Number.isFinite(chance) || chance < 25) {
+    return ''
+  }
+
+  return chance >= 50 ? 'Rain likely' : 'Rain possible'
+}
+
 function getPrecipitationType({ condition, rain, showers, snowfall, precipitation }) {
   const searchText = String(condition ?? '').toLowerCase()
 
@@ -903,11 +913,12 @@ function getForecastFlags(entry = {}) {
   const precipitationLikely = Number.isFinite(precipitationChance) && precipitationChance >= 50
   const snowOrIce = /snow|ice|freezing/.test(`${condition} ${precipitationType}`)
   const storm = /thunder|storm/.test(`${condition} ${precipitationType}`)
-  const rain = /rain|drizzle|shower|precip/.test(`${condition} ${precipitationType}`)
   const highWind = Number.isFinite(windSpeed) && windSpeed >= 20
 
-  if (precipitationLikely && rain) {
+  if (precipitationLikely) {
     flags.add('rain_likely')
+  } else if (Number.isFinite(precipitationChance) && precipitationChance >= 25) {
+    flags.add('rain_possible')
   }
 
   if (snowOrIce) {
@@ -926,7 +937,7 @@ function getForecastFlags(entry = {}) {
     flags.add('very_cold')
   }
 
-  if (storm || highWind || snowOrIce || (precipitationLikely && rain)) {
+  if (storm || highWind || snowOrIce || precipitationLikely) {
     flags.add('travel_caution')
   }
 
@@ -1004,13 +1015,15 @@ export async function getWeatherSnapshotForDiagnostic(locationName = '') {
   url.searchParams.set('longitude', String(location.longitude))
   url.searchParams.set(
     'current',
-    'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m',
+    'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,cloud_cover',
   )
   url.searchParams.set(
     'hourly',
     [
       'temperature_2m',
       'apparent_temperature',
+      'relative_humidity_2m',
+      'cloud_cover',
       'precipitation_probability',
       'precipitation',
       'rain',
@@ -1073,6 +1086,8 @@ export async function getWeatherSnapshotForDiagnostic(locationName = '') {
         condition,
         temperature: roundOptional(hourly.temperature_2m?.[index]),
         precipitationChance: roundOptional(hourly.precipitation_probability?.[index]),
+        precipitationProbabilityRaw: hourly.precipitation_probability?.[index] ?? null,
+        precipitationAmountRaw: hourly.precipitation?.[index] ?? null,
         precipitationType: getPrecipitationType({
           condition,
           rain: hourly.rain?.[index],
@@ -1081,6 +1096,8 @@ export async function getWeatherSnapshotForDiagnostic(locationName = '') {
           precipitation: hourly.precipitation?.[index],
         }),
         wind: roundOptional(hourly.wind_speed_10m?.[index]),
+        humidity: roundOptional(hourly.relative_humidity_2m?.[index]),
+        cloudCover: roundOptional(hourly.cloud_cover?.[index]),
       }
     })
   const dailySamples = (Array.isArray(daily.time) ? daily.time : [])
@@ -1099,12 +1116,16 @@ export async function getWeatherSnapshotForDiagnostic(locationName = '') {
         high: roundOptional(daily.temperature_2m_max?.[index]),
         low: roundOptional(daily.temperature_2m_min?.[index]),
         precipitationChance: roundOptional(daily.precipitation_probability_max?.[index]),
+        precipitationProbabilityRaw: daily.precipitation_probability_max?.[index] ?? null,
+        precipitationAmountRaw: daily.precipitation_sum?.[index] ?? null,
         precipitationType,
         wind: roundOptional(daily.wind_speed_10m_max?.[index]),
       }
 
       return {
         ...day,
+        displayedPrecipProbability: day.precipitationChance,
+        displayedRainLabel: getDiagnosticRainLabel(day.precipitationChance),
         notableFlags: getForecastFlags(day),
       }
     })
@@ -1118,6 +1139,7 @@ export async function getWeatherSnapshotForDiagnostic(locationName = '') {
     precipitationChance: hourlySamples[0]?.precipitationChance ?? null,
     wind: roundOptional(current.wind_speed_10m),
     humidity: roundOptional(current.relative_humidity_2m),
+    cloudCover: roundOptional(current.cloud_cover),
   }
   const impacts = {
     today: mergeImpactFlags([currentSnapshot, ...hourlySamples.slice(0, 12), dailySamples[0]].filter(Boolean)),
@@ -1133,6 +1155,48 @@ export async function getWeatherSnapshotForDiagnostic(locationName = '') {
     hourly: hourlySamples,
     daily: dailySamples,
     impacts,
+    diagnostics: {
+      provider: 'Open-Meteo',
+      source: 'open-meteo',
+      snapshotGeneratedAt: new Date().toISOString(),
+      cacheHit: false,
+      cacheAgeMinutes: 0,
+      currentLocalTime: new Date().toLocaleString(),
+      currentCondition,
+      currentTemp: currentSnapshot.temperature,
+      hourlySampleFirst12: hourlySamples.slice(0, 12).map((entry) => ({
+        localTime: entry.localTime ?? '',
+        temp: entry.temperature ?? null,
+        condition: entry.condition ?? '',
+        precipitationProbabilityRaw: entry.precipitationProbabilityRaw ?? null,
+        precipitationAmountRaw: entry.precipitationAmountRaw ?? null,
+        humidity: entry.humidity ?? null,
+        cloudCover: entry.cloudCover ?? null,
+      })),
+      dailySampleNext7: dailySamples.slice(0, 7).map((entry) => ({
+        localDate: entry.date ?? '',
+        high: entry.high ?? null,
+        low: entry.low ?? null,
+        condition: entry.condition ?? '',
+        precipitationProbabilityRaw: entry.precipitationProbabilityRaw ?? null,
+        precipitationAmountRaw: entry.precipitationAmountRaw ?? null,
+        displayedPrecipProbability: entry.displayedPrecipProbability ?? null,
+        displayedRainLabel: entry.displayedRainLabel ?? '',
+        reasonIncludedAsNotable: Array.isArray(entry.notableFlags) ? entry.notableFlags.join(', ') : '',
+      })),
+      fieldMapping: {
+        precipitationProbability: {
+          hourly: 'hourly.precipitation_probability',
+          daily: 'daily.precipitation_probability_max',
+        },
+        precipitationAmount: {
+          hourly: 'hourly.precipitation',
+          daily: 'daily.precipitation_sum',
+        },
+        condition: 'weather_code',
+      },
+      staleWeatherWarning: false,
+    },
     usedFallbackLocation: location.usedFallbackLocation,
   }
 }
@@ -1221,6 +1285,49 @@ function buildWeatherDiagnostic(result, warnings) {
       precipitationChance: entry.precipitationChance ?? null,
       notableFlags: Array.isArray(entry.notableFlags) ? sanitizeList(entry.notableFlags, 8, 80) : [],
     })),
+    weatherProbabilityDiagnostic: snapshot.diagnostics ?? {
+      provider: 'Open-Meteo',
+      source: 'open-meteo',
+      location: snapshot.location ?? null,
+      snapshotGeneratedAt: snapshot.updatedAt ?? null,
+      cacheHit: false,
+      cacheAgeMinutes: 0,
+      currentLocalTime: new Date().toLocaleString(),
+      currentCondition: snapshot.current?.condition ?? null,
+      currentTemp: snapshot.current?.temperature ?? null,
+      hourlySampleFirst12: hourly.slice(0, 12).map((entry) => ({
+        localTime: entry.localTime ?? null,
+        temp: entry.temperature ?? null,
+        condition: sanitizeText(entry.condition, 80),
+        precipitationProbabilityRaw: entry.precipitationProbabilityRaw ?? entry.precipitationChance ?? null,
+        precipitationAmountRaw: entry.precipitationAmountRaw ?? null,
+        humidity: entry.humidity ?? null,
+        cloudCover: entry.cloudCover ?? null,
+      })),
+      dailySampleNext7: daily.slice(0, 7).map((entry) => ({
+        localDate: entry.date ?? null,
+        high: entry.high ?? null,
+        low: entry.low ?? null,
+        condition: sanitizeText(entry.condition, 80),
+        precipitationProbabilityRaw: entry.precipitationProbabilityRaw ?? entry.precipitationChance ?? null,
+        precipitationAmountRaw: entry.precipitationAmountRaw ?? null,
+        displayedPrecipProbability: entry.displayedPrecipProbability ?? entry.precipitationChance ?? null,
+        displayedRainLabel: entry.displayedRainLabel ?? getDiagnosticRainLabel(entry.precipitationChance),
+        reasonIncludedAsNotable: Array.isArray(entry.notableFlags) ? sanitizeList(entry.notableFlags, 8, 80).join(', ') : '',
+      })),
+      fieldMapping: {
+        precipitationProbability: {
+          hourly: 'hourly.precipitation_probability',
+          daily: 'daily.precipitation_probability_max',
+        },
+        precipitationAmount: {
+          hourly: 'hourly.precipitation',
+          daily: 'daily.precipitation_sum',
+        },
+        condition: 'weather_code',
+      },
+      staleWeatherWarning: false,
+    },
     message: sanitizeText(result.error || snapshot.message || '', 220),
   }
 }
