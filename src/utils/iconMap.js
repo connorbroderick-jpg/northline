@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Bell,
+  BookOpen,
   Bot,
+  BriefcaseBusiness,
   Brain,
   CalendarDays,
   CheckCircle2,
@@ -122,9 +124,54 @@ export const suggestionCategoryIconMap = {
   Skills: Code2,
   Task: CheckCircle2,
   Todoist: CheckCircle2,
+  Topic: BookOpen,
   Urgent: AlertTriangle,
   Weather: CloudSun,
   'Weekly Forecast': CalendarDays,
+}
+
+export const suggestionCardTypeIconMap = {
+  admin: ClipboardList,
+  application: BriefcaseBusiness,
+  assignment: ClipboardList,
+  brown_event: Landmark,
+  dining: Utensils,
+  event: Landmark,
+  exam: GraduationCap,
+  exam_conflict: AlertTriangle,
+  focus_block: Timer,
+  health: HeartPulse,
+  lookahead: CalendarDays,
+  lookahead_schedule: CalendarDays,
+  project: FolderKanban,
+  schedule: Timer,
+  task: CheckCircle2,
+  today_schedule: CalendarDays,
+  topic: BookOpen,
+  travel_conflict: AlertTriangle,
+  weather: CloudSun,
+}
+
+export const suggestionCardTypeIconNameMap = {
+  admin: 'ClipboardList',
+  application: 'BriefcaseBusiness',
+  assignment: 'ClipboardList',
+  brown_event: 'Landmark',
+  dining: 'Utensils',
+  event: 'Landmark',
+  exam: 'GraduationCap',
+  exam_conflict: 'AlertTriangle',
+  focus_block: 'Timer',
+  health: 'HeartPulse',
+  lookahead: 'CalendarDays',
+  lookahead_schedule: 'CalendarDays',
+  project: 'FolderKanban',
+  schedule: 'Timer',
+  task: 'CheckCircle2',
+  today_schedule: 'CalendarDays',
+  topic: 'BookOpen',
+  travel_conflict: 'AlertTriangle',
+  weather: 'CloudSun',
 }
 
 export const suggestionDecisionIconMap = {
@@ -188,11 +235,15 @@ export const focusMetaIconMap = {
   weekly: CalendarDays,
 }
 
-export function getSuggestionIcon(suggestion) {
-  if (suggestion.isUserGenerated || suggestion.source === 'Prompt') {
-    return suggestionCategoryIconMap.Prompt
-  }
+function normalizeIconKey(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
 
+export function getSuggestionIcon(suggestion) {
+  const cardType = normalizeIconKey(suggestion.cardType)
   const category = String(suggestion.category ?? '')
   const source = String(suggestion.source ?? '').toLowerCase()
   const metadataGroup = String(suggestion.sourceMetadata?.groupName ?? '')
@@ -209,6 +260,18 @@ export function getSuggestionIcon(suggestion) {
 
   if (searchText.includes('sync failed') || searchText.includes('failed to load') || category === 'Data') {
     return AlertTriangle
+  }
+
+  if (cardType === 'task' && /\bwaiting|blocked|on hold\b/i.test(searchText)) {
+    return Hourglass
+  }
+
+  if (suggestionCardTypeIconMap[cardType]) {
+    return suggestionCardTypeIconMap[cardType]
+  }
+
+  if (suggestion.isUserGenerated || suggestion.source === 'Prompt') {
+    return suggestionCategoryIconMap.Prompt
   }
 
   if (category === 'Health' || source.includes('whoop')) {
@@ -247,8 +310,12 @@ export function getSuggestionIcon(suggestion) {
     return Timer
   }
 
-  if (metadataGroup === 'Admin' || category === 'Admin' || category === 'Application') {
+  if (metadataGroup === 'Admin' || category === 'Admin') {
     return ClipboardList
+  }
+
+  if (category === 'Application') {
+    return BriefcaseBusiness
   }
 
   if (suggestion.decisionLabel) {
@@ -262,6 +329,70 @@ export function getSuggestionIcon(suggestion) {
   }
 
   return suggestionCategoryIconMap[suggestion.category] ?? commonIconMap.details
+}
+
+export function getSuggestionIconDiagnostic(suggestion) {
+  const cardType = normalizeIconKey(suggestion?.cardType)
+  const category = String(suggestion?.category ?? '')
+  const source = String(suggestion?.source ?? '').toLowerCase()
+  const metadataGroup = String(suggestion?.sourceMetadata?.groupName ?? '')
+  const searchText = [
+    suggestion?.category,
+    suggestion?.title,
+    suggestion?.summary,
+    suggestion?.short,
+    suggestion?.sourceMetadata?.groupName,
+  ].filter(Boolean).join(' ').toLowerCase()
+
+  if (searchText.includes('sync failed') || searchText.includes('failed to load') || category === 'Data') {
+    return { resolvedIconName: 'AlertTriangle', usedFallbackIcon: false }
+  }
+
+  if (cardType === 'task' && /\bwaiting|blocked|on hold\b/i.test(searchText)) {
+    return { resolvedIconName: 'Hourglass', usedFallbackIcon: false }
+  }
+
+  if (suggestionCardTypeIconNameMap[cardType]) {
+    return { resolvedIconName: suggestionCardTypeIconNameMap[cardType], usedFallbackIcon: false }
+  }
+
+  if (suggestion?.isUserGenerated || suggestion?.source === 'Prompt') {
+    return { resolvedIconName: 'MessageSquareText', usedFallbackIcon: false }
+  }
+
+  if (category === 'Health' || source.includes('whoop')) {
+    return { resolvedIconName: searchText.includes('workout') ? 'Dumbbell' : 'HeartPulse', usedFallbackIcon: false }
+  }
+
+  if (metadataGroup === 'Dining' || category === 'Food' || category === 'Dining' || source.includes('dining')) {
+    return { resolvedIconName: 'Utensils', usedFallbackIcon: false }
+  }
+
+  if (metadataGroup === 'Weather' || category === 'Weather' || source.includes('weather')) {
+    return { resolvedIconName: 'WeatherConditionIcon', usedFallbackIcon: false }
+  }
+
+  if (metadataGroup === 'Events' || category === 'Campus' || category === 'Event' || source.includes('event')) {
+    return { resolvedIconName: 'Landmark', usedFallbackIcon: false }
+  }
+
+  if (metadataGroup === 'Tasks' || category === 'Todoist' || category === 'Task' || source.includes('todoist')) {
+    return { resolvedIconName: 'CheckCircle2', usedFallbackIcon: false }
+  }
+
+  if (metadataGroup === 'Admin' || category === 'Admin') {
+    return { resolvedIconName: 'ClipboardList', usedFallbackIcon: false }
+  }
+
+  if (category === 'Application') {
+    return { resolvedIconName: 'BriefcaseBusiness', usedFallbackIcon: false }
+  }
+
+  if (suggestionCategoryIconMap[category]) {
+    return { resolvedIconName: category, usedFallbackIcon: false }
+  }
+
+  return { resolvedIconName: 'ArrowUpRight', usedFallbackIcon: true }
 }
 
 export function getDataSourceIcon(name) {

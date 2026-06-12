@@ -5,6 +5,7 @@ const DEFAULTS = {
   minimumUsefulWorkBlock: 30,
   idealDeepWorkBlock: 90,
   dailyFocusGoalMinutes: 90,
+  fallbackEventDurationMinutes: 60,
   preferredWorkoutTime: '',
   lunchWindow: { label: 'Lunch window', start: '11:30 AM', end: '1:30 PM', meal: 'lunch' },
   dinnerWindow: { label: 'Dinner window', start: '5:30 PM', end: '7:30 PM', meal: 'dinner' },
@@ -434,7 +435,11 @@ function normalizeEvents(calendarSnapshot = {}) {
   return (Array.isArray(calendarSnapshot.events) ? calendarSnapshot.events : [])
     .map((event) => {
       const start = parseDate(event.start)
-      const end = parseDate(event.end)
+      const parsedEnd = parseDate(event.end)
+      const usedFallbackDuration = Boolean(start && !parsedEnd && !event.isAllDay)
+      const end = parsedEnd ?? (start && !event.isAllDay
+        ? new Date(start.getTime() + DEFAULTS.fallbackEventDurationMinutes * 60 * 1000)
+        : null)
       if (!start || !end) {
         return null
       }
@@ -447,6 +452,7 @@ function normalizeEvents(calendarSnapshot = {}) {
         endLocal: formatScheduleTime(end),
         localRange: formatScheduleRange(start, end),
         durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
+        usedFallbackDuration,
         isAllDay: Boolean(event.isAllDay),
         location: cleanText(event.location, 100) || '',
         htmlLink: event.htmlLink || '',
@@ -460,7 +466,11 @@ function normalizeContextEvents(calendarSnapshot = {}) {
   return (Array.isArray(calendarSnapshot.events) ? calendarSnapshot.events : [])
     .map((event) => {
       const start = parseDate(event.start)
-      const end = parseDate(event.end)
+      const parsedEnd = parseDate(event.end)
+      const usedFallbackDuration = Boolean(start && !parsedEnd && !event.isAllDay)
+      const end = parsedEnd ?? (start && !event.isAllDay
+        ? new Date(start.getTime() + DEFAULTS.fallbackEventDurationMinutes * 60 * 1000)
+        : null)
       if (!start || !end) {
         return null
       }
@@ -474,6 +484,7 @@ function normalizeContextEvents(calendarSnapshot = {}) {
         endLocal: formatExactScheduleTime(end),
         localRange: formatExactScheduleRange(start, end),
         durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
+        usedFallbackDuration,
         isAllDay: Boolean(event.isAllDay),
         location: cleanText(event.location, 100) || '',
         source: 'Google Calendar',
@@ -506,6 +517,17 @@ function mergeBusyBlocks(blocks) {
   return merged
 }
 
+function formatBusyInterval(block) {
+  return {
+    start: block.start.toISOString(),
+    end: block.end.toISOString(),
+    startLocal: formatScheduleTime(block.start),
+    endLocal: formatScheduleTime(block.end),
+    localRange: formatScheduleRange(block.start, block.end),
+    durationMinutes: Math.max(0, Math.round((block.end.getTime() - block.start.getTime()) / 60000)),
+  }
+}
+
 function computeOpenBlocks({ dayStart, dayEnd, busyBlocks, now, minMinutes }) {
   const openBlocks = []
   const mergedBusy = mergeBusyBlocks(busyBlocks)
@@ -532,6 +554,17 @@ function computeOpenBlocks({ dayStart, dayEnd, busyBlocks, now, minMinutes }) {
   }
 
   return openBlocks
+}
+
+function blockOverlapsBusyInterval(block, busy) {
+  const blockStart = parseDate(block.start)
+  const blockEnd = parseDate(block.end)
+
+  if (!blockStart || !blockEnd) {
+    return false
+  }
+
+  return blockStart < busy.end && blockEnd > busy.start
 }
 
 function normalizeBlock(start, end, index) {
@@ -1005,6 +1038,10 @@ export function buildScheduleContext({
       calendarEventsNext7DaysCount: lookaheadDays.reduce((count, day) => count + day.calendarEvents.length, 0),
       lookaheadDaysCount: lookaheadDays.length,
       openBlocksCount: openBlocks.length,
+      scheduleEventDurations: engine.todaySchedule?.scheduleDiagnostics?.events ?? [],
+      busyIntervalsAfterMerge: engine.todaySchedule?.scheduleDiagnostics?.busyIntervalsAfterMerge ?? [],
+      generatedUsableBlocks: engine.todaySchedule?.scheduleDiagnostics?.generatedUsableBlocks ?? [],
+      blocksExcludedBecauseOverlapEvent: engine.todaySchedule?.scheduleDiagnostics?.blocksExcludedBecauseOverlapEvent ?? 0,
       assignmentsIncludedCount: assignments.filter((item) => item.daysUntilDue !== null && item.daysUntilDue <= 7).length,
       examsIncludedCount: exams.filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 7).length,
       todoistDueTodayCount: todoistTasks.filter((item) => item.isDueToday).length,
@@ -1041,6 +1078,7 @@ export function buildScheduleEngine({
     .filter((event) => !event.isAllDay)
     .map((event) => ({ start: parseDate(event.start), end: parseDate(event.end) }))
     .filter((block) => block.start && block.end)
+  const mergedBusyBlocks = mergeBusyBlocks(busyBlocks)
   const openBlocks = computeOpenBlocks({
     dayStart: wakeTime,
     dayEnd: sleepTime,
@@ -1048,6 +1086,9 @@ export function buildScheduleEngine({
     now,
     minMinutes: settings.minimumUsefulWorkBlock,
   })
+  const blocksExcludedBecauseOverlapEvent = openBlocks
+    .filter((block) => mergedBusyBlocks.some((busy) => blockOverlapsBusyInterval(block, busy)))
+    .length
   const mealProtectedOpenBlocks = splitBlocksAroundMeals(openBlocks, mealWindows, settings.minimumUsefulWorkBlock)
   const assignments = normalizeAssignments(sheetsTabs, now)
   const exams = normalizeExams(sheetsTabs, now)
@@ -1135,6 +1176,22 @@ export function buildScheduleEngine({
       travelWarnings,
       workoutStatus,
       workloadLevel: todayLookahead.workloadLevel,
+      scheduleDiagnostics: {
+        todayLocalDate: getDateKey(today),
+        events: fixedCalendarEvents.map((event) => ({
+          title: event.title,
+          startLocal: event.startLocal,
+          endLocal: event.endLocal,
+          durationMinutes: event.durationMinutes,
+          usedFallbackDuration: Boolean(event.usedFallbackDuration),
+        })),
+        busyIntervalsAfterMerge: mergedBusyBlocks.map(formatBusyInterval),
+        generatedUsableBlocks: openBlocks.map((block) => ({
+          localRange: block.localRange,
+          durationMinutes: block.durationMinutes,
+        })),
+        blocksExcludedBecauseOverlapEvent,
+      },
       sourceFreshness: {
         calendar: calendarSnapshot.syncedAt ?? null,
         sheets: sheetsTabs.syncedAt ?? null,

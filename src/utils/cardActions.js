@@ -546,6 +546,10 @@ export function canStartFocusFromCard(card) {
       /\b(today'?s focus|selected for current block|current main project)\b/i.test(searchText),
   )
 
+  if (cardType === 'focus_block') {
+    return true
+  }
+
   if (
     ['today_schedule', 'lookahead_schedule', 'weather', 'dining', 'health', 'brown_event', 'event'].includes(cardType) ||
     category === 'food' ||
@@ -571,10 +575,6 @@ export function canStartFocusFromCard(card) {
     return false
   }
 
-  if (cardType === 'focus_block') {
-    return true
-  }
-
   if (cardType === 'assignment') {
     return daysUntilDue !== null && daysUntilDue <= 1
   }
@@ -597,7 +597,11 @@ export function canStartFocusFromCard(card) {
   }
 
   if (cardType === 'topic') {
-    return false
+    return Boolean(
+      card?.sourcePayload?.actionableTopic ||
+        card?.sourcePayload?.linkedToUpcomingExam ||
+        (daysUntilDue !== null && daysUntilDue <= 3),
+    )
   }
 
   if (source.includes('todoist')) {

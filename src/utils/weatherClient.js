@@ -109,6 +109,42 @@ function roundOptional(value) {
   return isFiniteNumber(value) ? Math.round(Number(value)) : undefined
 }
 
+function parseWeatherLocalDate(value) {
+  if (!value) {
+    return null
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value
+  }
+
+  const text = String(value).trim()
+  const localDateTime = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{1,2}):(\d{2})(?::(\d{2}))?$/)
+
+  if (localDateTime) {
+    const date = new Date(
+      Number(localDateTime[1]),
+      Number(localDateTime[2]) - 1,
+      Number(localDateTime[3]),
+      Number(localDateTime[4]),
+      Number(localDateTime[5]),
+      Number(localDateTime[6] ?? 0),
+    )
+
+    return Number.isNaN(date.getTime()) ? null : date
+  }
+
+  const dateOnly = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/)
+
+  if (dateOnly) {
+    const date = new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+    return Number.isNaN(date.getTime()) ? null : date
+  }
+
+  const date = new Date(text)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
 function withDefined(values) {
   return Object.entries(values).reduce((result, [key, value]) => {
     if (value !== undefined && value !== null && value !== '') {
@@ -148,9 +184,9 @@ function formatLocalHour(value) {
   }
 
   const normalizedValue = String(value).includes('T') ? value : `${value}T00:00`
-  const date = new Date(normalizedValue)
+  const date = parseWeatherLocalDate(normalizedValue)
 
-  if (Number.isNaN(date.getTime())) {
+  if (!date || Number.isNaN(date.getTime())) {
     return ''
   }
 
@@ -160,9 +196,9 @@ function formatLocalHour(value) {
 }
 
 function formatLocalDateLabel(value, index) {
-  const date = new Date(`${value}T00:00`)
+  const date = parseWeatherLocalDate(`${value}T00:00`)
 
-  if (Number.isNaN(date.getTime())) {
+  if (!date || Number.isNaN(date.getTime())) {
     return value || ''
   }
 
@@ -487,10 +523,10 @@ async function fetchWeatherForLocation(location) {
   }
 
   const weatherCodeInfo = getWeatherCodeInfo(current.weather_code)
-  const currentTime = current.time ? new Date(current.time).getTime() : Date.now()
+  const currentTime = current.time ? parseWeatherLocalDate(current.time)?.getTime() : Date.now()
   const hourlyTimes = Array.isArray(hourly?.time) ? hourly.time : []
   const nextHourlyStartIndex = hourlyTimes.findIndex((time) => {
-    const parsedTime = new Date(time).getTime()
+    const parsedTime = parseWeatherLocalDate(time)?.getTime()
 
     return Number.isFinite(parsedTime) && parsedTime >= currentTime
   })

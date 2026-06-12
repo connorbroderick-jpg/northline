@@ -1,6 +1,6 @@
 import { Component, createElement, useEffect, useRef, useState } from 'react'
 import GlassCard from './GlassCard.jsx'
-import { commonIconMap, getSuggestionIcon } from '../utils/iconMap.js'
+import { commonIconMap, getSuggestionIcon, getSuggestionIconDiagnostic } from '../utils/iconMap.js'
 import { normalizeSuggestionCard } from '../utils/suggestionCard.js'
 import {
   canStartFocusFromCard,
@@ -27,6 +27,7 @@ let lastNotificationRoutingDiagnosticsKey = ''
 let lastRenderedNotificationsDiagnosticKey = ''
 let lastUiCardPolishDiagnosticKey = ''
 let lastNonAiCardBugfixDiagnosticKey = ''
+let lastNonAiPolishDiagnosticKey = ''
 
 const routedCardSectionKeys = {
   Active: 'active',
@@ -280,6 +281,7 @@ const allowedCategories = new Set([
   'Data',
   'Application',
   'Task',
+  'Topic',
 ])
 
 function normalizeCardKind(value) {
@@ -343,6 +345,7 @@ function getExplicitCardKind(suggestion) {
 
 function getCategoryTag(suggestion) {
   const explicitKind = getExplicitCardKind(suggestion)
+  const cardType = normalizeCardKind(suggestion.cardType)
   const searchText = getSuggestionSearchText(suggestion)
   const title = String(suggestion.title ?? '')
   const category = String(suggestion.category ?? '')
@@ -355,6 +358,10 @@ function getCategoryTag(suggestion) {
 
   if (explicitKind === 'exam_conflict' || explicitKind === 'exam') {
     return 'Exam'
+  }
+
+  if (cardType === 'topic' || category === 'Topic' || metadataGroup === 'Topics') {
+    return 'Topic'
   }
 
   if (searchText.includes('sync failed') || searchText.includes('failed to load') || searchText.includes('assignments did not load')) {
@@ -635,8 +642,18 @@ function parseLocalDisplayDate(value) {
 
   const normalizedValue = String(value).trim()
   const isoDateParts = normalizedValue.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/)
+  const isoLocalDateTimeParts = normalizedValue.match(/^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{1,2}):(\d{2})(?::(\d{2}))?$/)
   const date = isoDateParts
     ? new Date(Number(isoDateParts[1]), Number(isoDateParts[2]) - 1, Number(isoDateParts[3]))
+    : isoLocalDateTimeParts
+      ? new Date(
+          Number(isoLocalDateTimeParts[1]),
+          Number(isoLocalDateTimeParts[2]) - 1,
+          Number(isoLocalDateTimeParts[3]),
+          Number(isoLocalDateTimeParts[4]),
+          Number(isoLocalDateTimeParts[5]),
+          Number(isoLocalDateTimeParts[6] ?? 0),
+        )
     : new Date(normalizedValue)
 
   return Number.isNaN(date.getTime()) ? null : date
@@ -1484,6 +1501,10 @@ function getHealthWorkoutTodayValue(suggestion) {
   return getHealthWorkoutTrustDiagnostic(suggestion).workoutTodayDerivedFromExplicitWorkout
 }
 
+function getHealthBandValue(value, prefix) {
+  return cleanDisplayText(value).replace(new RegExp(`^${prefix}\\s+`, 'i'), '')
+}
+
 function getSourceTemplateBase(suggestion) {
   return {
     visibleTags: getSuggestionTags(suggestion),
@@ -1569,6 +1590,30 @@ function getProjectTemplate(suggestion, base) {
   }
 }
 
+function getTopicTemplate(suggestion, base) {
+  const payload = suggestion.sourcePayload ?? {}
+  const level = cleanDisplayText(payload.level || getEvidenceValue(suggestion, 'Understanding'))
+  const status = cleanDisplayText(payload.status || getEvidenceValue(suggestion, 'Status') || getEvidenceValue(suggestion, 'Progress'))
+  const reviewDate = payload.reviewDate || suggestion.dueDate || getEvidenceValue(suggestion, 'Review date')
+  const reviewLabel = reviewDate ? `Review ${formatDueDate(reviewDate)}` : ''
+  const isActionable = Boolean(payload.actionableTopic) || getDueDaysFromToday(reviewDate) !== null
+  const tag = isActionable ? 'Review' : 'Info'
+
+  return {
+    ...base,
+    visibleTags: [tag, 'Topic'],
+    title: cleanDisplayTitle(suggestion),
+    subtitle: joinDisplayParts([reviewLabel, level]),
+    status: status || 'Studying',
+    lastStep: level ? `Understanding: ${level}` : base.lastStep,
+    nextStep: 'Do one active-recall pass.',
+    whyShown: payload.linkedToUpcomingExam
+      ? 'Topic is linked to an upcoming exam.'
+      : 'Topic review timing or priority makes this actionable.',
+    section: isActionable ? 'Needs Review' : 'Context',
+  }
+}
+
 function getDiningTemplate(suggestion, base) {
   const payload = suggestion.sourcePayload ?? {}
   const meal = cleanDisplayText(payload.meal || (getSuggestionSearchText(suggestion).includes('dinner') ? 'Dinner' : 'Lunch'))
@@ -1598,24 +1643,26 @@ function getWhoopTemplate(suggestion, base) {
   const latestWorkout = payload.workouts?.latestWorkoutToday ?? payload.workouts?.latestToday ?? {}
   const workoutType = cleanDisplayText(latestWorkout.sportName || latestWorkout.type || latestWorkout.name)
   const enoughTimeForWorkout = Boolean(payload.workoutPlanning?.enoughTimeForWorkout)
+  const recoveryText = getHealthBandValue(payload.recovery?.statusLabel || payload.readiness?.label, 'recovery')
+  const strainText = getHealthBandValue(payload.strain?.statusLabel, 'strain')
+  const contextLine = joinDisplayParts([
+    recoveryText ? `Recovery ${recoveryText.toLowerCase()}` : '',
+    strainText ? `strain ${strainText.toLowerCase()}` : '',
+  ])
 
   if (loggedToday) {
     return {
       ...base,
       visibleTags: ['Workout Logged', 'Health'],
       title: 'Good workout today',
-      subtitle: 'Workout logged · recovery only',
+      subtitle: contextLine || 'Training is covered today',
       status: 'Workout already logged today.',
       lastStep: workoutType ? `${workoutType} was logged today.` : 'Workout was logged today.',
-      nextStep: 'Keep remaining work light.',
+      nextStep: 'Training is covered. Keep later activity light: walking, mobility, or stretching.',
       whyShown: "Workout status changes today's schedule.",
       section: 'Context',
     }
   }
-
-  const recoveryText = cleanDisplayText(payload.recovery?.statusLabel || payload.readiness?.label)
-  const strainText = cleanDisplayText(payload.strain?.statusLabel)
-  const contextLine = joinDisplayParts([recoveryText, strainText])
 
   return {
     ...base,
@@ -1805,6 +1852,7 @@ function getTodoistTemplate(suggestion, base) {
   const searchText = getSuggestionSearchText(suggestion)
   const isWaiting = searchText.includes('waiting') || searchText.includes('blocked') || /^Waiting/i.test(String(suggestion.title ?? ''))
   const countMatch = String(suggestion.title ?? '').match(/(\d+)/) || String(suggestion.summary ?? '').match(/(\d+)/)
+  const waitingSubtitle = cleanDisplayText(suggestion.sourcePayload?.waitingSubtitle || suggestion.summary)
 
   if (!isWaiting) {
     return {
@@ -1820,10 +1868,7 @@ function getTodoistTemplate(suggestion, base) {
     ...base,
     visibleTags: ['Waiting', 'Task'],
     title: 'Waiting items',
-    subtitle: joinDisplayParts([
-      `${countMatch?.[1] || 'Some'} item${countMatch?.[1] === '1' ? '' : 's'}`,
-      searchText.includes('follow up') ? 'follow up due' : 'no follow up needed',
-    ]),
+    subtitle: waitingSubtitle || `${countMatch?.[1] || '0'} waiting`,
     status: 'Waiting items are blocked.',
     lastStep: getEvidenceValue(suggestion, 'Labels') || base.lastStep || 'Tracked in Todoist.',
     nextStep: searchText.includes('follow up') ? 'Follow up now.' : 'Follow up only if the threshold has passed.',
@@ -1891,6 +1936,10 @@ function getNotificationTemplate(suggestion) {
 
   if (categoryTag === 'Assignment') {
     return getAssignmentTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'Topic') {
+    return getTopicTemplate(suggestion, base)
   }
 
   if (categoryTag === 'Exam') {
@@ -2105,6 +2154,28 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
       rank = 90
       role = 'context'
       demoted = fallbackSection === 'Active'
+    }
+  } else if (categoryTag === 'Topic') {
+    const topicDueDays = getDueDaysFromToday(suggestion.dueDate)
+    const level = normalizeStatusKey(suggestion.sourcePayload?.level || getEvidenceValue(suggestion, 'Understanding'))
+    const lowMastery = ['basic', 'low', 'weak', 'shaky', 'unclear'].some((value) => level.includes(value))
+
+    if (topicDueDays !== null && topicDueDays <= 0) {
+      section = 'Active'
+      rank = 65
+      role = 'action'
+    } else if (
+      suggestion.sourcePayload?.linkedToUpcomingExam ||
+      (topicDueDays !== null && topicDueDays <= 3 && lowMastery) ||
+      getSafeUrgency(suggestion.urgency) >= 3
+    ) {
+      section = 'Needs Review'
+      rank = 70
+      role = 'review'
+    } else {
+      section = 'Context'
+      rank = 60
+      role = 'context'
     }
   } else if (categoryTag === 'Task') {
     if (statusTag === 'Waiting' || hasFollowUpDueSignal(suggestion, searchText)) {
@@ -3143,6 +3214,157 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
   }
 }
 
+function getNonAiPolishDiagnostic(groups, routedEntries = []) {
+  const visibleCards = getVisibleCardsFromGroups(groups)
+  const allCards = routedEntries.length ? getRoutedCardsForDiagnostic(routedEntries) : visibleCards
+  const scheduleContext = getDiagnosticScheduleContext(allCards)
+  const warnings = []
+  const iconResolution = visibleCards.map(({ suggestion, section }) => {
+    const diagnostic = getSuggestionIconDiagnostic(suggestion)
+
+    return {
+      ...summarizePolishCard(suggestion, section),
+      category: suggestion.category ?? '',
+      resolvedIconName: diagnostic.resolvedIconName,
+      usedFallbackIcon: diagnostic.usedFallbackIcon,
+    }
+  })
+  const fallbackIconCards = iconResolution.filter((entry) => entry.usedFallbackIcon)
+  const weather = visibleCards
+    .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'weather')
+    .map(({ suggestion, section }) => {
+      const weatherDiagnostic = suggestion.sourcePayload?.weatherDiagnostic ?? {}
+      const hourlyPoints = getWeatherHourlyPoints(suggestion)
+      const hourlyChronological = areWeatherPointsChronological(hourlyPoints)
+
+      if (!hourlyChronological || weatherDiagnostic.hourlyChronological === false) {
+        warnings.push(`${suggestion.title} has non-chronological weather hourly points.`)
+      }
+
+      return {
+        ...summarizePolishCard(suggestion, section),
+        location: weatherDiagnostic.location ?? suggestion.sourcePayload?.weather?.location ?? '',
+        snapshotGeneratedAt: weatherDiagnostic.snapshotGeneratedAt ?? suggestion.sourcePayload?.weather?.updatedAt ?? '',
+        currentCondition: weatherDiagnostic.currentCondition ?? suggestion.sourcePayload?.current?.condition ?? '',
+        currentTemp: weatherDiagnostic.currentTemp ?? suggestion.sourcePayload?.current?.temperature ?? null,
+        hourlyCount: weatherDiagnostic.hourlyCount ?? (suggestion.sourcePayload?.hourly?.length ?? 0),
+        first6HourlyTimestampsLocal: weatherDiagnostic.first6HourlyTimestampsLocal ?? hourlyPoints.slice(0, 6).map((entry) => entry.timeLocal || entry.time || ''),
+        hourlyChronological: weatherDiagnostic.hourlyChronological !== false && hourlyChronological,
+        dailyCount: weatherDiagnostic.dailyCount ?? (suggestion.sourcePayload?.daily?.length ?? 0),
+        notableWeatherReasons: weatherDiagnostic.notableWeatherReasons ?? [],
+      }
+    })
+  const scheduleDebug = scheduleContext?.debug ?? {}
+  const scheduleDurationDiagnostic = {
+    todayLocalDate: scheduleContext?.today?.date ?? '',
+    eventDurations: scheduleDebug.scheduleEventDurations ?? [],
+    busyIntervalsAfterMerge: scheduleDebug.busyIntervalsAfterMerge ?? [],
+    generatedUsableBlocks: scheduleDebug.generatedUsableBlocks ?? [],
+    blocksExcludedBecauseOverlapEvent: scheduleDebug.blocksExcludedBecauseOverlapEvent ?? 0,
+  }
+  const examTopicVisuals = allCards
+    .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'exam')
+    .map(({ suggestion, section }) => {
+      const topicMatches = Array.isArray(suggestion.sourcePayload?.topicMatches)
+        ? suggestion.sourcePayload.topicMatches
+        : []
+      const renderedTopicVisuals = topicMatches.slice(0, 4).length
+      const missingTopicDetails = topicMatches.filter((topic) => topic.matched === false).length
+
+      return {
+        ...summarizePolishCard(suggestion, section),
+        examTitle: cleanDisplayTitle(suggestion),
+        matchedTopics: topicMatches.filter((topic) => topic.matched !== false).map((topic) => topic.title || topic.name).filter(Boolean),
+        renderedTopicVisuals,
+        missingTopicDetails,
+      }
+    })
+  const whoop = visibleCards
+    .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'health')
+    .map(({ suggestion, section }) => {
+      const diagnostic = suggestion.sourcePayload?.healthDiagnostic ?? {}
+      const trustDiagnostic = getHealthWorkoutTrustDiagnostic(suggestion)
+      const template = getRoutedNotificationTemplate(suggestion)
+
+      return {
+        ...summarizePolishCard(suggestion, section),
+        workoutToday: diagnostic.workoutToday ?? getHealthWorkoutTodayValue(suggestion),
+        explicitWorkoutCountToday: diagnostic.explicitWorkoutCountToday ?? trustDiagnostic.rawWorkoutCountToday,
+        recoveryBand: diagnostic.recoveryBand ?? suggestion.sourcePayload?.recovery?.statusLabel ?? '',
+        strainBand: diagnostic.strainBand ?? suggestion.sourcePayload?.strain?.statusLabel ?? '',
+        sleepIncluded: Boolean(diagnostic.sleepIncluded),
+        latestWorkoutIncluded: Boolean(diagnostic.latestWorkoutIncluded),
+        renderedHealthSections: diagnostic.renderedHealthSections ?? [],
+        collapsedTitle: template.title,
+        collapsedSubtitle: template.subtitle,
+      }
+    })
+  const waitingCards = visibleCards
+    .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'task' && /^Waiting/i.test(String(suggestion.title ?? '')))
+    .map(({ suggestion, section }) => {
+      const template = getRoutedNotificationTemplate(suggestion)
+
+      if (/^Some items/i.test(template.subtitle)) {
+        warnings.push(`${template.title} still has vague waiting copy.`)
+      }
+
+      return {
+        ...summarizePolishCard(suggestion, section),
+        waitingSubtitle: template.subtitle,
+        waitingCount: suggestion.sourcePayload?.waitingCount ?? null,
+        datedFollowUpCount: suggestion.sourcePayload?.datedFollowUpCount ?? null,
+        oldestWaitingAgeDays: suggestion.sourcePayload?.oldestWaitingAgeDays ?? null,
+      }
+    })
+  const todoistInboxProjectHiddenCount = visibleCards
+    .filter(({ suggestion }) => String(suggestion.source ?? '').toLowerCase().includes('todoist'))
+    .reduce((count, { suggestion }) => count + (Number(suggestion.sourcePayload?.inboxProjectHiddenCount ?? suggestion.sourcePayload?.inboxProjectHidden) || 0), 0)
+  const topicCards = visibleCards
+    .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'topic')
+    .map(({ suggestion, section }) => {
+      const template = getRoutedNotificationTemplate(suggestion)
+
+      return {
+        ...summarizePolishCard(suggestion, section),
+        visibleTags: template.visibleTags,
+        level: suggestion.sourcePayload?.level ?? '',
+        linkedToUpcomingExam: Boolean(suggestion.sourcePayload?.linkedToUpcomingExam),
+        actionableTopic: Boolean(suggestion.sourcePayload?.actionableTopic),
+      }
+    })
+  const topicCardsBySection = topicCards.reduce((counts, card) => {
+    counts[card.section] = (counts[card.section] ?? 0) + 1
+    return counts
+  }, {})
+  const startFocusShownCards = visibleCards
+    .filter(({ suggestion }) => canStartFocusFromCard(suggestion))
+    .map(({ suggestion, section }) => summarizePolishCard(suggestion, section))
+
+  if (fallbackIconCards.length) {
+    warnings.push(`${fallbackIconCards.length} cards are using fallback icons.`)
+  }
+
+  return {
+    status: warnings.length ? 'warning' : 'ok',
+    generatedAt: new Date().toISOString(),
+    weather,
+    iconResolution,
+    iconFallbackCount: fallbackIconCards.length,
+    cardsUsingFallbackIcon: fallbackIconCards,
+    scheduleDurationDiagnostic,
+    examTopicVisuals,
+    whoop,
+    waitingCards,
+    todoistInboxProjectHiddenCount,
+    topicStandaloneCardsCount: topicCards.length,
+    topicCardsBySection,
+    topicCards,
+    startFocusShownCardIds: startFocusShownCards.map((card) => card.id),
+    startFocusShownCards,
+    warnings,
+  }
+}
+
 function maybeLogRenderedNotificationsDiagnostic(diagnostic) {
   if (!import.meta.env?.DEV || typeof window === 'undefined') {
     return
@@ -3239,6 +3461,38 @@ function maybeLogNonAiCardBugfixDiagnostic(diagnostic) {
 
   lastNonAiCardBugfixDiagnosticKey = diagnosticKey
   console.debug('Northline Non-AI Card Bugfix Diagnostic', diagnostic)
+}
+
+function maybeLogNonAiPolishDiagnostic(diagnostic) {
+  if (!import.meta.env?.DEV || typeof window === 'undefined' || !diagnostic) {
+    return
+  }
+
+  window.__NORTHLINE_NON_AI_POLISH_DIAGNOSTIC__ = diagnostic
+
+  const diagnosticKey = JSON.stringify({
+    status: diagnostic.status,
+    weather: diagnostic.weather.map((entry) => [entry.id, entry.hourlyChronological, entry.notableWeatherReasons]),
+    iconFallbackCount: diagnostic.iconFallbackCount,
+    schedule: [
+      diagnostic.scheduleDurationDiagnostic.eventDurations?.length,
+      diagnostic.scheduleDurationDiagnostic.generatedUsableBlocks?.length,
+      diagnostic.scheduleDurationDiagnostic.blocksExcludedBecauseOverlapEvent,
+    ],
+    topics: diagnostic.examTopicVisuals.map((entry) => [entry.id, entry.renderedTopicVisuals, entry.missingTopicDetails]),
+    whoop: diagnostic.whoop.map((entry) => [entry.id, entry.workoutToday, entry.renderedHealthSections]),
+    waiting: diagnostic.waitingCards.map((entry) => [entry.id, entry.waitingSubtitle]),
+    topicCardsBySection: diagnostic.topicCardsBySection,
+    startFocusShownCardIds: diagnostic.startFocusShownCardIds,
+    warnings: diagnostic.warnings,
+  })
+
+  if (diagnosticKey === lastNonAiPolishDiagnosticKey) {
+    return
+  }
+
+  lastNonAiPolishDiagnosticKey = diagnosticKey
+  console.debug('Northline Non-AI Polish Diagnostic', diagnostic)
 }
 
 function getSafeFallbackRouteForSuggestion(suggestion, index, error) {
@@ -3456,6 +3710,34 @@ function buildSourceNotificationRenderModel(
       warnings: [],
     },
   )
+  const nonAiPolishDiagnostic = getDiagnosticOrFallback(
+    () => getNonAiPolishDiagnostic(groups, routedEntries),
+    {
+      status: 'warning',
+      generatedAt: new Date().toISOString(),
+      weather: [],
+      iconResolution: [],
+      iconFallbackCount: 0,
+      cardsUsingFallbackIcon: [],
+      scheduleDurationDiagnostic: {
+        todayLocalDate: '',
+        eventDurations: [],
+        busyIntervalsAfterMerge: [],
+        generatedUsableBlocks: [],
+        blocksExcludedBecauseOverlapEvent: 0,
+      },
+      examTopicVisuals: [],
+      whoop: [],
+      waitingCards: [],
+      todoistInboxProjectHiddenCount: 0,
+      topicStandaloneCardsCount: 0,
+      topicCardsBySection: {},
+      topicCards: [],
+      startFocusShownCardIds: [],
+      startFocusShownCards: [],
+      warnings: ['Unable to build Non-AI Polish Diagnostic.'],
+    },
+  )
 
   return {
     groups,
@@ -3465,6 +3747,7 @@ function buildSourceNotificationRenderModel(
     diagnostic,
     uiCardPolishDiagnostic,
     nonAiCardBugfixDiagnostic,
+    nonAiPolishDiagnostic,
   }
 }
 
@@ -4030,6 +4313,68 @@ function ApplicationStagePanel({ suggestion, template }) {
   )
 }
 
+function getTopicMasteryValue(level) {
+  const key = normalizeStatusKey(level)
+  const values = {
+    basic: 25,
+    intermediate: 50,
+    advanced: 75,
+    mastered: 100,
+  }
+
+  return values[key] ?? null
+}
+
+function ExamTopicPolishPanel({ suggestion }) {
+  const topicMatches = Array.isArray(suggestion.sourcePayload?.topicMatches)
+    ? suggestion.sourcePayload.topicMatches
+    : []
+  const topics = topicMatches.slice(0, 4)
+
+  if (!topics.length) {
+    return null
+  }
+
+  return (
+    <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
+      <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[color:var(--text-soft)]">Topics</p>
+      <div className="mt-2 space-y-2">
+        {topics.map((topic) => {
+          const title = cleanDisplayText(topic.title || topic.name)
+          const status = cleanDisplayText(topic.status)
+          const level = cleanDisplayText(topic.level)
+          const studyBy = cleanDisplayText(topic.studyBy)
+          const mastery = getTopicMasteryValue(level)
+
+          return (
+            <div key={`${title}-${level}-${studyBy}`} className="rounded-[12px] bg-white/5 px-2.5 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="min-w-0 truncate text-sm font-medium text-[color:var(--text-primary)]">{title || 'Topic details missing'}</p>
+                {level ? (
+                  <span className={`shrink-0 rounded-full px-2 py-1 text-[11px] ${normalizeStatusKey(level) === 'basic' ? 'bg-amber-100/70 text-amber-950' : 'bg-white/8 text-[color:var(--text-muted)]'}`}>
+                    {level}
+                  </span>
+                ) : null}
+              </div>
+              <p className="mt-1 text-xs text-[color:var(--text-muted)]">
+                {[status, studyBy ? `Review ${formatDueDate(studyBy) || studyBy}` : '', topic.matched === false ? 'details missing' : ''].filter(Boolean).join(' · ')}
+              </p>
+              {Number.isFinite(mastery) ? (
+                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/8">
+                  <div
+                    className={`h-full rounded-full ${mastery <= 25 ? 'bg-amber-300/80' : 'bg-[color:var(--accent)]/75'}`}
+                    style={{ width: `${mastery}%` }}
+                  />
+                </div>
+              ) : null}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 function getWeatherPrecipitationChance(entry) {
   const values = [
     entry?.precipitationChance,
@@ -4174,6 +4519,16 @@ function WeatherPolishPanel({ suggestion }) {
   const current = suggestion.sourcePayload?.current ?? suggestion.sourcePayload?.weather?.current ?? {}
   const hourlyPoints = getWeatherHourlyPoints(suggestion)
   const notableDays = getWeatherNotableDays(suggestion)
+  const daily = suggestion.sourcePayload?.daily ?? suggestion.sourcePayload?.weather?.daily ?? []
+  const dayChips = (Array.isArray(daily) ? daily : []).slice(0, 2).map((day) => {
+    const label = cleanDisplayText(day.label || day.date)
+    const range = Number.isFinite(Number(day.high)) && Number.isFinite(Number(day.low))
+      ? `${Math.round(Number(day.high))}\u00b0/${Math.round(Number(day.low))}\u00b0`
+      : ''
+    const condition = cleanDisplayText(day.condition || day.summary)
+
+    return [label, range || condition].filter(Boolean).join(' · ')
+  }).filter(Boolean)
   const impact = cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact'))
   const currentLine = [
     current.condition,
@@ -4183,7 +4538,21 @@ function WeatherPolishPanel({ suggestion }) {
 
   return (
     <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
-      {currentLine ? <p className="text-sm text-[color:var(--text-primary)]">{currentLine}</p> : null}
+      {currentLine ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm font-medium text-[color:var(--text-primary)]">{currentLine}</p>
+          {impact ? <span className="rounded-full bg-white/6 px-2 py-1 text-[11px] text-[color:var(--text-soft)]">{impact}</span> : null}
+        </div>
+      ) : null}
+      {dayChips.length ? (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {dayChips.map((chip) => (
+            <span key={chip} className="rounded-full border border-white/8 bg-white/5 px-2 py-1 text-[11px] text-[color:var(--text-muted)]">
+              {chip}
+            </span>
+          ))}
+        </div>
+      ) : null}
       <WeatherSparkline points={hourlyPoints} />
       {hourlyPoints.length ? (
         <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
@@ -4195,7 +4564,7 @@ function WeatherPolishPanel({ suggestion }) {
         </div>
       ) : null}
       {notableDays.length ? (
-        <div className="mt-3 space-y-1 text-xs text-[color:var(--text-muted)]">
+        <div className="mt-3 space-y-1 border-t border-white/8 pt-2 text-xs text-[color:var(--text-muted)]">
           {notableDays.map((day) => (
             <p key={`${day.label || day.date}-${day.summary || day.condition}`}>
               {getWeatherNotableDayLine(day)}
@@ -4203,7 +4572,6 @@ function WeatherPolishPanel({ suggestion }) {
           ))}
         </div>
       ) : null}
-      {impact ? <p className="mt-3 text-xs leading-5 text-[color:var(--text-soft)]">{impact}</p> : null}
     </div>
   )
 }
@@ -4214,32 +4582,54 @@ function HealthPolishPanel({ suggestion }) {
   const enoughTimeForWorkout = Boolean(payload.workoutPlanning?.enoughTimeForWorkout)
   const recovery = cleanDisplayText(payload.recovery?.statusLabel || payload.readiness?.label)
   const strain = cleanDisplayText(payload.strain?.statusLabel)
-  const recoveryLine = joinDisplayParts([recovery, strain])
+  const sleep = cleanDisplayText(payload.sleep?.statusLabel)
+  const sleepDuration = Number.isFinite(Number(payload.sleep?.durationHours))
+    ? `${Number(payload.sleep.durationHours).toFixed(1)} hr`
+    : ''
+  const latestWorkout = payload.workouts?.latestWorkoutToday ?? payload.workouts?.latestToday ?? {}
+  const latestWorkoutLine = [
+    cleanDisplayText(latestWorkout.sportName || latestWorkout.type || latestWorkout.name),
+    latestWorkout.durationMinutes ? `${latestWorkout.durationMinutes} min` : '',
+  ].filter(Boolean).join(' · ')
+  const todayUse = workoutToday
+    ? 'Training is covered. Keep later activity light: walking, mobility, or stretching.'
+    : enoughTimeForWorkout
+      ? 'Choose a normal workout, climb, lift, walk, or mobility block based on time available.'
+      : 'Too late for a normal workout. Mobility, stretching, or a short walk only if useful.'
 
   return (
     <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
-      <p className="text-sm text-[color:var(--text-primary)]">
-        <span className="text-[color:var(--text-soft)]">Training status:</span>{' '}
-        {workoutToday ? 'Workout logged today.' : 'No workout logged today.'}
-      </p>
-      {recoveryLine ? (
-        <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
-          <span className="text-[color:var(--text-soft)]">Recovery:</span> {recoveryLine}
+      <div className="grid gap-2 sm:grid-cols-2">
+        <p className="text-sm text-[color:var(--text-primary)]">
+          <span className="block text-[11px] uppercase tracking-[0.14em] text-[color:var(--text-soft)]">Training</span>
+          {workoutToday ? 'Workout logged today.' : 'No workout logged today.'}
+        </p>
+        {recovery ? (
+          <p className="text-sm text-[color:var(--text-primary)]">
+            <span className="block text-[11px] uppercase tracking-[0.14em] text-[color:var(--text-soft)]">Recovery</span>
+            {recovery}
+          </p>
+        ) : null}
+        {strain ? (
+          <p className="text-sm text-[color:var(--text-primary)]">
+            <span className="block text-[11px] uppercase tracking-[0.14em] text-[color:var(--text-soft)]">Strain</span>
+            {strain}
+          </p>
+        ) : null}
+        {sleep || sleepDuration ? (
+          <p className="text-sm text-[color:var(--text-primary)]">
+            <span className="block text-[11px] uppercase tracking-[0.14em] text-[color:var(--text-soft)]">Sleep</span>
+            {joinDisplayParts([sleep, sleepDuration])}
+          </p>
+        ) : null}
+      </div>
+      {latestWorkoutLine ? (
+        <p className="mt-2 text-xs leading-5 text-[color:var(--text-muted)]">
+          <span className="text-[color:var(--text-soft)]">Latest workout:</span> {latestWorkoutLine}
         </p>
       ) : null}
-      {!workoutToday && enoughTimeForWorkout ? (
-        <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
-          <span className="text-[color:var(--text-soft)]">Good option:</span>{' '}
-          Choose a normal workout, climb, lift, walk, or mobility block based on time available.
-        </p>
-      ) : null}
-      <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
-        <span className="text-[color:var(--text-soft)]">Schedule impact:</span>{' '}
-        {workoutToday
-          ? 'Recovery only from here. Use rest, mobility, walking, or light stretching if needed.'
-          : enoughTimeForWorkout
-            ? 'Fit it into an open block if it does not crowd higher-priority work.'
-            : 'Too late for a normal workout. Mobility, stretching, or a short walk only if useful.'}
+      <p className="mt-2 text-xs leading-5 text-[color:var(--text-muted)]">
+        <span className="text-[color:var(--text-soft)]">Today&apos;s use:</span> {todayUse}
       </p>
     </div>
   )
@@ -4305,6 +4695,10 @@ function CardPolishPanel({ suggestion, template }) {
     return <ApplicationStagePanel suggestion={suggestion} template={template} />
   }
 
+  if (cardType === 'exam') {
+    return <ExamTopicPolishPanel suggestion={suggestion} />
+  }
+
   if (['assignment', 'project', 'admin', 'topic'].includes(cardType)) {
     return <ActionPolishPanel suggestion={suggestion} template={template} />
   }
@@ -4336,8 +4730,12 @@ function getPolishedExpandedSections(suggestion, expandedSections) {
     hiddenTitlePatterns.push('Progress', 'Status', 'Next move', 'Next step', 'Last moved', 'Last step', 'Details')
   }
 
+  if (cardType === 'exam') {
+    hiddenTitlePatterns.push('Topics')
+  }
+
   if (['weather', 'health', 'dining', 'brown_event'].includes(cardType)) {
-    hiddenTitlePatterns.push('Current', 'Hourly', 'Weather of note', 'Schedule impact', 'Training status', 'Recovery', 'Options', 'Notes', 'When', 'Location', "Why it's here", 'Summary', 'Action', 'Details')
+    hiddenTitlePatterns.push('Current', 'Hourly', 'Weather of note', 'Schedule impact', 'Training', 'Training status', 'Recovery', 'Strain', 'Sleep', 'Latest workout', "Today's use", 'Options', 'Notes', 'When', 'Location', "Why it's here", 'Summary', 'Action', 'Details')
   }
 
   return expandedSections.filter((section) => {
@@ -5091,6 +5489,7 @@ export default function SuggestionFeed({
         }),
         uiCardPolishDiagnostic: null,
         nonAiCardBugfixDiagnostic: null,
+        nonAiPolishDiagnostic: null,
         lastRenderError: errorMessage,
       }
     }
@@ -5113,11 +5512,13 @@ export default function SuggestionFeed({
     maybeLogRenderedNotificationsDiagnostic(sourceRenderModel.diagnostic)
     maybeLogUiCardPolishDiagnostic(sourceRenderModel.uiCardPolishDiagnostic)
     maybeLogNonAiCardBugfixDiagnostic(sourceRenderModel.nonAiCardBugfixDiagnostic)
+    maybeLogNonAiPolishDiagnostic(sourceRenderModel.nonAiPolishDiagnostic)
   }, [
     isInsightsTab,
     sourceRenderModel?.diagnostic,
     sourceRenderModel?.uiCardPolishDiagnostic,
     sourceRenderModel?.nonAiCardBugfixDiagnostic,
+    sourceRenderModel?.nonAiPolishDiagnostic,
   ])
 
   useEffect(() => {
@@ -5160,6 +5561,15 @@ export default function SuggestionFeed({
           data-non-ai-card-bugfix-diagnostic
         >
           {JSON.stringify(sourceRenderModel.nonAiCardBugfixDiagnostic)}
+        </output>
+      ) : null}
+      {import.meta.env?.DEV && sourceRenderModel?.nonAiPolishDiagnostic ? (
+        <output
+          hidden
+          aria-hidden="true"
+          data-non-ai-polish-diagnostic
+        >
+          {JSON.stringify(sourceRenderModel.nonAiPolishDiagnostic)}
         </output>
       ) : null}
       <div className="border-b border-white/8 px-4.5 py-4">
