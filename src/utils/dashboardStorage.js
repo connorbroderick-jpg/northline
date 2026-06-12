@@ -52,9 +52,18 @@ const ACTIVE_FOCUS_STALE_MS = 24 * 60 * 60 * 1000
 const MAX_ACTIVE_FOCUS_DURATION_SECONDS = 180 * 60
 const SOURCE_AUTO_REFRESH_VERSION = 1
 const AUTO_DAILY_BRIEFING_VERSION = 1
-const SOURCE_SNAPSHOT_CACHE_VERSION = 1
+const SOURCE_SNAPSHOT_CACHE_VERSION = 2
 const SOURCE_AUTO_REFRESH_STATUSES = new Set(['idle', 'running', 'success', 'partial', 'error'])
 const AUTO_DAILY_BRIEFING_STATUSES = new Set(['idle', 'success', 'skipped', 'error'])
+const SOURCE_SNAPSHOT_CACHE_KEYS = new Set([
+  'todoist',
+  'googleSheets',
+  'googleCalendar',
+  'brownEvents',
+  'brownDining',
+  'whoop',
+])
+const SOURCE_SNAPSHOT_MODES = new Set(['live', 'mock', 'not_connected', 'unavailable', 'error', 'loading', 'idle'])
 
 const DEFAULT_SOURCE_AUTO_REFRESH_STATE = {
   version: SOURCE_AUTO_REFRESH_VERSION,
@@ -76,6 +85,8 @@ const DEFAULT_SOURCE_SNAPSHOT_CACHE = {
   version: SOURCE_SNAPSHOT_CACHE_VERSION,
   cachedAt: null,
   snapshots: {},
+  invalidated: false,
+  invalidationReason: '',
 }
 
 export const DEFAULT_AI_USAGE_SETTINGS = {
@@ -811,16 +822,89 @@ function normalizeSourceSnapshotCache(value) {
     return { ...DEFAULT_SOURCE_SNAPSHOT_CACHE }
   }
 
+  const requestedInvalidation =
+    value.invalidated === true
+      ? String(value.invalidationReason || 'Source snapshot cache was previously invalidated.')
+      : ''
+
+  if (value.version !== SOURCE_SNAPSHOT_CACHE_VERSION) {
+    return {
+      ...DEFAULT_SOURCE_SNAPSHOT_CACHE,
+      invalidated: true,
+      invalidationReason: 'Source snapshot cache version changed; old cached source shapes were discarded.',
+    }
+  }
+
   const snapshots =
     value.snapshots && typeof value.snapshots === 'object' && !Array.isArray(value.snapshots)
       ? value.snapshots
       : {}
 
+  const normalizedSnapshots = {}
+
+  for (const [key, snapshot] of Object.entries(snapshots)) {
+    if (!SOURCE_SNAPSHOT_CACHE_KEYS.has(key)) {
+      return {
+        ...DEFAULT_SOURCE_SNAPSHOT_CACHE,
+        invalidated: true,
+        invalidationReason: `Source snapshot cache included unknown source key "${key}".`,
+      }
+    }
+
+    if (!isValidSourceSnapshotForCache(key, snapshot)) {
+      return {
+        ...DEFAULT_SOURCE_SNAPSHOT_CACHE,
+        invalidated: true,
+        invalidationReason: `Source snapshot cache had an invalid ${key} snapshot shape.`,
+      }
+    }
+
+    normalizedSnapshots[key] = snapshot
+  }
+
   return {
     version: SOURCE_SNAPSHOT_CACHE_VERSION,
     cachedAt: normalizeIsoTimestamp(value.cachedAt),
-    snapshots,
+    snapshots: normalizedSnapshots,
+    invalidated: Boolean(requestedInvalidation),
+    invalidationReason: requestedInvalidation,
   }
+}
+
+function isValidSourceSnapshotForCache(key, snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return false
+  }
+
+  if (typeof snapshot.mode !== 'string' || !SOURCE_SNAPSHOT_MODES.has(snapshot.mode)) {
+    return false
+  }
+
+  if (key === 'todoist') {
+    return Array.isArray(snapshot.tasks)
+  }
+
+  if (key === 'googleSheets') {
+    return Boolean(snapshot.tabs && typeof snapshot.tabs === 'object' && !Array.isArray(snapshot.tabs))
+  }
+
+  if (key === 'googleCalendar') {
+    return Array.isArray(snapshot.events)
+  }
+
+  if (key === 'brownEvents') {
+    return Array.isArray(snapshot.events)
+  }
+
+  if (key === 'brownDining') {
+    return Array.isArray(snapshot.meals)
+  }
+
+  if (key === 'whoop') {
+    return typeof snapshot.configured === 'boolean' && typeof snapshot.connected === 'boolean'
+  }
+
+  return false
 }
 
 function removeJson(key) {
@@ -1201,7 +1285,13 @@ export function saveAutoDailyBriefingState(state) {
 }
 
 export function loadSourceSnapshotCache() {
-  return normalizeSourceSnapshotCache(loadJson(STORAGE_KEYS.sourceSnapshots, null))
+  const normalizedCache = normalizeSourceSnapshotCache(loadJson(STORAGE_KEYS.sourceSnapshots, null))
+
+  if (normalizedCache.invalidated) {
+    saveJson(STORAGE_KEYS.sourceSnapshots, normalizedCache)
+  }
+
+  return normalizedCache
 }
 
 export function saveSourceSnapshotCache(cache) {

@@ -1,6 +1,7 @@
-import { createElement, useEffect, useRef, useState } from 'react'
+import { Component, createElement, useEffect, useRef, useState } from 'react'
 import GlassCard from './GlassCard.jsx'
 import { commonIconMap, getSuggestionIcon } from '../utils/iconMap.js'
+import { normalizeSuggestionCard } from '../utils/suggestionCard.js'
 import {
   canStartFocusFromCard,
   getCardSourceUrl,
@@ -26,6 +27,203 @@ let lastNotificationRoutingDiagnosticsKey = ''
 let lastRenderedNotificationsDiagnosticKey = ''
 let lastUiCardPolishDiagnosticKey = ''
 let lastNonAiCardBugfixDiagnosticKey = ''
+
+const routedCardSectionKeys = {
+  Active: 'active',
+  'Needs Review': 'needsReview',
+  Context: 'context',
+  Hidden: 'hidden',
+}
+
+const emptyNotificationRenderNormalization = {
+  responseOk: true,
+  responseKeysReceived: ['suggestions'],
+  apiRoutedCardsExists: false,
+  apiActiveArrayExists: false,
+  apiNeedsReviewArrayExists: false,
+  apiContextArrayExists: false,
+  apiHiddenArrayExists: false,
+  originalCardCount: 0,
+  normalizedCardCount: 0,
+  malformedCardCount: 0,
+  skippedCardCount: 0,
+  malformedCards: [],
+  skippedCards: [],
+}
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function sanitizeRenderErrorMessage(error) {
+  const message = error instanceof Error ? error.message : String(error ?? 'Unknown render error')
+
+  return message
+    .replace(/\b(authorization|access_token|refresh_token|client_secret|api_key|token|secret)\b\s*[:=]\s*[^,\s}]+/gi, '$1=[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220)
+}
+
+function getSafeIsoTimestamp(value) {
+  const date = value ? new Date(value) : null
+
+  return date && !Number.isNaN(date.getTime()) ? date.toISOString() : new Date().toISOString()
+}
+
+function getRoutedCardsSectionKey(sectionName) {
+  return routedCardSectionKeys[sectionName] ?? 'context'
+}
+
+function getRawNotificationInputShape(value) {
+  if (Array.isArray(value)) {
+    return {
+      cards: value,
+      responseOk: true,
+      responseKeysReceived: ['suggestions'],
+      apiRoutedCardsExists: false,
+      apiActiveArrayExists: false,
+      apiNeedsReviewArrayExists: false,
+      apiContextArrayExists: false,
+      apiHiddenArrayExists: false,
+    }
+  }
+
+  if (!isPlainObject(value)) {
+    return {
+      cards: [],
+      responseOk: false,
+      responseKeysReceived: [],
+      apiRoutedCardsExists: false,
+      apiActiveArrayExists: false,
+      apiNeedsReviewArrayExists: false,
+      apiContextArrayExists: false,
+      apiHiddenArrayExists: false,
+    }
+  }
+
+  const routedCards = isPlainObject(value.routedCards) ? value.routedCards : null
+  const active = Array.isArray(routedCards?.active) ? routedCards.active : []
+  const needsReview = Array.isArray(routedCards?.needsReview) ? routedCards.needsReview : []
+  const context = Array.isArray(routedCards?.context) ? routedCards.context : []
+
+  return {
+    cards: routedCards ? [...active, ...needsReview, ...context] : [],
+    responseOk: Boolean(routedCards),
+    responseKeysReceived: Object.keys(value).sort(),
+    apiRoutedCardsExists: Boolean(routedCards),
+    apiActiveArrayExists: Array.isArray(routedCards?.active),
+    apiNeedsReviewArrayExists: Array.isArray(routedCards?.needsReview),
+    apiContextArrayExists: Array.isArray(routedCards?.context),
+    apiHiddenArrayExists: Array.isArray(routedCards?.hidden),
+  }
+}
+
+function getNotificationDisplayFieldIssues(card) {
+  return [
+    card.id ? '' : 'id',
+    card.title ? '' : 'title',
+    card.source ? '' : 'source',
+  ].filter(Boolean)
+}
+
+function normalizeNotificationSuggestionForRender(card, index) {
+  if (!isPlainObject(card)) {
+    return {
+      suggestion: null,
+      skipped: {
+        index,
+        reason: Array.isArray(card) ? 'array card payload' : `${typeof card} card payload`,
+      },
+      malformed: null,
+    }
+  }
+
+  const missingDisplayFields = getNotificationDisplayFieldIssues(card)
+  const optionalDefaults = [
+    Array.isArray(card.tags) ? '' : 'tags',
+    card.subtitle ? '' : 'subtitle',
+    card.cardType ? '' : 'cardType',
+    card.updatedAt ? '' : 'updatedAt',
+    card.expanded !== undefined ? '' : 'expanded',
+    Array.isArray(card.detailSections) || Array.isArray(card.sections) ? '' : 'sections',
+    Array.isArray(card.actions) || card.actions === undefined ? '' : 'actions',
+  ].filter(Boolean)
+  const fallbackId = card.id || `notification-card-${index}`
+  const fallbackTitle = card.title || 'Untitled card'
+  const fallbackSource = card.source || 'Unknown source'
+  const normalized = normalizeSuggestionCard({
+    ...card,
+    id: fallbackId,
+    title: fallbackTitle,
+    category: card.category || 'Data',
+    source: fallbackSource,
+    subtitle: card.subtitle || card.summary || card.short || '',
+    tags: Array.isArray(card.tags) ? card.tags : [],
+    updatedAt: getSafeIsoTimestamp(card.updatedAt || card.sourceMetadata?.lastRefreshedAt || card.createdAt),
+    createdAt: getSafeIsoTimestamp(card.createdAt || card.updatedAt || card.sourceMetadata?.lastRefreshedAt),
+    detailSections: Array.isArray(card.detailSections)
+      ? card.detailSections
+      : Array.isArray(card.sections)
+        ? card.sections
+        : [],
+    actions: Array.isArray(card.actions) ? card.actions : [],
+    sourceMetadata: isPlainObject(card.sourceMetadata) ? card.sourceMetadata : null,
+  })
+
+  return {
+    suggestion: normalized,
+    skipped: null,
+    malformed: missingDisplayFields.length
+      ? {
+          id: String(fallbackId),
+          title: String(fallbackTitle),
+          missingDisplayFields,
+          optionalDefaults,
+        }
+      : null,
+  }
+}
+
+function normalizeNotificationSuggestionsForRender(rawSuggestions) {
+  const inputShape = getRawNotificationInputShape(rawSuggestions)
+  const normalizedResults = inputShape.cards.map(normalizeNotificationSuggestionForRender)
+  const suggestions = normalizedResults
+    .map((result) => result.suggestion)
+    .filter(Boolean)
+  const skippedCards = normalizedResults
+    .map((result) => result.skipped)
+    .filter(Boolean)
+  const malformedCards = normalizedResults
+    .map((result) => result.malformed)
+    .filter(Boolean)
+
+  return {
+    suggestions,
+    diagnostic: {
+      ...emptyNotificationRenderNormalization,
+      ...inputShape,
+      originalCardCount: inputShape.cards.length,
+      normalizedCardCount: suggestions.length,
+      malformedCardCount: malformedCards.length,
+      skippedCardCount: skippedCards.length,
+      malformedCards: malformedCards.slice(0, 8),
+      skippedCards: skippedCards.slice(0, 8),
+    },
+  }
+}
+
+function summarizeNotificationCardForDiagnostic(suggestion, section = '') {
+  return {
+    id: String(suggestion?.id ?? ''),
+    title: cleanDisplayTitle(suggestion ?? {}),
+    cardType: normalizeCardKind(suggestion?.cardType) || getCategoryTag(suggestion ?? {}),
+    source: getDisplaySource(suggestion?.source),
+    section,
+  }
+}
 
 function getStatusTagClasses(tag) {
   if (['Overdue', 'Issue'].includes(tag)) {
@@ -556,7 +754,7 @@ function cleanDiningHallName(value) {
 }
 
 function cleanDisplayTitle(suggestion) {
-  const title = String(suggestion.title ?? 'Suggestion')
+  const title = String(suggestion.title ?? 'Untitled card')
   const searchText = getSuggestionSearchText(suggestion)
   const categoryTag = getCategoryTag(suggestion)
   const sourcePayload = suggestion.sourcePayload ?? {}
@@ -587,7 +785,7 @@ function cleanDisplayTitle(suggestion) {
     .replace(/^Waiting On:\s*/i, 'Waiting on')
     .replace(/^Waiting on(\d+)/i, 'Waiting on $1')
     .replace(/\s+/g, ' ')
-    .trim() || 'Suggestion'
+    .trim() || 'Untitled card'
 }
 
 function stripSentencePunctuation(value) {
@@ -601,7 +799,7 @@ function formatRelativeDue(value, source) {
 
   const date = parseLocalDisplayDate(value)
 
-  if (Number.isNaN(date.getTime())) {
+  if (!date || Number.isNaN(date.getTime())) {
     return ''
   }
 
@@ -917,7 +1115,13 @@ function formatActionTimestamp(timestamp) {
 }
 
 function getDisplaySource(source) {
-  return source === 'Ask Signal' ? 'Ask Northline' : source
+  const sourceName = String(source ?? '').trim()
+
+  if (!sourceName) {
+    return 'Unknown source'
+  }
+
+  return sourceName === 'Ask Signal' ? 'Ask Northline' : sourceName
 }
 
 function getGroupKey(groupName) {
@@ -1049,7 +1253,7 @@ function formatEventDate(value) {
 
   const date = parseLocalDisplayDate(value)
 
-  if (Number.isNaN(date.getTime())) {
+  if (!date || Number.isNaN(date.getTime())) {
     return ''
   }
 
@@ -1071,7 +1275,7 @@ function formatEventTime(value) {
 
   const date = parseLocalDisplayDate(value)
 
-  if (Number.isNaN(date.getTime())) {
+  if (!date || Number.isNaN(date.getTime())) {
     return ''
   }
 
@@ -2327,10 +2531,25 @@ function getDomMountedNotificationSections() {
   }, {})
 }
 
-function getRenderedNotificationsDiagnostic({ suggestions, routedEntries, groups }) {
+function getRenderedNotificationsDiagnostic({
+  suggestions,
+  routedEntries,
+  groups,
+  routedCards,
+  normalizationDiagnostic = emptyNotificationRenderNormalization,
+  runtimeContext = {},
+  routeErrors = [],
+  lastRenderError = '',
+}) {
   const visibleRoutedEntries = routedEntries.filter((entry) => sourceGroupOrder.includes(entry.route.section))
   const hiddenEntries = routedEntries.filter((entry) => entry.route.section === 'Hidden')
   const routedSections = groupEntriesBySection(visibleRoutedEntries)
+  const safeRoutedCards = isPlainObject(routedCards) ? routedCards : {}
+  const active = Array.isArray(safeRoutedCards.active) ? safeRoutedCards.active : []
+  const needsReview = Array.isArray(safeRoutedCards.needsReview) ? safeRoutedCards.needsReview : []
+  const context = Array.isArray(safeRoutedCards.context) ? safeRoutedCards.context : []
+  const hidden = Array.isArray(safeRoutedCards.hidden) ? safeRoutedCards.hidden : []
+  const allCards = [...active, ...needsReview, ...context]
   const renderedSections = sourceGroupOrder.reduce((sections, sectionName) => {
     const group = groups.find((entry) => entry.name === sectionName)
     sections[sectionName] = (group?.suggestions ?? []).map((suggestion, index) => {
@@ -2352,9 +2571,46 @@ function getRenderedNotificationsDiagnostic({ suggestions, routedEntries, groups
     ...hiddenRendered,
   ]
 
+  const warningCount =
+    mismatches.length +
+    routeErrors.length +
+    (lastRenderError ? 1 : 0) +
+    (normalizationDiagnostic.malformedCardCount ?? 0) +
+    (normalizationDiagnostic.skippedCardCount ?? 0)
+
   return {
-    status: mismatches.length ? 'warning' : 'ok',
+    status: warningCount ? 'warning' : 'ok',
     generatedAt: new Date().toISOString(),
+    currentTab: runtimeContext.currentTab || 'all',
+    responseOk: runtimeContext.responseOk ?? normalizationDiagnostic.responseOk,
+    responseKeysReceived:
+      runtimeContext.responseKeysReceived ?? normalizationDiagnostic.responseKeysReceived,
+    apiRoutedCardsExists: Boolean(normalizationDiagnostic.apiRoutedCardsExists),
+    apiActiveArrayExists: Boolean(normalizationDiagnostic.apiActiveArrayExists),
+    apiNeedsReviewArrayExists: Boolean(normalizationDiagnostic.apiNeedsReviewArrayExists),
+    apiContextArrayExists: Boolean(normalizationDiagnostic.apiContextArrayExists),
+    apiHiddenArrayExists: Boolean(normalizationDiagnostic.apiHiddenArrayExists),
+    routedCardsExists: isPlainObject(routedCards),
+    activeArrayExists: Array.isArray(safeRoutedCards.active),
+    needsReviewArrayExists: Array.isArray(safeRoutedCards.needsReview),
+    contextArrayExists: Array.isArray(safeRoutedCards.context),
+    hiddenArrayExists: Array.isArray(safeRoutedCards.hidden),
+    activeCount: active.length,
+    needsReviewCount: needsReview.length,
+    contextCount: context.length,
+    hiddenCount: hidden.length,
+    allCombinedCount: allCards.length,
+    malformedCardCount: normalizationDiagnostic.malformedCardCount ?? 0,
+    skippedCardCount: normalizationDiagnostic.skippedCardCount ?? 0,
+    cacheUsed: Boolean(runtimeContext.cacheUsed),
+    cacheInvalidated: Boolean(runtimeContext.cacheInvalidated),
+    cacheInvalidationReason: runtimeContext.cacheInvalidationReason || '',
+    lastRenderError,
+    routeErrorCount: routeErrors.length,
+    routeErrors: routeErrors.slice(0, 6),
+    firstCards: allCards.slice(0, 6).map((suggestion) =>
+      summarizeNotificationCardForDiagnostic(suggestion),
+    ),
     dataPassedToFrontend: {
       count: suggestions.length,
       cards: suggestions.map((suggestion) => ({
@@ -2985,69 +3241,226 @@ function maybeLogNonAiCardBugfixDiagnostic(diagnostic) {
   console.debug('Northline Non-AI Card Bugfix Diagnostic', diagnostic)
 }
 
-function buildSourceNotificationRenderModel(suggestions) {
-  const groupMap = new Map()
+function getSafeFallbackRouteForSuggestion(suggestion, index, error) {
+  return {
+    section: 'Needs Review',
+    rank: 25 + index,
+    role: 'review',
+    demoted: true,
+    visibleTags: ['Issue', 'Data'],
+    title: cleanDisplayTitle(suggestion),
+    reason: `render route fallback: ${sanitizeRenderErrorMessage(error)}`,
+  }
+}
+
+function getFallbackRenderedNotificationsDiagnostic({
+  suggestions,
+  normalizationDiagnostic,
+  runtimeContext,
+  lastRenderError,
+}) {
+  return {
+    status: 'warning',
+    generatedAt: new Date().toISOString(),
+    currentTab: runtimeContext.currentTab || 'all',
+    responseOk: runtimeContext.responseOk ?? normalizationDiagnostic.responseOk,
+    responseKeysReceived:
+      runtimeContext.responseKeysReceived ?? normalizationDiagnostic.responseKeysReceived,
+    apiRoutedCardsExists: Boolean(normalizationDiagnostic.apiRoutedCardsExists),
+    apiActiveArrayExists: Boolean(normalizationDiagnostic.apiActiveArrayExists),
+    apiNeedsReviewArrayExists: Boolean(normalizationDiagnostic.apiNeedsReviewArrayExists),
+    apiContextArrayExists: Boolean(normalizationDiagnostic.apiContextArrayExists),
+    apiHiddenArrayExists: Boolean(normalizationDiagnostic.apiHiddenArrayExists),
+    routedCardsExists: true,
+    activeArrayExists: true,
+    needsReviewArrayExists: true,
+    contextArrayExists: true,
+    hiddenArrayExists: true,
+    activeCount: 0,
+    needsReviewCount: 0,
+    contextCount: 0,
+    hiddenCount: 0,
+    allCombinedCount: 0,
+    malformedCardCount: normalizationDiagnostic.malformedCardCount ?? 0,
+    skippedCardCount: normalizationDiagnostic.skippedCardCount ?? 0,
+    cacheUsed: Boolean(runtimeContext.cacheUsed),
+    cacheInvalidated: Boolean(runtimeContext.cacheInvalidated),
+    cacheInvalidationReason: runtimeContext.cacheInvalidationReason || '',
+    lastRenderError,
+    routeErrorCount: 0,
+    routeErrors: [],
+    firstCards: [],
+    dataPassedToFrontend: {
+      count: suggestions.length,
+      cards: suggestions.slice(0, 8).map((suggestion) =>
+        summarizeNotificationCardForDiagnostic(suggestion),
+      ),
+    },
+    routed: { Active: [], 'Needs Review': [], Context: [] },
+    rendered: { Active: [], 'Needs Review': [], Context: [] },
+    hidden: [],
+    hiddenRendered: [],
+    missingFromUi: [],
+    unexpectedRendered: [],
+    orderMismatches: [],
+    duplicateCards: [],
+  }
+}
+
+function getDiagnosticOrFallback(factory, fallback) {
+  try {
+    return factory()
+  } catch (error) {
+    return {
+      ...fallback,
+      status: 'warning',
+      generatedAt: new Date().toISOString(),
+      warnings: [
+        ...(Array.isArray(fallback?.warnings) ? fallback.warnings : []),
+        sanitizeRenderErrorMessage(error),
+      ],
+    }
+  }
+}
+
+function buildSourceNotificationRenderModel(
+  suggestions,
+  {
+    normalizationDiagnostic = emptyNotificationRenderNormalization,
+    runtimeContext = {},
+    lastRenderError = '',
+  } = {},
+) {
+  const routedEntriesByKey = {
+    active: [],
+    needsReview: [],
+    context: [],
+    hidden: [],
+  }
+  const routeErrors = []
   const coveredExamKeys = getLookAheadCoveredExamKeys(suggestions)
   const sourceSuppressedCardIds = getSourceSuppressedCardIds(suggestions)
-  const routedEntries = suggestions.map((suggestion, index) => ({
-    suggestion,
-    index,
-    route: getRouteLevelSuppression(suggestion, coveredExamKeys, sourceSuppressedCardIds) ?? routeNotificationCard(suggestion),
-  }))
+  const routedEntries = suggestions.map((suggestion, index) => {
+    try {
+      return {
+        suggestion,
+        index,
+        route: getRouteLevelSuppression(suggestion, coveredExamKeys, sourceSuppressedCardIds) ?? routeNotificationCard(suggestion),
+      }
+    } catch (error) {
+      const fallbackRoute = getSafeFallbackRouteForSuggestion(suggestion, index, error)
+      routeErrors.push({
+        id: String(suggestion.id ?? ''),
+        title: cleanDisplayTitle(suggestion),
+        error: sanitizeRenderErrorMessage(error),
+      })
+
+      return {
+        suggestion,
+        index,
+        route: fallbackRoute,
+      }
+    }
+  })
 
   maybeLogNotificationRoutingDiagnostics(suggestions, routedEntries)
 
   for (const { suggestion, route, index } of routedEntries) {
-    if (route.section === 'Hidden') {
-      continue
-    }
-
-    const groupName = route.section
-    const currentGroup = groupMap.get(groupName) ?? {
-      name: groupName,
-      suggestions: [],
-      routes: [],
-      indexes: [],
-    }
-
-    currentGroup.suggestions.push(suggestion)
-    currentGroup.routes.push(route)
-    currentGroup.indexes.push(index)
-    groupMap.set(groupName, currentGroup)
+    routedEntriesByKey[getRoutedCardsSectionKey(route.section)].push({
+      suggestion,
+      route,
+      index,
+    })
   }
 
-  const groups = Array.from(groupMap.values()).map((group) => {
-    const sortedEntries = sortRoutedSuggestionEntries(group.suggestions.map((suggestion, index) => ({
-      suggestion,
-      route: group.routes[index],
-      index: group.indexes[index],
-    })))
+  const sortedRoutedEntriesByKey = Object.fromEntries(
+    Object.entries(routedEntriesByKey).map(([key, entries]) => [
+      key,
+      sortRoutedSuggestionEntries(entries),
+    ]),
+  )
+  const routedCards = {
+    active: sortedRoutedEntriesByKey.active.map((entry) => entry.suggestion),
+    needsReview: sortedRoutedEntriesByKey.needsReview.map((entry) => entry.suggestion),
+    context: sortedRoutedEntriesByKey.context.map((entry) => entry.suggestion),
+    hidden: sortedRoutedEntriesByKey.hidden.map((entry) => entry.suggestion),
+  }
+  const groups = sourceGroupOrder
+    .map((groupName) => {
+      const key = getRoutedCardsSectionKey(groupName)
+      const entries = sortedRoutedEntriesByKey[key] ?? []
 
-    return {
-      ...group,
-      suggestions: sortedEntries.map((entry) => entry.suggestion),
-      routes: sortedEntries.map((entry) => entry.route),
-      indexes: sortedEntries.map((entry) => entry.index),
-    }
-  }).sort((left, right) => {
-    const leftIndex = sourceGroupOrder.indexOf(left.name)
-    const rightIndex = sourceGroupOrder.indexOf(right.name)
-    const safeLeftIndex = leftIndex === -1 ? sourceGroupOrder.length : leftIndex
-    const safeRightIndex = rightIndex === -1 ? sourceGroupOrder.length : rightIndex
-
-    return safeLeftIndex - safeRightIndex
-  })
-
-  const diagnostic = getRenderedNotificationsDiagnostic({
-    suggestions,
-    routedEntries,
-    groups,
-  })
-  const uiCardPolishDiagnostic = getUiCardPolishDiagnostic(groups)
-  const nonAiCardBugfixDiagnostic = getNonAiCardBugfixDiagnostic(groups, routedEntries)
+      return {
+        name: groupName,
+        suggestions: entries.map((entry) => entry.suggestion),
+        routes: entries.map((entry) => entry.route),
+        indexes: entries.map((entry) => entry.index),
+      }
+    })
+    .filter((group) => group.suggestions.length)
+  const allCards = [
+    ...routedCards.active,
+    ...routedCards.needsReview,
+    ...routedCards.context,
+  ]
+  const diagnostic = getDiagnosticOrFallback(
+    () => getRenderedNotificationsDiagnostic({
+      suggestions,
+      routedEntries,
+      groups,
+      routedCards,
+      normalizationDiagnostic,
+      runtimeContext,
+      routeErrors,
+      lastRenderError,
+    }),
+    getFallbackRenderedNotificationsDiagnostic({
+      suggestions,
+      normalizationDiagnostic,
+      runtimeContext,
+      lastRenderError: lastRenderError || 'Unable to build render diagnostic.',
+    }),
+  )
+  const uiCardPolishDiagnostic = getDiagnosticOrFallback(
+    () => getUiCardPolishDiagnostic(groups),
+    {
+      cardsWithProgressBars: [],
+      startFocusShown: [],
+      startFocusHidden: [],
+      weather: [],
+      health: [],
+      applicationProgressRendering: [],
+      todoistVisibleCategory: [],
+      hiddenPassedMealWindows: [],
+      hiddenPassedMealWindowsCount: 0,
+      brownEventActionLabels: [],
+      lookaheadCleanup: [],
+      warnings: [],
+    },
+  )
+  const nonAiCardBugfixDiagnostic = getDiagnosticOrFallback(
+    () => getNonAiCardBugfixDiagnostic(groups, routedEntries),
+    {
+      todayLocalDate: getLocalDateKey(new Date()),
+      examDateParsingSamples: [],
+      todayScheduleExamInclusions: [],
+      todoistVisibleCategoryLabels: [],
+      whoop: [],
+      applicationRendering: [],
+      repeatedStatusFieldsRemovedCount: 0,
+      examTopicMatches: [],
+      passedMealWindowsHiddenCount: 0,
+      weather: [],
+      brownEventActionLabels: [],
+      startFocusShownCards: [],
+      warnings: [],
+    },
+  )
 
   return {
     groups,
+    allCards,
+    routedCards,
     routedEntries,
     diagnostic,
     uiCardPolishDiagnostic,
@@ -4174,7 +4587,7 @@ function SuggestionCard({
   const SourceIcon = commonIconMap.source
   const isAiInsight = isAiInsightCard(suggestion)
   const template = isAiInsight ? null : getRoutedNotificationTemplate(suggestion)
-  const CategoryIcon = template?.icon || getSuggestionIcon(suggestion)
+  const CategoryIcon = template?.icon || getSuggestionIcon(suggestion) || commonIconMap.panelTitle
   const isBrownEventCard = normalizeCardKind(suggestion.cardType) === 'brown_event'
   const sourceUrl = isBrownEventCard ? null : getCardSourceUrl(suggestion)
   const showStartFocus = expanded && canStartFocusFromCard(suggestion)
@@ -4193,7 +4606,9 @@ function SuggestionCard({
   )
   const compactSubtitle = template?.subtitle || getCompactSubtitle(suggestion, scheduleSubtitleNow)
   const sourceFreshness = template?.source || getSourceFreshness(suggestion)
-  const tags = template?.visibleTags?.slice(0, 2) || getSuggestionTags(suggestion)
+  const tags = Array.isArray(template?.visibleTags)
+    ? template.visibleTags.slice(0, 2)
+    : getSuggestionTags(suggestion)
   const rawExpandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
   const expandedSections = template ? getPolishedExpandedSections(suggestion, rawExpandedSections) : rawExpandedSections
   const polishPanel = template ? <CardPolishPanel suggestion={suggestion} template={template} /> : null
@@ -4431,6 +4846,149 @@ function SuggestionCard({
   )
 }
 
+function NotificationRenderErrorState({ errorMessage, compact = false }) {
+  return (
+    <div className={`flex ${compact ? '' : 'min-h-full'} items-center justify-center rounded-[24px] border border-dashed border-rose-200/18 bg-rose-950/12 p-6 text-center`}>
+      <div className="max-w-[18rem]">
+        <p className="text-base font-semibold text-[color:var(--text-primary)]">
+          Unable to render notifications
+        </p>
+        {import.meta.env?.DEV && errorMessage ? (
+          <p className="mt-2 text-xs leading-5 text-[color:var(--text-muted)] [overflow-wrap:anywhere]">
+            {errorMessage}
+          </p>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+class NotificationTabErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { errorMessage: '' }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { errorMessage: sanitizeRenderErrorMessage(error) }
+  }
+
+  componentDidCatch(error) {
+    this.props.onRenderError?.(error)
+  }
+
+  componentDidUpdate(previousProps) {
+    if (previousProps.resetKey !== this.props.resetKey && this.state.errorMessage) {
+      this.setState({ errorMessage: '' })
+    }
+  }
+
+  render() {
+    if (this.state.errorMessage) {
+      return <NotificationRenderErrorState errorMessage={this.state.errorMessage} />
+    }
+
+    return this.props.children
+  }
+}
+
+class NotificationCardErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { errorMessage: '' }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { errorMessage: sanitizeRenderErrorMessage(error) }
+  }
+
+  componentDidCatch(error) {
+    this.props.onRenderError?.(error)
+  }
+
+  componentDidUpdate(previousProps) {
+    if (previousProps.resetKey !== this.props.resetKey && this.state.errorMessage) {
+      this.setState({ errorMessage: '' })
+    }
+  }
+
+  render() {
+    if (this.state.errorMessage) {
+      return (
+        <NotificationRenderErrorState
+          compact
+          errorMessage={this.state.errorMessage}
+        />
+      )
+    }
+
+    return this.props.children
+  }
+}
+
+function SourceNotificationGroups({
+  expandedIds,
+  groupCollapseState,
+  isAllSearchActive,
+  isFocusActive,
+  onDismiss,
+  onFeedbackChange,
+  onFeedbackClear,
+  onMarkHandled,
+  onRenderError,
+  onSnooze,
+  onStartFocus,
+  onToggle,
+  onToggleGroupCollapsed,
+  sourceGroups,
+}) {
+  return sourceGroups.map((group) => {
+    const isCollapsed = isAllSearchActive
+      ? false
+      : isGroupCollapsed(group.name, groupCollapseState)
+
+    return (
+      <section
+        key={group.name}
+        className="min-w-0 space-y-2"
+        data-notification-section-group={group.name}
+      >
+        <SourceGroupHeader
+          group={group}
+          isCollapsed={isCollapsed}
+          onToggleCollapsed={() => onToggleGroupCollapsed(group.name)}
+        />
+        {!isCollapsed
+          ? group.suggestions.map((suggestion, index) => (
+              <NotificationCardErrorBoundary
+                key={suggestion.id}
+                onRenderError={onRenderError}
+                resetKey={`${group.name}:${suggestion.id}:${suggestion.updatedAt ?? ''}`}
+              >
+                <SuggestionCard
+                  expanded={Boolean(expandedIds?.[suggestion.id])}
+                  feedbackEntry={null}
+                  isFocusActive={isFocusActive}
+                  onDismiss={() => onDismiss(suggestion)}
+                  onFeedbackChange={onFeedbackChange}
+                  onFeedbackClear={onFeedbackClear}
+                  onMarkHandled={onMarkHandled}
+                  onSnooze={onSnooze}
+                  onStartFocus={onStartFocus}
+                  onToggle={() => onToggle(suggestion.id)}
+                  renderIndex={index}
+                  renderSection={group.name}
+                  showFeedbackControls={false}
+                  suggestion={suggestion}
+                />
+              </NotificationCardErrorBoundary>
+            ))
+          : null}
+      </section>
+    )
+  })
+}
+
 export default function SuggestionFeed({
   activeSuggestionsTab,
   actionNotice,
@@ -4462,6 +5020,7 @@ export default function SuggestionFeed({
   onSearchChange,
   onToggle,
   refreshStatusDetail = '',
+  renderDiagnosticContext = {},
   undoLabel,
   searchValue = '',
   snoozedItems = [],
@@ -4471,7 +5030,9 @@ export default function SuggestionFeed({
 }) {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false)
   const [groupCollapseState, setGroupCollapseState] = useState(loadGroupCollapseState)
+  const [lastRenderError, setLastRenderError] = useState('')
   const isInsightsTab = activeSuggestionsTab === 'insights'
+  const safeSuggestions = Array.isArray(suggestions) ? suggestions : []
   const refreshTimestamp = formatRefreshTimestamp(lastRefreshedAt)
   const normalizedSearchValue = searchValue.trim()
   const isAllSearchActive = !isInsightsTab && Boolean(normalizedSearchValue)
@@ -4492,10 +5053,57 @@ export default function SuggestionFeed({
     : isRefreshing
       ? 'Refreshing suggestions'
       : 'Refresh suggestions'
-  const sourceRenderModel = isInsightsTab ? null : buildSourceNotificationRenderModel(suggestions)
+  const recordRenderError = (error) => {
+    const message = sanitizeRenderErrorMessage(error)
+
+    setLastRenderError((currentMessage) => currentMessage === message ? currentMessage : message)
+  }
+  const sourceInput = isInsightsTab
+    ? { suggestions: [], diagnostic: emptyNotificationRenderNormalization }
+    : normalizeNotificationSuggestionsForRender(suggestions)
+  let sourceRenderModel = null
+
+  if (!isInsightsTab) {
+    try {
+      sourceRenderModel = buildSourceNotificationRenderModel(sourceInput.suggestions, {
+        normalizationDiagnostic: sourceInput.diagnostic,
+        runtimeContext: renderDiagnosticContext,
+        lastRenderError,
+      })
+    } catch (error) {
+      const errorMessage = sanitizeRenderErrorMessage(error)
+
+      sourceRenderModel = {
+        groups: [],
+        allCards: [],
+        routedCards: {
+          active: [],
+          needsReview: [],
+          context: [],
+          hidden: [],
+        },
+        routedEntries: [],
+        diagnostic: getFallbackRenderedNotificationsDiagnostic({
+          suggestions: sourceInput.suggestions,
+          normalizationDiagnostic: sourceInput.diagnostic,
+          runtimeContext: renderDiagnosticContext,
+          lastRenderError: errorMessage,
+        }),
+        uiCardPolishDiagnostic: null,
+        nonAiCardBugfixDiagnostic: null,
+        lastRenderError: errorMessage,
+      }
+    }
+  }
+
   const sourceGroups = sourceRenderModel?.groups.filter((group) => group.suggestions.length) ?? []
-  const insightGroups = isInsightsTab ? groupInsightSuggestions(suggestions) : []
-  const isFullPanelState = (isInsightsTab && isRefreshing) || !suggestions.length
+  const sourceCardCount = sourceRenderModel?.allCards.length ?? 0
+  const visibleCardCount = isInsightsTab ? safeSuggestions.length : sourceCardCount
+  const insightGroups = isInsightsTab ? groupInsightSuggestions(safeSuggestions) : []
+  const isFullPanelState = (isInsightsTab && isRefreshing) || !visibleCardCount
+  const sourceRenderResetKey = sourceRenderModel?.allCards
+    .map((card) => `${card.id}:${card.updatedAt ?? ''}`)
+    .join('|') || 'empty'
 
   useEffect(() => {
     if (isInsightsTab || !sourceRenderModel?.diagnostic) {
@@ -4643,7 +5251,7 @@ export default function SuggestionFeed({
 
         {!isInsightsTab && refreshTimestamp ? (
           <p className="mt-3 text-[11px] text-[color:var(--text-soft)]">
-            Sources refreshed {refreshTimestamp} / {suggestions.length} card{suggestions.length === 1 ? '' : 's'}
+            Sources refreshed {refreshTimestamp} / {sourceCardCount} card{sourceCardCount === 1 ? '' : 's'}
           </p>
         ) : null}
 
@@ -4847,7 +5455,9 @@ export default function SuggestionFeed({
               </p>
             </div>
           </div>
-          ) : suggestions.length ? (
+          ) : !isInsightsTab && sourceRenderModel?.lastRenderError ? (
+          <NotificationRenderErrorState errorMessage={sourceRenderModel.lastRenderError} />
+          ) : visibleCardCount ? (
             isInsightsTab ? (
               insightGroups.map((group) => (
                 <section key={group.title} className="space-y-2">
@@ -4862,7 +5472,7 @@ export default function SuggestionFeed({
                     return (
                       <SuggestionCard
                         key={suggestion.id}
-                        expanded={Boolean(expandedIds[suggestion.id])}
+                        expanded={Boolean(expandedIds?.[suggestion.id])}
                         feedbackEntry={feedbackEntry}
                         isFocusActive={isFocusActive}
                         onDismiss={() => onDismiss(suggestion)}
@@ -4880,46 +5490,27 @@ export default function SuggestionFeed({
                 </section>
               ))
             ) : (
-              sourceGroups.map((group) => {
-                const isCollapsed = isAllSearchActive
-                  ? false
-                  : isGroupCollapsed(group.name, groupCollapseState)
-
-                return (
-                  <section
-                    key={group.name}
-                    className="min-w-0 space-y-2"
-                    data-notification-section-group={group.name}
-                  >
-                    <SourceGroupHeader
-                      group={group}
-                      isCollapsed={isCollapsed}
-                      onToggleCollapsed={() => toggleGroupCollapsed(group.name)}
-                    />
-                    {!isCollapsed
-                      ? group.suggestions.map((suggestion, index) => (
-                          <SuggestionCard
-                            key={suggestion.id}
-                            expanded={Boolean(expandedIds[suggestion.id])}
-                            feedbackEntry={null}
-                            isFocusActive={isFocusActive}
-                            onDismiss={() => onDismiss(suggestion)}
-                            onFeedbackChange={onFeedbackChange}
-                            onFeedbackClear={onFeedbackClear}
-                            onMarkHandled={onMarkHandled}
-                            onSnooze={onSnooze}
-                            onStartFocus={onStartFocus}
-                            onToggle={() => onToggle(suggestion.id)}
-                            renderIndex={index}
-                            renderSection={group.name}
-                            showFeedbackControls={false}
-                            suggestion={suggestion}
-                          />
-                        ))
-                      : null}
-                  </section>
-                )
-              })
+              <NotificationTabErrorBoundary
+                onRenderError={recordRenderError}
+                resetKey={sourceRenderResetKey}
+              >
+                <SourceNotificationGroups
+                  expandedIds={expandedIds}
+                  groupCollapseState={groupCollapseState}
+                  isAllSearchActive={isAllSearchActive}
+                  isFocusActive={isFocusActive}
+                  onDismiss={onDismiss}
+                  onFeedbackChange={onFeedbackChange}
+                  onFeedbackClear={onFeedbackClear}
+                  onMarkHandled={onMarkHandled}
+                  onRenderError={recordRenderError}
+                  onSnooze={onSnooze}
+                  onStartFocus={onStartFocus}
+                  onToggle={onToggle}
+                  onToggleGroupCollapsed={toggleGroupCollapsed}
+                  sourceGroups={sourceGroups}
+                />
+              </NotificationTabErrorBoundary>
             )
           ) : isInsightsTab ? (
           <div className="flex min-h-full items-center justify-center rounded-[24px] border border-dashed border-white/12 bg-black/8 p-8 text-center">

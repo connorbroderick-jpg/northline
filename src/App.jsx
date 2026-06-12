@@ -676,6 +676,10 @@ function getStatusLabel(status) {
 }
 
 function getCachedSourceSnapshot(cache, key) {
+  if (cache?.invalidated) {
+    return null
+  }
+
   return cache?.snapshots?.[key] && typeof cache.snapshots[key] === 'object'
     ? cache.snapshots[key]
     : null
@@ -810,6 +814,80 @@ function buildSourceRefreshErrorMessage(error, fallbackMessage) {
 }
 
 let sharedSourceRefreshPromise = null
+let lastSourceApiResponseDiagnosticKey = ''
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function getSafeObjectKeys(value) {
+  return isPlainObject(value) ? Object.keys(value).sort() : []
+}
+
+function getSettledResponseValue(result) {
+  return result?.status === 'fulfilled' && isPlainObject(result.value) ? result.value : null
+}
+
+function summarizeSourceApiResponse(result) {
+  const value = getSettledResponseValue(result)
+  const routedCards = isPlainObject(value?.routedCards) ? value.routedCards : null
+
+  return {
+    responseOk: result?.status === 'fulfilled',
+    responseKeys: getSafeObjectKeys(value),
+    routedCardsExists: Boolean(routedCards),
+    activeArrayExists: Array.isArray(routedCards?.active),
+    needsReviewArrayExists: Array.isArray(routedCards?.needsReview),
+    contextArrayExists: Array.isArray(routedCards?.context),
+    hiddenArrayExists: Array.isArray(routedCards?.hidden),
+  }
+}
+
+function buildSourceApiResponseDiagnostic(results = {}) {
+  const sources = Object.entries(results).reduce((diagnostic, [sourceKey, result]) => {
+    diagnostic[sourceKey] = summarizeSourceApiResponse(result)
+    return diagnostic
+  }, {})
+
+  return {
+    generatedAt: new Date().toISOString(),
+    sources,
+    responseOk: Object.values(sources).every((source) => source.responseOk),
+    responseKeysReceived: Object.fromEntries(
+      Object.entries(sources).map(([sourceKey, source]) => [sourceKey, source.responseKeys]),
+    ),
+    routedCardsExists: Object.values(sources).some((source) => source.routedCardsExists),
+    activeArrayExists: Object.values(sources).some((source) => source.activeArrayExists),
+    needsReviewArrayExists: Object.values(sources).some((source) => source.needsReviewArrayExists),
+    contextArrayExists: Object.values(sources).some((source) => source.contextArrayExists),
+    hiddenArrayExists: Object.values(sources).some((source) => source.hiddenArrayExists),
+  }
+}
+
+function maybeLogSourceApiResponseDiagnostic(diagnostic) {
+  if (!import.meta.env?.DEV || typeof window === 'undefined') {
+    return
+  }
+
+  window.__NORTHLINE_SOURCE_API_RESPONSE_DIAGNOSTIC__ = diagnostic
+
+  const diagnosticKey = JSON.stringify({
+    responseOk: diagnostic.responseOk,
+    responseKeysReceived: diagnostic.responseKeysReceived,
+    routedCardsExists: diagnostic.routedCardsExists,
+    activeArrayExists: diagnostic.activeArrayExists,
+    needsReviewArrayExists: diagnostic.needsReviewArrayExists,
+    contextArrayExists: diagnostic.contextArrayExists,
+    hiddenArrayExists: diagnostic.hiddenArrayExists,
+  })
+
+  if (diagnosticKey === lastSourceApiResponseDiagnosticKey) {
+    return
+  }
+
+  lastSourceApiResponseDiagnosticKey = diagnosticKey
+  console.debug('Northline Source API Response Diagnostic', diagnostic)
+}
 
 function runSharedSourceRefresh({ fallbackWeather, savedWeatherLocation }) {
   if (sharedSourceRefreshPromise) {
@@ -1893,6 +1971,14 @@ function App() {
   const autoDailyBriefingStateRef = useRef(autoDailyBriefingState)
   const backendStatusRef = useRef(backendStatus)
   const briefingStateRef = useRef(briefingState)
+  const sourceSnapshotCacheInvalidatedRef = useRef(Boolean(sourceSnapshotCache.invalidated))
+  const initialSourceSnapshotCacheUsedRef = useRef(
+    Boolean(
+      !sourceSnapshotCache.invalidated &&
+        sourceSnapshotCache.cachedAt &&
+        Object.keys(sourceSnapshotCache.snapshots ?? {}).length,
+    ),
+  )
   const latestSourceRefreshSummaryRef = useRef(null)
   const sourceRefreshAttemptedThisLoadRef = useRef(false)
   const sourceAutoRefreshOpenCheckScheduledRef = useRef(false)
@@ -2817,6 +2903,10 @@ function App() {
   useEffect(() => {
     autoDailyBriefingStateRef.current = autoDailyBriefingState
   }, [autoDailyBriefingState])
+
+  useEffect(() => {
+    sourceSnapshotCacheInvalidatedRef.current = Boolean(sourceSnapshotCache.invalidated)
+  }, [sourceSnapshotCache.invalidated])
 
   useEffect(() => {
     backendStatusRef.current = backendStatus
@@ -3984,10 +4074,13 @@ function App() {
     }
 
     if (Object.keys(cacheUpdates).length) {
+      sourceSnapshotCacheInvalidatedRef.current = false
       setSourceSnapshotCache((currentCache) =>
         saveSourceSnapshotCache({
           ...currentCache,
           cachedAt: new Date().toISOString(),
+          invalidated: false,
+          invalidationReason: '',
           snapshots: {
             ...(currentCache.snapshots ?? {}),
             ...cacheUpdates,
@@ -4406,6 +4499,7 @@ function App() {
       },
       savedWeatherLocation,
     })
+    const sourceApiResponseDiagnostic = buildSourceApiResponseDiagnostic(sourceRefreshSummary.results)
     const completedAt = new Date()
     const refreshStatus = sourceRefreshSummary.failedSources.length
       ? sourceRefreshSummary.failedSources.length >= 7
@@ -4413,8 +4507,12 @@ function App() {
         : 'partial'
       : 'success'
 
+    maybeLogSourceApiResponseDiagnostic(sourceApiResponseDiagnostic)
     applySourceRefreshSummary(sourceRefreshSummary)
-    latestSourceRefreshSummaryRef.current = sourceRefreshSummary
+    latestSourceRefreshSummaryRef.current = {
+      ...sourceRefreshSummary,
+      sourceApiResponseDiagnostic,
+    }
 
     if (!isJoiningExistingRefresh) {
       updateSourceAutoRefreshState((currentState) => ({
@@ -4449,8 +4547,13 @@ function App() {
     }
 
     const currentState = sourceAutoRefreshStateRef.current
+    const cacheInvalidated = sourceSnapshotCacheInvalidatedRef.current
 
-    if (!currentState.autoRefreshEnabled || !isSourceRefreshStale(currentState, new Date())) {
+    if (!cacheInvalidated && !currentState.autoRefreshEnabled) {
+      return null
+    }
+
+    if (!cacheInvalidated && !isSourceRefreshStale(currentState, new Date())) {
       return null
     }
 
@@ -4684,6 +4787,23 @@ function App() {
     12,
     Math.max(0, Number(backgroundPreferences.blurStrength) || 0),
   )
+  const sourceRenderDiagnosticContext = {
+    currentTab: activeSuggestionsTab,
+    responseOk: backendStatus.status === 'connected' || Boolean(sourceSnapshotCache.cachedAt),
+    responseKeysReceived: Object.fromEntries(
+      Object.values(SOURCE_CACHE_KEYS).map((cacheKey) => [
+        cacheKey,
+        getSafeObjectKeys(sourceSnapshotCache.snapshots?.[cacheKey]),
+      ]),
+    ),
+    cacheUsed:
+      initialSourceSnapshotCacheUsedRef.current &&
+      !sourceRefreshAttemptedThisLoadRef.current,
+    cacheInvalidated:
+      Boolean(sourceSnapshotCache.invalidated) ||
+      sourceSnapshotCacheInvalidatedRef.current,
+    cacheInvalidationReason: sourceSnapshotCache.invalidationReason || '',
+  }
 
   return (
     <main
@@ -4805,6 +4925,7 @@ function App() {
                 snoozedItems={localActionItems.snoozed}
                 statusMessage={briefingStatusMessage}
                 suggestions={visibleSuggestions}
+                renderDiagnosticContext={sourceRenderDiagnosticContext}
                 weekAheadButtonLabel={weekAheadButtonLabel}
               />
             </div>
