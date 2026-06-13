@@ -1895,7 +1895,7 @@ function getAssignmentTemplate(suggestion, base) {
     ? getStatusTag(suggestion)
     : 'Upcoming'
   const dueLabel = getAssignmentTimingPayload(suggestion)?.dueLabel || formatRelativeDue(suggestion.dueDate, suggestion.source)
-  const workload = cleanDisplayText(suggestion.estimatedTime).replace(/^(\d+)$/i, '$1 tasks')
+  const workload = formatAssignmentEstimateTextForDisplay(suggestion)
   const usefulWorkload = workload && !['Today', 'Tomorrow', 'Readiness', 'Weather'].includes(workload) ? workload : ''
 
   return {
@@ -3163,6 +3163,7 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
     .map(({ suggestion, section, route }) => {
       const timing = getAssignmentTimingPayload(suggestion)
       const template = getRoutedNotificationTemplate(suggestion)
+      const assignmentEstimateDiagnostic = getAssignmentEstimateDiagnosticEntry(suggestion)
       const todayScheduleItem = (scheduleContext?.today?.deadlines ?? []).find((deadline) =>
         deadline.type === 'assignment' && cleanDisplayText(deadline.title) === cleanDisplayTitle(suggestion),
       ) ?? null
@@ -3241,8 +3242,12 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
           sourceFieldUsedForInclusion: 'scheduleContext.today.deadlines',
           displayedText: todayScheduleItem ? `${todayScheduleItem.title} ${todayScheduleItem.timing}` : '',
         },
+        assignmentEstimateDiagnostic,
       }
     })
+  const assignmentEstimateDiagnostic = assignmentDueTimeSamples.map(
+    (entry) => entry.assignmentEstimateDiagnostic,
+  )
   const examDateParsingSamples = getExamDateParsingSamples(allCards, scheduleContext)
   const todayScheduleExamInclusions = getTodayScheduleExamInclusions(scheduleContext)
   const todoistVisibleCategoryLabels = visibleCards
@@ -3394,6 +3399,12 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
     }
   }
 
+  for (const entry of assignmentEstimateDiagnostic) {
+    if (entry.mislabeledAsTasks) {
+      warnings.push(`${entry.title || 'Assignment'} still renders estimate as tasks.`)
+    }
+  }
+
   return {
     status: warnings.length ? 'warning' : 'ok',
     generatedAt: new Date().toISOString(),
@@ -3403,6 +3414,7 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
     todayScheduleAssignmentInclusions: assignmentDueTimeSamples
       .filter((entry) => entry.todayScheduleIncluded)
       .map((entry) => ({ title: entry.title, dueLabel: entry.dueLabel, lookAheadDayBucket: entry.lookAheadDayBucket })),
+    assignmentEstimateDiagnostic,
     examDateParsingSamples,
     todayScheduleExamInclusions,
     todoistVisibleCategoryLabels,
@@ -3793,6 +3805,13 @@ function maybeLogNonAiCardBugfixDiagnostic(diagnostic) {
       entry.todayScheduleIncluded,
       entry.lookAheadDayBucket,
     ]),
+    assignmentEstimates: diagnostic.assignmentEstimateDiagnostic.map((entry) => [
+      entry.title,
+      entry.normalizedEstimatedHours,
+      entry.subtitleEstimateText,
+      entry.detailEstimateText,
+      entry.mislabeledAsTasks,
+    ]),
     exams: diagnostic.examDateParsingSamples.map((entry) => [
       entry.id,
       entry.parsedLocalExamDate,
@@ -4064,6 +4083,7 @@ function buildSourceNotificationRenderModel(
     {
       todayLocalDate: getLocalDateKey(new Date()),
       assignmentDueTimeSamples: [],
+      assignmentEstimateDiagnostic: [],
       midnightEdgeCaseLabel: '',
       todayScheduleAssignmentInclusions: [],
       examDateParsingSamples: [],
@@ -4512,6 +4532,48 @@ function getTopicMasteryModel(suggestion) {
     value: masteryPercent,
     terminalMuted: false,
     meaning: 'mastery',
+  }
+}
+
+function formatAssignmentEstimateTextForDisplay(suggestion) {
+  const normalizedEstimatedHours = cleanDisplayText(
+    suggestion?.sourcePayload?.normalizedEstimatedHours || suggestion?.estimatedTime,
+  )
+
+  if (!normalizedEstimatedHours) {
+    return ''
+  }
+
+  const numericMatch = normalizedEstimatedHours.match(/^\d+(?:\.\d+)?$/)
+
+  if (numericMatch) {
+    return `${numericMatch[0]} hr`
+  }
+
+  const hoursMatch = normalizedEstimatedHours.match(/^(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)$/i)
+
+  if (hoursMatch) {
+    return `${hoursMatch[1]} hr`
+  }
+
+  return normalizedEstimatedHours
+}
+
+function getAssignmentEstimateDiagnosticEntry(suggestion) {
+  const subtitleEstimateText = formatAssignmentEstimateTextForDisplay(suggestion)
+  const detailEstimateText = getVisualDetailChips(suggestion)
+    .find((chip) => chip.label === 'Estimate')
+    ?.value || subtitleEstimateText
+
+  return {
+    title: cleanDisplayTitle(suggestion),
+    rawEstimateFieldName: suggestion.sourcePayload?.rawEstimateFieldName || '',
+    rawEstimateValue: suggestion.sourcePayload?.rawEstimateValue ?? suggestion.estimatedTime ?? '',
+    normalizedEstimatedHours:
+      suggestion.sourcePayload?.normalizedEstimatedHours || subtitleEstimateText || '',
+    subtitleEstimateText,
+    detailEstimateText,
+    mislabeledAsTasks: /\btasks\b/i.test(`${subtitleEstimateText} ${detailEstimateText}`),
   }
 }
 

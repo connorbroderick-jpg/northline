@@ -9,15 +9,22 @@ import SuggestionFeed from './components/SuggestionFeed.jsx'
 import ThemeToggle from './components/ThemeToggle.jsx'
 import WeatherWidget from './components/WeatherWidget.jsx'
 import { getDailyQuote } from './data/quotes.js'
-import { useDailyBackground } from './hooks/useDailyBackground.js'
+import {
+  getDailyBackgroundDateKey,
+  normalizeBackgroundResponse,
+  useDailyBackground,
+} from './hooks/useDailyBackground.js'
 import {
   mockDataSources,
   mockWeather,
 } from './data/mockDashboard.js'
 import {
+  createSavedWallpaperFromBackground,
+  getSavedWallpaperById,
   loadBackgroundPreferences,
   normalizeBackgroundPreferences,
   saveBackgroundPreferences,
+  upsertSavedWallpaper,
 } from './utils/backgroundPreferences.js'
 import {
   createPromptSuggestion,
@@ -816,6 +823,7 @@ function buildSourceRefreshErrorMessage(error, fallbackMessage) {
 
 let sharedSourceRefreshPromise = null
 let lastSourceApiResponseDiagnosticKey = ''
+let lastWallpaperSettingsDiagnosticKey = ''
 
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
@@ -888,6 +896,34 @@ function maybeLogSourceApiResponseDiagnostic(diagnostic) {
 
   lastSourceApiResponseDiagnosticKey = diagnosticKey
   console.debug('Northline Source API Response Diagnostic', diagnostic)
+}
+
+function maybeLogWallpaperSettingsDiagnostic(diagnostic) {
+  if (!import.meta.env?.DEV || typeof window === 'undefined' || !diagnostic) {
+    return
+  }
+
+  window.__NORTHLINE_WALLPAPER_SETTINGS_DIAGNOSTIC__ = diagnostic
+
+  const diagnosticKey = JSON.stringify({
+    mode: diagnostic.mode,
+    dailyRefreshActive: diagnostic.dailyRefreshActive,
+    pinnedWallpaperId: diagnostic.pinnedWallpaperId,
+    currentWallpaperId: diagnostic.currentWallpaperId,
+    savedWallpaperCount: diagnostic.savedWallpaperCount,
+    provider: diagnostic.provider,
+    restoredFromPinned: diagnostic.restoredFromPinned,
+    restoredFromDaily: diagnostic.restoredFromDaily,
+    fallbackUsed: diagnostic.fallbackUsed,
+    settingsSavedWallpaperListRendered: diagnostic.settingsSavedWallpaperListRendered,
+  })
+
+  if (diagnosticKey === lastWallpaperSettingsDiagnosticKey) {
+    return
+  }
+
+  lastWallpaperSettingsDiagnosticKey = diagnosticKey
+  console.debug('Northline Wallpaper Settings Diagnostic', diagnostic)
 }
 
 function runSharedSourceRefresh({ fallbackWeather, savedWeatherLocation }) {
@@ -1855,6 +1891,8 @@ function App() {
     loadAiPreferenceProfile(new Date()),
   )
   const [backgroundPreferences, setBackgroundPreferences] = useState(loadBackgroundPreferences)
+  const [activeSavedWallpaperId, setActiveSavedWallpaperId] = useState('')
+  const [failedWallpaperImageUrl, setFailedWallpaperImageUrl] = useState('')
   const [localActionNotice, setLocalActionNotice] = useState('')
   const focusWidgetRef = useRef(null)
   const [restoredSourceCards, setRestoredSourceCards] = useState([])
@@ -1969,7 +2007,37 @@ function App() {
           message: '',
         }
   })
-  const dailyBackgroundState = useDailyBackground()
+  const pinnedWallpaper = useMemo(
+    () =>
+      getSavedWallpaperById(
+        backgroundPreferences.savedWallpapers,
+        backgroundPreferences.pinnedWallpaperId,
+      ),
+    [backgroundPreferences.pinnedWallpaperId, backgroundPreferences.savedWallpapers],
+  )
+  const sessionSavedWallpaper = useMemo(
+    () => getSavedWallpaperById(backgroundPreferences.savedWallpapers, activeSavedWallpaperId),
+    [activeSavedWallpaperId, backgroundPreferences.savedWallpapers],
+  )
+  const isPinnedWallpaperActive =
+    backgroundPreferences.wallpaperMode === 'pinned' && Boolean(pinnedWallpaper)
+  const dailyBackgroundState = useDailyBackground({
+    enabled: !isPinnedWallpaperActive,
+    onBackgroundChange: (nextBackground) => {
+      setBackgroundPreferences((currentPreferences) =>
+        normalizeBackgroundPreferences({
+          ...currentPreferences,
+          lastDailyRefreshDate: nextBackground?.dateKey || getDailyBackgroundDateKey(),
+        }),
+      )
+    },
+  })
+  const dailyBackground = dailyBackgroundState.background
+  const currentBackground =
+    pinnedWallpaper ||
+    sessionSavedWallpaper ||
+    normalizeBackgroundResponse(dailyBackground) ||
+    null
   const sourceAutoRefreshStateRef = useRef(sourceAutoRefreshState)
   const autoDailyBriefingStateRef = useRef(autoDailyBriefingState)
   const backendStatusRef = useRef(backendStatus)
@@ -2947,6 +3015,107 @@ function App() {
   }, [backgroundPreferences])
 
   useEffect(() => {
+    if (
+      activeSavedWallpaperId &&
+      !getSavedWallpaperById(backgroundPreferences.savedWallpapers, activeSavedWallpaperId)
+    ) {
+      setActiveSavedWallpaperId('')
+    }
+  }, [activeSavedWallpaperId, backgroundPreferences.savedWallpapers])
+
+  useEffect(() => {
+    if (!currentBackground?.imageUrl || (!isPinnedWallpaperActive && !sessionSavedWallpaper)) {
+      setFailedWallpaperImageUrl('')
+      return undefined
+    }
+
+    let isCancelled = false
+    const image = new Image()
+
+    image.onload = () => {
+      if (!isCancelled) {
+        setFailedWallpaperImageUrl('')
+      }
+    }
+
+    image.onerror = () => {
+      if (isCancelled) {
+        return
+      }
+
+      setFailedWallpaperImageUrl(currentBackground.imageUrl)
+
+      if (isPinnedWallpaperActive) {
+        setActiveSavedWallpaperId('')
+        setBackgroundPreferences((currentPreferences) =>
+          normalizeBackgroundPreferences({
+            ...currentPreferences,
+            wallpaperMode: 'daily',
+            pinnedWallpaperId: '',
+            currentWallpaperId: '',
+          }),
+        )
+        return
+      }
+
+      setActiveSavedWallpaperId('')
+    }
+
+    image.src = currentBackground.imageUrl
+
+    return () => {
+      isCancelled = true
+      image.onload = null
+      image.onerror = null
+    }
+  }, [currentBackground, isPinnedWallpaperActive, sessionSavedWallpaper])
+
+  useEffect(() => {
+    const wallpaperSettingsDiagnostic = {
+      mode: isPinnedWallpaperActive ? 'pinned' : 'daily',
+      dailyRefreshActive: !isPinnedWallpaperActive,
+      pinnedWallpaperId: backgroundPreferences.pinnedWallpaperId || null,
+      currentWallpaperId:
+        currentBackground?.id ||
+        activeSavedWallpaperId ||
+        backgroundPreferences.currentWallpaperId ||
+        null,
+      savedWallpaperCount: backgroundPreferences.savedWallpapers.length,
+      currentWallpaperSaved: Boolean(
+        currentBackground?.id &&
+        getSavedWallpaperById(backgroundPreferences.savedWallpapers, currentBackground.id),
+      ),
+      pinnedWallpaperExists: Boolean(pinnedWallpaper),
+      lastDailyRefreshDate:
+        backgroundPreferences.lastDailyRefreshDate ||
+        dailyBackground?.dateKey ||
+        '',
+      provider: currentBackground?.provider || '',
+      restoredFromPinned: isPinnedWallpaperActive,
+      restoredFromDaily: !isPinnedWallpaperActive,
+      fallbackUsed:
+        !currentBackground?.imageUrl ||
+        failedWallpaperImageUrl === currentBackground?.imageUrl,
+      saveCurrentAvailable: Boolean(currentBackground?.imageUrl),
+      pinCurrentAvailable: Boolean(currentBackground?.imageUrl),
+      settingsSavedWallpaperListRendered: backgroundPreferences.savedWallpapers.length > 0,
+    }
+
+    maybeLogWallpaperSettingsDiagnostic(wallpaperSettingsDiagnostic)
+  }, [
+    activeSavedWallpaperId,
+    backgroundPreferences.currentWallpaperId,
+    backgroundPreferences.lastDailyRefreshDate,
+    backgroundPreferences.pinnedWallpaperId,
+    backgroundPreferences.savedWallpapers,
+    currentBackground,
+    dailyBackground,
+    failedWallpaperImageUrl,
+    isPinnedWallpaperActive,
+    pinnedWallpaper,
+  ])
+
+  useEffect(() => {
     saveFocusGoal(focusGoalMinutes)
   }, [focusGoalMinutes])
 
@@ -3281,6 +3450,126 @@ function App() {
 
   const toggleTheme = () => {
     setTheme((currentTheme) => (currentTheme === 'dark' ? 'light' : 'dark'))
+  }
+
+  const persistWallpaper = (wallpaper) => {
+    const savedWallpaper = createSavedWallpaperFromBackground(wallpaper)
+
+    if (!savedWallpaper) {
+      return null
+    }
+
+    setBackgroundPreferences((currentPreferences) =>
+      normalizeBackgroundPreferences({
+        ...currentPreferences,
+        savedWallpapers: upsertSavedWallpaper(currentPreferences.savedWallpapers, savedWallpaper),
+      }),
+    )
+
+    return savedWallpaper
+  }
+
+  const handleSaveCurrentWallpaper = () => {
+    const savedWallpaper = persistWallpaper(currentBackground)
+
+    if (!savedWallpaper) {
+      return
+    }
+  }
+
+  const handlePinCurrentWallpaper = () => {
+    const savedWallpaper = persistWallpaper(currentBackground)
+
+    if (!savedWallpaper) {
+      return
+    }
+
+    setActiveSavedWallpaperId(savedWallpaper.id)
+    setBackgroundPreferences((currentPreferences) =>
+      normalizeBackgroundPreferences({
+        ...currentPreferences,
+        wallpaperMode: 'pinned',
+        pinnedWallpaperId: savedWallpaper.id,
+        currentWallpaperId: savedWallpaper.id,
+        savedWallpapers: upsertSavedWallpaper(currentPreferences.savedWallpapers, savedWallpaper),
+      }),
+    )
+  }
+
+  const handleSetSavedWallpaperCurrent = (wallpaperId) => {
+    const savedWallpaper = getSavedWallpaperById(backgroundPreferences.savedWallpapers, wallpaperId)
+
+    if (!savedWallpaper) {
+      return
+    }
+
+    setActiveSavedWallpaperId(savedWallpaper.id)
+  }
+
+  const handlePinSavedWallpaper = (wallpaperId) => {
+    const savedWallpaper = getSavedWallpaperById(backgroundPreferences.savedWallpapers, wallpaperId)
+
+    if (!savedWallpaper) {
+      return
+    }
+
+    setActiveSavedWallpaperId(savedWallpaper.id)
+    setBackgroundPreferences((currentPreferences) =>
+      normalizeBackgroundPreferences({
+        ...currentPreferences,
+        wallpaperMode: 'pinned',
+        pinnedWallpaperId: savedWallpaper.id,
+        currentWallpaperId: savedWallpaper.id,
+      }),
+    )
+  }
+
+  const handleUnpinWallpaper = () => {
+    setActiveSavedWallpaperId('')
+    setBackgroundPreferences((currentPreferences) =>
+      normalizeBackgroundPreferences({
+        ...currentPreferences,
+        wallpaperMode: 'daily',
+        pinnedWallpaperId: '',
+        currentWallpaperId: '',
+      }),
+    )
+  }
+
+  const handleRemoveSavedWallpaper = (wallpaperId) => {
+    setBackgroundPreferences((currentPreferences) => {
+      const savedWallpapers = (currentPreferences.savedWallpapers ?? []).filter(
+        (entry) => entry.id !== wallpaperId,
+      )
+      const removedPinned = currentPreferences.pinnedWallpaperId === wallpaperId
+      const removedCurrent = currentPreferences.currentWallpaperId === wallpaperId
+
+      return normalizeBackgroundPreferences({
+        ...currentPreferences,
+        wallpaperMode: removedPinned ? 'daily' : currentPreferences.wallpaperMode,
+        pinnedWallpaperId: removedPinned ? '' : currentPreferences.pinnedWallpaperId,
+        currentWallpaperId: removedCurrent ? '' : currentPreferences.currentWallpaperId,
+        savedWallpapers,
+      })
+    })
+
+    setActiveSavedWallpaperId((currentId) => (currentId === wallpaperId ? '' : currentId))
+  }
+
+  const handleBackgroundRefresh = async () => {
+    const refreshedBackground = await dailyBackgroundState.refreshBackground()
+
+    if (refreshedBackground && !isPinnedWallpaperActive) {
+      setActiveSavedWallpaperId('')
+      setBackgroundPreferences((currentPreferences) =>
+        normalizeBackgroundPreferences({
+          ...currentPreferences,
+          currentWallpaperId: '',
+          lastDailyRefreshDate:
+            refreshedBackground.dateKey || getDailyBackgroundDateKey(),
+        }),
+      )
+    }
   }
 
   const handleBackgroundPreferenceChange = (updates) => {
@@ -4779,11 +5068,13 @@ function App() {
     return () => window.clearTimeout(timeoutId)
   }, [backendStatus.status])
 
-  const dailyBackground = dailyBackgroundState.background
-  const isDailyBackgroundVisible =
+  const isActiveBackgroundVisible =
     backgroundPreferences.mode === 'daily' &&
-    dailyBackground?.provider === 'pexels' &&
-    dailyBackgroundState.isImageReady
+    Boolean(currentBackground?.imageUrl) &&
+    failedWallpaperImageUrl !== currentBackground?.imageUrl &&
+    (isPinnedWallpaperActive ||
+      Boolean(sessionSavedWallpaper) ||
+      dailyBackgroundState.isImageReady)
   const staticBackgroundImage =
     theme === 'dark'
       ? 'url(/backgrounds/signal-dark.jpg)'
@@ -4824,10 +5115,10 @@ function App() {
         ),
         '--signal-background-blur': `${backgroundBlurStrength}px`,
         '--signal-background-blur-scale': backgroundBlurStrength > 0 ? '1.035' : '1',
-        '--signal-daily-background-image': isDailyBackgroundVisible
-          ? getCssBackgroundUrl(dailyBackground.desktopImageUrl || dailyBackground.imageUrl)
+        '--signal-daily-background-image': isActiveBackgroundVisible
+          ? getCssBackgroundUrl(currentBackground.imageUrl)
           : 'none',
-        '--signal-daily-background-opacity': isDailyBackgroundVisible ? 1 : 0,
+        '--signal-daily-background-opacity': isActiveBackgroundVisible ? 1 : 0,
       }}
     >
       <div className="signal-background-base" aria-hidden="true" />
@@ -4937,9 +5228,9 @@ function App() {
               />
             </div>
             <BackgroundAttribution
-              background={dailyBackground}
+              background={currentBackground}
               className="mt-2 shrink-0 px-3"
-              isVisible={isDailyBackgroundVisible}
+              isVisible={isActiveBackgroundVisible}
             />
           </aside>
         </div>
@@ -4948,7 +5239,7 @@ function App() {
       <DataSourcesPanel
         aiPreferenceProfile={aiPreferenceProfile}
         autoDailyBriefingState={autoDailyBriefingState}
-        background={dailyBackground}
+        background={currentBackground}
         backgroundPreferences={backgroundPreferences}
         backgroundRefreshState={{
           cooldownSeconds: dailyBackgroundState.refreshCooldownSeconds,
@@ -4961,12 +5252,18 @@ function App() {
         onAiPreferenceChange={handleAiPreferenceChange}
         onAutoDailyBriefingChange={handleAutoDailyBriefingSettingChange}
         onBackgroundPreferenceChange={handleBackgroundPreferenceChange}
-        onBackgroundRefresh={dailyBackgroundState.refreshBackground}
+        onBackgroundRefresh={handleBackgroundRefresh}
+        onPinCurrentWallpaper={handlePinCurrentWallpaper}
+        onPinSavedWallpaper={handlePinSavedWallpaper}
         onClose={() => setIsSourcesPanelOpen(false)}
         onConnectWhoop={handleConnectWhoop}
         onDisconnectWhoop={handleDisconnectWhoop}
+        onRemoveSavedWallpaper={handleRemoveSavedWallpaper}
         onResetAiUsage={handleResetAiUsage}
+        onSaveCurrentWallpaper={handleSaveCurrentWallpaper}
+        onSetSavedWallpaperCurrent={handleSetSavedWallpaperCurrent}
         onSourceAutoRefreshChange={handleSourceAutoRefreshSettingChange}
+        onUnpinWallpaper={handleUnpinWallpaper}
         sources={dataSources}
         sourceAutoRefreshState={sourceAutoRefreshState}
       />

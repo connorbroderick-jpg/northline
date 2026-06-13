@@ -6,7 +6,7 @@ import {
 
 const BACKGROUND_CACHE_STORAGE_KEY = 'northline-daily-background-cache-v1'
 
-function getDateKey(date = new Date()) {
+export function getDailyBackgroundDateKey(date = new Date()) {
   const year = date.getFullYear()
   const month = String(date.getMonth() + 1).padStart(2, '0')
   const day = String(date.getDate()).padStart(2, '0')
@@ -38,7 +38,7 @@ function normalizeUrl(value) {
   return ''
 }
 
-function normalizeBackgroundResponse(value) {
+export function normalizeBackgroundResponse(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return null
   }
@@ -104,7 +104,7 @@ function loadCachedBackground() {
     const parsedValue = storedValue ? JSON.parse(storedValue) : null
     const background = normalizeBackgroundResponse(parsedValue?.background)
 
-    return background?.dateKey === getDateKey() ? background : null
+    return background?.dateKey === getDailyBackgroundDateKey() ? background : null
   } catch {
     return null
   }
@@ -134,7 +134,11 @@ function saveCachedBackground(background) {
   }
 }
 
-export function useDailyBackground() {
+export function useDailyBackground(options = {}) {
+  const {
+    enabled = true,
+    onBackgroundChange,
+  } = options
   const [background, setBackground] = useState(loadCachedBackground)
   const [isLoading, setIsLoading] = useState(!background)
   const [isRefreshing, setIsRefreshing] = useState(false)
@@ -155,6 +159,10 @@ export function useDailyBackground() {
       : 0
 
   useEffect(() => {
+    if (!enabled) {
+      return undefined
+    }
+
     let isCancelled = false
 
     const loadBackground = async () => {
@@ -169,6 +177,7 @@ export function useDailyBackground() {
           setBackground(nextBackground)
           saveCachedBackground(nextBackground)
           setRequestError('')
+          onBackgroundChange?.(nextBackground)
         } else {
           setRequestError('Daily background response was malformed.')
         }
@@ -192,7 +201,7 @@ export function useDailyBackground() {
     return () => {
       isCancelled = true
     }
-  }, [])
+  }, [enabled, onBackgroundChange])
 
   useEffect(() => {
     if (!refreshCooldownUntil || refreshCooldownSeconds <= 0) {
@@ -242,6 +251,12 @@ export function useDailyBackground() {
   }, [background])
 
   const refreshBackground = async () => {
+    if (!enabled) {
+      setRefreshMessage('')
+      setRefreshError('Pinned wallpaper is active. Unpin to resume daily refresh.')
+      return null
+    }
+
     if (isRefreshing || refreshCooldownSeconds > 0) {
       return
     }
@@ -268,7 +283,8 @@ export function useDailyBackground() {
         saveCachedBackground(nextBackground)
         setRefreshMessage('Background refreshed.')
         setRequestError('')
-        return
+        onBackgroundChange?.(nextBackground)
+        return nextBackground
       }
 
       if (!background) {
@@ -277,12 +293,14 @@ export function useDailyBackground() {
       }
 
       setRefreshError(nextBackground.error || 'Unable to refresh the background.')
+      return nextBackground
     } catch (error) {
       setRefreshError(
         error instanceof Error
           ? error.message
           : 'Unable to refresh the background.',
       )
+      return null
     } finally {
       setIsRefreshing(false)
     }
@@ -291,7 +309,7 @@ export function useDailyBackground() {
   return {
     background,
     isImageReady: Boolean(background?.imageUrl && readyImageUrl === background.imageUrl),
-    isLoading,
+    isLoading: enabled ? isLoading : false,
     isRefreshing,
     refreshBackground,
     refreshCooldownSeconds,

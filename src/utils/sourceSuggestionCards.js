@@ -500,6 +500,28 @@ function formatWorkloadFragment(value) {
   return /^\d+$/.test(text) ? `${text} tasks` : text
 }
 
+function formatAssignmentEstimatedHours(value) {
+  const text = cleanText(value, 80)
+
+  if (!text) {
+    return ''
+  }
+
+  const numericMatch = text.match(/^\d+(?:\.\d+)?$/)
+
+  if (numericMatch) {
+    return `${numericMatch[0]} hr`
+  }
+
+  const hoursMatch = text.match(/^(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)$/i)
+
+  if (hoursMatch) {
+    return `${hoursMatch[1]} hr`
+  }
+
+  return text
+}
+
 function getTodoistDateTitlePrefix(task) {
   if (!task.dueDate) {
     return 'Stale Task'
@@ -2630,7 +2652,10 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
 
   for (const assignment of assignmentCandidates) {
     const isOverdue = Boolean(assignment.isOverdue)
-    const assignmentWorkload = formatWorkloadFragment(assignment.estimatedTimeCommitment || assignment.timeLeft)
+    const normalizedEstimatedHours = formatAssignmentEstimatedHours(assignment.estimatedTimeCommitment)
+    const assignmentWorkload =
+      normalizedEstimatedHours ||
+      formatWorkloadFragment(assignment.estimatedTimeCommitment || assignment.timeLeft)
     const assignmentFragments = [
       assignment.dueLabel || (assignment.daysUntilDue !== null ? formatDueFragment(assignment.daysUntilDue, assignment.dueDateObject) : ''),
       assignmentWorkload,
@@ -2646,8 +2671,10 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       assignment.type ? { label: 'Type', value: assignment.type } : null,
       assignment.status ? { label: 'Status', value: assignment.status } : null,
       assignment.dueLabel ? { label: 'Due', value: assignment.dueLabel } : null,
-      assignment.estimatedTimeCommitment
-        ? { label: 'Estimated time', value: assignment.estimatedTimeCommitment }
+      normalizedEstimatedHours
+        ? { label: 'Estimated time', value: normalizedEstimatedHours }
+        : assignment.estimatedTimeCommitment
+          ? { label: 'Estimated time', value: assignment.estimatedTimeCommitment }
         : null,
       { label: 'Priority', value: assignment.priority },
     ].filter(Boolean)
@@ -2682,7 +2709,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         actionLabel: 'Plan the assignment',
         source: 'Google Sheets',
         sourceStatus,
-        estimatedTime: assignment.estimatedTimeCommitment || '30 min',
+        estimatedTime: normalizedEstimatedHours || assignment.estimatedTimeCommitment || '30 min',
         dueDate: assignment.hasDueTime
           ? formatLocalDateTimeValue(assignment.dueDateTimeObject)
           : assignment.rawDueDate,
@@ -2702,6 +2729,9 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
           course: assignment.course ?? '',
           status: assignment.status ?? '',
           priority: assignment.priority,
+          rawEstimateFieldName: 'estimatedTimeCommitment',
+          rawEstimateValue: assignment.estimatedTimeCommitment ?? '',
+          normalizedEstimatedHours,
           rawDueDate: assignment.rawDueDate,
           rawDueTime: assignment.rawDueTime,
           actualDueDateLocal: assignment.actualDueDateLocalLabel,

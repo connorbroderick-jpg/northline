@@ -498,10 +498,87 @@ function getBackgroundStatusLabel(background) {
   return 'Fallback'
 }
 
+function WallpaperPreview({ background, title }) {
+  if (!background?.imageUrl) {
+    return (
+      <div className="flex min-h-28 items-center justify-center rounded-[22px] border border-white/10 bg-white/5 px-4 text-center text-sm text-[color:var(--text-soft)]">
+        Wallpaper preview unavailable.
+      </div>
+    )
+  }
+
+  return (
+    <div className="overflow-hidden rounded-[22px] border border-white/10 bg-white/5">
+      <div
+        className="h-28 w-full bg-slate-950/35 bg-cover bg-center"
+        style={{ backgroundImage: `url("${background.imageUrl}")` }}
+        role="img"
+        aria-label={title}
+      />
+    </div>
+  )
+}
+
+function SavedWallpaperCard({
+  isActive,
+  isPinned,
+  onPin,
+  onRemove,
+  onSetCurrent,
+  wallpaper,
+}) {
+  const meta = wallpaper.credit || wallpaper.provider || 'Saved wallpaper'
+
+  return (
+    <article className="rounded-[22px] border border-white/10 bg-white/6 p-3">
+      <WallpaperPreview background={wallpaper} title={wallpaper.alt || meta} />
+      <div className="mt-3 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="truncate text-sm font-medium text-[color:var(--text-primary)]">
+            {meta}
+          </p>
+          <p className="mt-1 text-xs text-[color:var(--text-soft)]">
+            {isPinned ? 'Pinned wallpaper' : isActive ? 'Current wallpaper' : wallpaper.provider || 'Saved'}
+          </p>
+        </div>
+      </div>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button
+          type="button"
+          className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+          onClick={() => onSetCurrent?.(wallpaper.id)}
+        >
+          Set as current
+        </button>
+        <button
+          type="button"
+          className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+          onClick={() => onPin?.(wallpaper.id)}
+        >
+          Pin
+        </button>
+        <button
+          type="button"
+          className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+          onClick={() => onRemove?.(wallpaper.id)}
+        >
+          Remove
+        </button>
+      </div>
+    </article>
+  )
+}
+
 function BackgroundSettingsSection({
   background,
+  onPinCurrentWallpaper,
+  onPinSavedWallpaper,
   onPreferenceChange,
   onRefresh,
+  onRemoveSavedWallpaper,
+  onSaveCurrentWallpaper,
+  onSetSavedWallpaperCurrent,
+  onUnpinWallpaper,
   preferences,
   refreshState,
 }) {
@@ -518,16 +595,24 @@ function BackgroundSettingsSection({
     : refreshCooldownSeconds > 0
       ? `Refresh available in ${refreshCooldownSeconds}s.`
       : refreshState?.error || refreshState?.message || ''
+  const wallpaperModeLabel =
+    preferences.wallpaperMode === 'pinned' && preferences.pinnedWallpaperId
+      ? 'Pinned wallpaper active'
+      : 'Daily refresh active'
+  const savedWallpapers = Array.isArray(preferences.savedWallpapers)
+    ? preferences.savedWallpapers
+    : []
+  const currentWallpaperId = background?.id || ''
 
   return (
     <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
-            Background
+            Wallpaper
           </h3>
           <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
-            {statusLabel}
+            {wallpaperModeLabel} · {statusLabel}
           </p>
         </div>
         <button
@@ -561,6 +646,40 @@ function BackgroundSettingsSection({
           {refreshStatus}
         </p>
       ) : null}
+
+      <div className="mt-4 space-y-3">
+        <WallpaperPreview
+          background={background}
+          title={background?.alt || 'Current wallpaper preview'}
+        />
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-55"
+            onClick={onSaveCurrentWallpaper}
+            disabled={typeof onSaveCurrentWallpaper !== 'function' || !background?.imageUrl}
+          >
+            Save current
+          </button>
+          <button
+            type="button"
+            className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-55"
+            onClick={onPinCurrentWallpaper}
+            disabled={typeof onPinCurrentWallpaper !== 'function' || !background?.imageUrl}
+          >
+            Pin current
+          </button>
+          {preferences.wallpaperMode === 'pinned' && preferences.pinnedWallpaperId ? (
+            <button
+              type="button"
+              className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+              onClick={onUnpinWallpaper}
+            >
+              Unpin
+            </button>
+          ) : null}
+        </div>
+      </div>
 
       <div className="mt-4 grid gap-2 sm:grid-cols-3">
         {BACKGROUND_MODE_OPTIONS.map((option) => {
@@ -621,6 +740,37 @@ function BackgroundSettingsSection({
         </label>
       </div>
 
+      <div className="mt-5">
+        <div className="flex items-center justify-between gap-3">
+          <h4 className="text-sm font-semibold text-[color:var(--text-primary)]">
+            Saved wallpapers
+          </h4>
+          <p className="text-xs text-[color:var(--text-soft)]">
+            {savedWallpapers.length}
+          </p>
+        </div>
+
+        {savedWallpapers.length ? (
+          <div className="mt-3 grid gap-3">
+            {savedWallpapers.map((wallpaper) => (
+              <SavedWallpaperCard
+                key={wallpaper.id}
+                isActive={currentWallpaperId === wallpaper.id}
+                isPinned={preferences.pinnedWallpaperId === wallpaper.id}
+                onPin={onPinSavedWallpaper}
+                onRemove={onRemoveSavedWallpaper}
+                onSetCurrent={onSetSavedWallpaperCurrent}
+                wallpaper={wallpaper}
+              />
+            ))}
+          </div>
+        ) : (
+          <p className="mt-3 rounded-[22px] border border-white/10 bg-white/5 px-3 py-3 text-sm text-[color:var(--text-soft)]">
+            Save a wallpaper to keep it available here later.
+          </p>
+        )}
+      </div>
+
     </section>
   )
 }
@@ -635,12 +785,18 @@ export default function DataSourcesPanel({
   onClose,
   onAiPreferenceChange,
   onAutoDailyBriefingChange,
+  onPinCurrentWallpaper,
+  onPinSavedWallpaper,
   onBackgroundRefresh,
   onBackgroundPreferenceChange,
   onConnectWhoop,
   onDisconnectWhoop,
+  onRemoveSavedWallpaper,
   onResetAiUsage,
+  onSaveCurrentWallpaper,
+  onSetSavedWallpaperCurrent,
   onSourceAutoRefreshChange,
+  onUnpinWallpaper,
   backgroundRefreshState,
   sources,
   sourceAutoRefreshState,
@@ -695,8 +851,14 @@ export default function DataSourcesPanel({
           <div className="signal-scrollbar flex-1 space-y-3 overflow-y-auto px-5 py-5 sm:px-6">
             <BackgroundSettingsSection
               background={background}
+              onPinCurrentWallpaper={onPinCurrentWallpaper}
+              onPinSavedWallpaper={onPinSavedWallpaper}
               onPreferenceChange={onBackgroundPreferenceChange}
               onRefresh={onBackgroundRefresh}
+              onRemoveSavedWallpaper={onRemoveSavedWallpaper}
+              onSaveCurrentWallpaper={onSaveCurrentWallpaper}
+              onSetSavedWallpaperCurrent={onSetSavedWallpaperCurrent}
+              onUnpinWallpaper={onUnpinWallpaper}
               preferences={backgroundPreferences}
               refreshState={backgroundRefreshState}
             />
