@@ -7,7 +7,7 @@ const SHEET_DEFINITIONS = [
   {
     key: 'assignments',
     tabName: 'Assignments',
-    range: 'Assignments!A:I',
+    range: 'Assignments!A:J',
     columns: [
       'assignment',
       'status',
@@ -18,6 +18,7 @@ const SHEET_DEFINITIONS = [
       'type',
       'estimatedTimeCommitment',
       'notes',
+      'dueTime',
     ],
   },
   {
@@ -112,6 +113,7 @@ const COLUMN_ALIASES = {
   course: ['course'],
   deadline: ['deadline'],
   dueDate: ['due date', 'due'],
+  dueTime: ['due time', 'time due'],
   estimatedTimeCommitment: ['estimated time commitment', 'estimated time', 'time commitment'],
   hoursPerWeek: ['hours', 'hours per week', 'hours/week', 'hr per week', 'minimum hours', 'weekly minimum'],
   item: ['item'],
@@ -418,6 +420,7 @@ function buildMockSheetsTabs() {
         assignment: 'Data structures problem set',
         status: 'In progress',
         dueDate: '2026-04-29',
+        dueTime: '11:59 PM',
         timeLeft: '1 day',
         course: 'CSCI 0200',
         priority: 'High',
@@ -432,6 +435,7 @@ function buildMockSheetsTabs() {
         assignment: 'History reading response',
         status: 'Not started',
         dueDate: '2026-05-03',
+        dueTime: '',
         timeLeft: '5 days',
         course: 'HIST 0150',
         priority: 'Medium',

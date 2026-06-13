@@ -704,6 +704,7 @@ function getGoogleSheetsStateFromSnapshot(snapshot) {
     status,
     tabs: status === 'live' ? snapshot?.tabs ?? {} : {},
     tabErrors: snapshot?.tabErrors && typeof snapshot.tabErrors === 'object' ? snapshot.tabErrors : {},
+    tabDiagnostics: snapshot?.tabDiagnostics && typeof snapshot.tabDiagnostics === 'object' ? snapshot.tabDiagnostics : {},
     syncedAt: snapshot?.syncedAt ?? new Date().toISOString(),
     error: status === 'error' ? snapshot?.message || 'Unable to load Google Sheets data.' : '',
     message: snapshot?.message ?? '',
@@ -1895,6 +1896,7 @@ function App() {
           status: 'idle',
           tabs: {},
           tabErrors: {},
+          tabDiagnostics: {},
           syncedAt: null,
           error: '',
           message: '',
@@ -2063,9 +2065,9 @@ function App() {
         googleSheetsState.tabs,
         googleSheetsState.status,
         now,
-        { syncedAt: googleSheetsState.syncedAt },
+        { syncedAt: googleSheetsState.syncedAt, tabDiagnostics: googleSheetsState.tabDiagnostics },
       ),
-    [googleSheetsState.status, googleSheetsState.syncedAt, googleSheetsState.tabs, now],
+    [googleSheetsState.status, googleSheetsState.syncedAt, googleSheetsState.tabDiagnostics, googleSheetsState.tabs, now],
   )
   const googleCalendarSuggestions = useMemo(
     () => buildGoogleCalendarSuggestionCards(

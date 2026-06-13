@@ -384,6 +384,94 @@ function formatDueFragment(days, absoluteDate = null) {
   return `Due in ${days} day${days === 1 ? '' : 's'}`
 }
 
+function formatLocalDateTimeValue(value) {
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
+    return null
+  }
+
+  return `${formatLocalDateOnly(value)}T${String(value.getHours()).padStart(2, '0')}:${String(value.getMinutes()).padStart(2, '0')}:${String(value.getSeconds()).padStart(2, '0')}`
+}
+
+function formatDiagnosticLocalDateTime(value) {
+  const date = parseLocalDate(value)
+
+  if (!date) {
+    return null
+  }
+
+  return `${formatLocalDateOnly(date)} ${formatTime(date)}`
+}
+
+function parseSheetTimeParts(value) {
+  const text = cleanText(value, 40)
+
+  if (!text) {
+    return null
+  }
+
+  const lowered = text.toLowerCase()
+
+  if (lowered === 'midnight') {
+    return { hour: 0, minute: 0 }
+  }
+
+  if (lowered === 'noon') {
+    return { hour: 12, minute: 0 }
+  }
+
+  const twelveHour = lowered.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i)
+
+  if (twelveHour) {
+    let hour = Number(twelveHour[1])
+    const minute = Number(twelveHour[2] ?? 0)
+
+    if (hour < 1 || hour > 12 || minute < 0 || minute > 59) {
+      return null
+    }
+
+    if (twelveHour[3].toLowerCase() === 'am') {
+      hour = hour === 12 ? 0 : hour
+    } else if (hour !== 12) {
+      hour += 12
+    }
+
+    return { hour, minute }
+  }
+
+  const twentyFourHour = lowered.match(/^(\d{1,2}):(\d{2})$/)
+
+  if (!twentyFourHour) {
+    return null
+  }
+
+  const hour = Number(twentyFourHour[1])
+  const minute = Number(twentyFourHour[2])
+
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return null
+  }
+
+  return { hour, minute }
+}
+
+function combineLocalDateAndTime(date, timeParts) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime()) || !timeParts) {
+    return null
+  }
+
+  const combined = new Date(date)
+  combined.setHours(timeParts.hour, timeParts.minute, 0, 0)
+  return Number.isNaN(combined.getTime()) ? null : combined
+}
+
+function getRoundedHoursFromMinutes(minutes) {
+  if (!Number.isFinite(minutes)) {
+    return null
+  }
+
+  return Math.max(1, Math.round(Math.abs(minutes) / 60))
+}
+
 function getWaitingSummary(value) {
   const text = cleanText(value, 90)
 
@@ -580,6 +668,382 @@ function getDaysUntil(date, now) {
   const startOfTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
 
   return Math.ceil((startOfTarget - startOfToday) / DAY_IN_MS)
+}
+
+function formatAssignmentDueLabel(model) {
+  if (!model) {
+    return ''
+  }
+
+  if (model.isOverdue) {
+    if (model.hasDueTime && Number.isFinite(model.minutesUntilDue) && Math.abs(model.minutesUntilDue) < DAY_IN_MS / 60000) {
+      const overdueHours = getRoundedHoursFromMinutes(model.minutesUntilDue)
+      return `${overdueHours} hour${overdueHours === 1 ? '' : 's'} overdue`
+    }
+
+    const overdueDays = Math.max(1, Math.abs(model.lookAheadDayOffset ?? 0))
+    return `${overdueDays} day${overdueDays === 1 ? '' : 's'} overdue`
+  }
+
+  if (model.isDueAtMidnightTonight) {
+    return 'Due at midnight tonight'
+  }
+
+  if (model.isDueToday) {
+    if (model.hasDueTime) {
+      const timeLabel = formatTime(model.parsedDueDateTimeLocal)
+      const isTonight = model.parsedDueDateTimeLocal.getHours() >= 17
+      return timeLabel ? `${isTonight ? 'Due tonight' : 'Due today'} · ${timeLabel}` : isTonight ? 'Due tonight' : 'Due today'
+    }
+
+    return 'Due today'
+  }
+
+  if (model.isDueTomorrow) {
+    return model.hasDueTime
+      ? `Due tomorrow · ${formatTime(model.parsedDueDateTimeLocal)}`
+      : 'Due tomorrow'
+  }
+
+  if (model.hasDueTime && model.parsedDueDateTimeLocal) {
+    return `Due ${formatDate(model.parsedDueDateTimeLocal)} · ${formatTime(model.parsedDueDateTimeLocal)}`
+  }
+
+  return model.parsedDueDateLocal ? `Due ${formatDate(model.parsedDueDateLocal)}` : ''
+}
+
+function getAssignmentTimingModel(assignment, now = new Date()) {
+  const rawDueDate = cleanText(assignment?.dueDate, 40) || null
+  const rawDueTime = cleanText(assignment?.dueTime, 40) || null
+  const parsedDueDateLocal = parseSheetDateOnly(rawDueDate)
+  const parsedTimeParts = parseSheetTimeParts(rawDueTime)
+  const parsedDueDateTimeLocal = parsedDueDateLocal && parsedTimeParts
+    ? combineLocalDateAndTime(parsedDueDateLocal, parsedTimeParts)
+    : null
+  const hasDueTime = Boolean(parsedDueDateTimeLocal)
+  const lookAheadDayOffset = parsedDueDateLocal ? getDaysUntil(parsedDueDateLocal, now) : null
+  const lookAheadDayBucket = parsedDueDateLocal ? formatLocalDateOnly(parsedDueDateLocal) : null
+  const todayDateKey = formatLocalDateOnly(now)
+  const tomorrow = new Date(now)
+  tomorrow.setDate(tomorrow.getDate() + 1)
+  const tomorrowDateKey = formatLocalDateOnly(tomorrow)
+  const minutesUntilDue = parsedDueDateTimeLocal
+    ? Math.round((parsedDueDateTimeLocal.getTime() - now.getTime()) / 60000)
+    : null
+  const isOverdue = hasDueTime
+    ? minutesUntilDue < 0
+    : lookAheadDayOffset !== null && lookAheadDayOffset < 0
+  const isDueAtMidnightTonight = Boolean(
+    hasDueTime &&
+      lookAheadDayBucket === tomorrowDateKey &&
+      parsedDueDateTimeLocal.getHours() === 0 &&
+      parsedDueDateTimeLocal.getMinutes() === 0 &&
+      !isOverdue
+  )
+  const isDueToday = Boolean(
+    !isOverdue &&
+      parsedDueDateLocal &&
+      (lookAheadDayBucket === todayDateKey || isDueAtMidnightTonight)
+  )
+  const isDueTomorrow = Boolean(
+    !isOverdue &&
+      parsedDueDateLocal &&
+      lookAheadDayBucket === tomorrowDateKey &&
+      !isDueAtMidnightTonight
+  )
+  const dueLabel = formatAssignmentDueLabel({
+    parsedDueDateLocal,
+    parsedDueDateTimeLocal,
+    hasDueTime,
+    isOverdue,
+    isDueToday,
+    isDueTomorrow,
+    isDueAtMidnightTonight,
+    minutesUntilDue,
+    lookAheadDayOffset,
+  })
+
+  return {
+    rawDueDate,
+    rawDueTime,
+    parsedDueDateLocal,
+    parsedDueDateTimeLocal,
+    hasDueTime,
+    isDueToday,
+    isDueTomorrow,
+    isDueAtMidnightTonight,
+    isOverdue,
+    dueLabel,
+    minutesUntilDue,
+    hoursUntilDue: hasDueTime && Number.isFinite(minutesUntilDue)
+      ? getRoundedHoursFromMinutes(minutesUntilDue)
+      : null,
+    lookAheadDayBucket,
+    lookAheadDayOffset,
+    parsedDueDateLocalLabel: formatLocalDateOnly(parsedDueDateLocal),
+    parsedDueDateTimeLocalLabel: formatDiagnosticLocalDateTime(parsedDueDateTimeLocal),
+    currentLocalTime: formatDiagnosticLocalDateTime(now),
+  }
+}
+
+function shiftLocalDateByDays(date, days) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    return null
+  }
+
+  const next = new Date(date)
+  next.setDate(next.getDate() + days)
+  return next
+}
+
+function rawDueDateContainsTime(value) {
+  const text = cleanText(value, 60)
+  return /(?:t|\s)\d{1,2}:\d{2}(?::\d{2})?/i.test(text)
+}
+
+function getDueTimePartsFromDateTime(date) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    return null
+  }
+
+  return {
+    hour: date.getHours(),
+    minute: date.getMinutes(),
+  }
+}
+
+function getRawSheetAssignmentValue(header, assignment) {
+  const normalizedHeader = cleanText(header, 80).toLowerCase()
+
+  if (normalizedHeader.includes('assignment')) {
+    return assignment.assignment ?? ''
+  }
+  if (normalizedHeader.includes('status')) {
+    return assignment.status ?? ''
+  }
+  if (normalizedHeader.includes('deadline') || normalizedHeader.includes('due date') || normalizedHeader === 'due') {
+    return assignment.dueDate ?? ''
+  }
+  if (normalizedHeader.includes('due time') || normalizedHeader.includes('time due')) {
+    return assignment.dueTime ?? ''
+  }
+  if (normalizedHeader.includes('time left')) {
+    return assignment.timeLeft ?? ''
+  }
+  if (normalizedHeader.includes('course')) {
+    return assignment.course ?? ''
+  }
+  if (normalizedHeader.includes('priority')) {
+    return assignment.priority ?? ''
+  }
+  if (normalizedHeader === 'type') {
+    return assignment.type ?? ''
+  }
+  if (normalizedHeader.includes('hour') || normalizedHeader.includes('estimated time')) {
+    return assignment.estimatedTimeCommitment ?? ''
+  }
+  if (normalizedHeader.includes('note')) {
+    return assignment.notes ?? ''
+  }
+
+  return ''
+}
+
+function buildAssignmentDeadlineTracePayload(assignment, dueTiming, options = {}) {
+  const headers = Array.isArray(options.tabDiagnostics?.assignments?.headers)
+    ? options.tabDiagnostics.assignments.headers
+    : []
+  const rowValues = headers.map((header) => getRawSheetAssignmentValue(header, assignment))
+  const rawSheetRow = {
+    headers,
+    rowValues,
+    headerValuePairs: headers.map((header, index) => ({ header, value: rowValues[index] ?? '' })),
+  }
+  const sourceFieldNamesUsed = dueTiming.hasDueTime && !dueTiming.rawDueTime && rawDueDateContainsTime(dueTiming.rawDueDate)
+    ? ['dueDate']
+    : dueTiming.hasDueTime
+      ? ['dueDate', 'dueTime']
+      : ['dueDate']
+
+  return {
+    rawSheetRow,
+    parsedAssignment: {
+      title: assignment.assignment ?? '',
+      dueDate: assignment.dueDate ?? '',
+      dueTime: assignment.dueTime ?? '',
+      deadline: assignment.dueDate ?? '',
+      date: assignment.dueDate ?? '',
+      time: assignment.dueTime ?? '',
+      sourceFieldNamesUsed,
+      embeddedDueTimeInDueDate: rawDueDateContainsTime(dueTiming.rawDueDate),
+    },
+    normalizedAssignment: {
+      title: assignment.assignment ?? '',
+      rawDueDate: dueTiming.rawDueDate,
+      rawDueTime: dueTiming.rawDueTime,
+      parsedDueDateLocal: dueTiming.actualDueDateLocalLabel,
+      parsedDueDateTimeLocal: dueTiming.actualDueDateTimeLocalLabel,
+      hasDueTime: dueTiming.hasDueTime,
+      actualDueDateTimeLocal: dueTiming.actualDueDateTimeLocalLabel,
+      practicalDueDate: dueTiming.practicalDueDateLabel,
+      practicalDueDateReason: dueTiming.practicalDueDateReason,
+      dueLabel: dueTiming.dueLabel,
+      isDueToday: dueTiming.isDueOnPracticalToday || dueTiming.isActualDueToday,
+      isDueTomorrow: dueTiming.isDueOnPracticalTomorrow,
+      isOverdue: dueTiming.isOverdue,
+      lookAheadDayBucket: dueTiming.lookAheadDayBucket,
+    },
+  }
+}
+
+function formatAssignmentPracticalDueLabel(model) {
+  if (!model) {
+    return ''
+  }
+
+  if (model.isOverdue) {
+    if (model.hasDueTime && Number.isFinite(model.minutesUntilDue) && Math.abs(model.minutesUntilDue) < DAY_IN_MS / 60000) {
+      const overdueHours = getRoundedHoursFromMinutes(model.minutesUntilDue)
+      return `${overdueHours} hour${overdueHours === 1 ? '' : 's'} overdue`
+    }
+
+    const overdueDays = Math.max(1, Math.abs(model.lookAheadDayOffset ?? 0))
+    return `${overdueDays} day${overdueDays === 1 ? '' : 's'} overdue`
+  }
+
+  if (model.isDueAtMidnightTonight) {
+    return 'Due at midnight tonight'
+  }
+
+  if (model.isDueOnPracticalToday) {
+    if (model.hasDueTime) {
+      const timeLabel = formatTime(model.actualDueDateTimeLocal)
+
+      if (model.actualDueDateOffset === 1 && model.actualDueDateTimeLocal.getHours() < 12) {
+        return `Due tomorrow morning · ${timeLabel}`
+      }
+
+      const isTonight = model.actualDueDateTimeLocal.getHours() >= 17
+      return timeLabel ? `${isTonight ? 'Due tonight' : 'Due today'} · ${timeLabel}` : isTonight ? 'Due tonight' : 'Due today'
+    }
+
+    return 'Due today'
+  }
+
+  if (model.isDueOnPracticalTomorrow) {
+    return model.hasDueTime
+      ? `Due tomorrow · ${formatTime(model.actualDueDateTimeLocal)}`
+      : 'Due tomorrow'
+  }
+
+  if (model.hasDueTime && model.actualDueDateTimeLocal) {
+    return `Due ${formatDate(model.actualDueDateLocal)} · ${formatTime(model.actualDueDateTimeLocal)}`
+  }
+
+  return model.actualDueDateLocal ? `Due ${formatDate(model.actualDueDateLocal)}` : ''
+}
+
+function getAssignmentPracticalTimingModel(assignment, now = new Date()) {
+  const rawDueDate = cleanText(assignment?.dueDate, 40) || null
+  const rawDueTime = cleanText(assignment?.dueTime, 40) || null
+  const embeddedDueDateTimeLocal = !rawDueTime && rawDueDateContainsTime(rawDueDate)
+    ? parseSheetDate(rawDueDate)
+    : null
+  const actualDueDateLocal = embeddedDueDateTimeLocal ?? parseSheetDateOnly(rawDueDate)
+  const parsedTimeParts = parseSheetTimeParts(rawDueTime) || getDueTimePartsFromDateTime(embeddedDueDateTimeLocal)
+  const actualDueDateTimeLocal = embeddedDueDateTimeLocal || (actualDueDateLocal && parsedTimeParts
+    ? combineLocalDateAndTime(actualDueDateLocal, parsedTimeParts)
+    : null)
+  const hasDueTime = Boolean(actualDueDateTimeLocal)
+  const practicalDueDate = hasDueTime && parsedTimeParts.hour < 12
+    ? shiftLocalDateByDays(actualDueDateLocal, -1)
+    : actualDueDateLocal
+  const practicalDueDateReason = !hasDueTime
+    ? 'date_only_no_due_time'
+    : !rawDueTime && embeddedDueDateTimeLocal && parsedTimeParts.hour < 12
+      ? 'embedded_early_day_due_time_in_due_date_shifted_to_previous_workday'
+      : !rawDueTime && embeddedDueDateTimeLocal
+        ? 'embedded_afternoon_or_evening_due_time_in_due_date_kept_on_actual_date'
+        : parsedTimeParts.hour < 12
+      ? 'early_day_due_time_shifted_to_previous_workday'
+      : 'afternoon_or_evening_due_time_kept_on_actual_date'
+  const actualDueDateOffset = actualDueDateLocal ? getDaysUntil(actualDueDateLocal, now) : null
+  const lookAheadDayOffset = practicalDueDate ? getDaysUntil(practicalDueDate, now) : null
+  const lookAheadDayBucket = practicalDueDate ? formatLocalDateOnly(practicalDueDate) : null
+  const todayDateKey = formatLocalDateOnly(now)
+  const tomorrowDate = shiftLocalDateByDays(new Date(now.getFullYear(), now.getMonth(), now.getDate()), 1)
+  const tomorrowDateKey = formatLocalDateOnly(tomorrowDate)
+  const actualDueDateKey = formatLocalDateOnly(actualDueDateLocal)
+  const minutesUntilDue = actualDueDateTimeLocal
+    ? Math.round((actualDueDateTimeLocal.getTime() - now.getTime()) / 60000)
+    : null
+  const isOverdue = hasDueTime
+    ? minutesUntilDue < 0
+    : lookAheadDayOffset !== null && lookAheadDayOffset < 0
+  const isDueAtMidnightTonight = Boolean(
+    hasDueTime &&
+      actualDueDateKey === tomorrowDateKey &&
+      actualDueDateTimeLocal.getHours() === 0 &&
+      actualDueDateTimeLocal.getMinutes() === 0 &&
+      !isOverdue
+  )
+  const isDueOnPracticalToday = Boolean(
+    !isOverdue &&
+      practicalDueDate &&
+      lookAheadDayBucket === todayDateKey
+  )
+  const isDueOnPracticalTomorrow = Boolean(
+    !isOverdue &&
+      practicalDueDate &&
+      lookAheadDayBucket === tomorrowDateKey
+  )
+
+  return {
+    rawDueDate,
+    rawDueTime,
+    actualDueDateLocal,
+    actualDueDateTimeLocal,
+    hasDueTime,
+    practicalDueDate,
+    practicalDueDateReason,
+    isDueOnPracticalToday,
+    isDueOnPracticalTomorrow,
+    isOverdue,
+    dueLabel: formatAssignmentPracticalDueLabel({
+      actualDueDateLocal,
+      actualDueDateTimeLocal,
+      hasDueTime,
+      practicalDueDate,
+      isDueOnPracticalToday,
+      isDueOnPracticalTomorrow,
+      isOverdue,
+      isDueAtMidnightTonight,
+      minutesUntilDue,
+      lookAheadDayOffset,
+      actualDueDateOffset,
+    }),
+    minutesUntilDue,
+    hoursUntilDue: hasDueTime && Number.isFinite(minutesUntilDue)
+      ? getRoundedHoursFromMinutes(minutesUntilDue)
+      : null,
+    lookAheadDayBucket,
+    lookAheadDayOffset,
+    actualDueDateLocalLabel: formatLocalDateOnly(actualDueDateLocal),
+    actualDueDateTimeLocalLabel: formatDiagnosticLocalDateTime(actualDueDateTimeLocal),
+    practicalDueDateLabel: formatLocalDateOnly(practicalDueDate),
+    currentLocalTime: formatDiagnosticLocalDateTime(now),
+  }
+}
+
+function getAssignmentActualSortTime(assignment) {
+  const exactDueTime = assignment?.actualDueDateTimeLocal?.getTime?.()
+
+  if (Number.isFinite(exactDueTime)) {
+    return exactDueTime
+  }
+
+  const dateOnlyTime = assignment?.actualDueDateLocal?.getTime?.()
+  return Number.isFinite(dateOnlyTime) ? dateOnlyTime : Number.POSITIVE_INFINITY
 }
 
 function isSameLocalDay(date, comparisonDate) {
@@ -934,6 +1398,31 @@ function normalizeTopicLevelLabel(value) {
   return labels[normalizedLevel] ?? formatStatusLabel(value, '')
 }
 
+function getTopicMasteryPercent(value) {
+  const text = cleanText(value, 40)
+
+  if (!text) {
+    return null
+  }
+
+  const numericMatch = text.match(/(\d{1,3})(?:\s*%)?/)
+  const numericValue = numericMatch ? Number(numericMatch[1]) : Number.NaN
+
+  if (Number.isFinite(numericValue)) {
+    return Math.max(0, Math.min(100, numericValue))
+  }
+
+  const normalizedLevel = normalizeLookupKey(text)
+  const values = {
+    basic: 25,
+    intermediate: 50,
+    advanced: 75,
+    mastered: 100,
+  }
+
+  return values[normalizedLevel] ?? null
+}
+
 function isLowTopicMastery(value) {
   const normalizedLevel = normalizeLookupKey(value)
 
@@ -955,6 +1444,8 @@ function buildTopicLookup(topics = []) {
       title,
       status: normalizeTopicStatusLabel(topic.status),
       level: normalizeTopicLevelLabel(topic.level),
+      rawMasteryOrUnderstanding: cleanText(topic.mastery ?? topic.understanding ?? topic.level, 40),
+      masteryPercent: getTopicMasteryPercent(topic.mastery ?? topic.understanding ?? topic.level),
       studyBy: topic.reviewDate || topic.learnedDate || '',
       reviewDate: topic.reviewDate || '',
       learnedDate: topic.learnedDate || '',
@@ -1377,6 +1868,8 @@ function buildExamCards(exams, topics, now, metadataOptions, sourceStatus, creat
             title: topic.topic?.title ?? null,
             status: topic.topic?.status ?? null,
             level: topic.topic?.level ?? null,
+            rawMasteryOrUnderstanding: topic.topic?.rawMasteryOrUnderstanding ?? null,
+            masteryPercent: topic.topic?.masteryPercent ?? null,
             studyBy: topic.topic?.studyBy ?? null,
           })),
           needsReview: exam.needsReview,
@@ -2079,8 +2572,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
   const openAssignments = assignments
     .filter((assignment) => assignment.assignment && isOpenSheetStatus(assignment.status))
     .map((assignment) => {
-      const dueDate = parseSheetDate(assignment.dueDate)
-      const daysUntilDue = getDaysUntil(dueDate, now)
+      const dueTiming = getAssignmentPracticalTimingModel(assignment, now)
       const priority = getPriorityValue(assignment)
       const estimatedText = `${assignment.estimatedTimeCommitment} ${assignment.timeLeft}`.toLowerCase()
       const assignmentSearchText = `${assignment.assignment} ${assignment.type} ${assignment.notes}`.toLowerCase()
@@ -2091,11 +2583,14 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
 
       return {
         ...assignment,
-        dueDateObject: dueDate,
-        daysUntilDue,
+        dueDateObject: dueTiming.practicalDueDate,
+        actualDueDateObject: dueTiming.actualDueDateLocal,
+        dueDateTimeObject: dueTiming.actualDueDateTimeLocal,
+        daysUntilDue: dueTiming.lookAheadDayOffset,
         priority,
         hasHighWorkload,
         looksLikeExam,
+        ...dueTiming,
       }
     })
   const signalAssignments = openAssignments
@@ -2110,20 +2605,34 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         return (left.daysUntilDue ?? 99) - (right.daysUntilDue ?? 99)
       }
 
+      if (getAssignmentActualSortTime(left) !== getAssignmentActualSortTime(right)) {
+        return getAssignmentActualSortTime(left) - getAssignmentActualSortTime(right)
+      }
+
       return right.priority - left.priority
     })
     .slice(0, 2)
   const assignmentCandidates = signalAssignments.length
     ? signalAssignments
     : openAssignments
-        .sort((left, right) => (left.daysUntilDue ?? 99) - (right.daysUntilDue ?? 99))
+        .sort((left, right) => {
+          if ((left.daysUntilDue ?? 99) !== (right.daysUntilDue ?? 99)) {
+            return (left.daysUntilDue ?? 99) - (right.daysUntilDue ?? 99)
+          }
+
+          if (getAssignmentActualSortTime(left) !== getAssignmentActualSortTime(right)) {
+            return getAssignmentActualSortTime(left) - getAssignmentActualSortTime(right)
+          }
+
+          return right.priority - left.priority
+        })
         .slice(0, 2)
 
   for (const assignment of assignmentCandidates) {
-    const isOverdue = assignment.daysUntilDue !== null && assignment.daysUntilDue < 0
+    const isOverdue = Boolean(assignment.isOverdue)
     const assignmentWorkload = formatWorkloadFragment(assignment.estimatedTimeCommitment || assignment.timeLeft)
     const assignmentFragments = [
-      assignment.daysUntilDue !== null ? formatDueFragment(assignment.daysUntilDue, assignment.dueDateObject) : '',
+      assignment.dueLabel || (assignment.daysUntilDue !== null ? formatDueFragment(assignment.daysUntilDue, assignment.dueDateObject) : ''),
       assignmentWorkload,
       assignment.course || '',
       assignment.priority >= 3 ? formatPriorityLabel(assignment.priority) : '',
@@ -2136,7 +2645,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       assignment.course ? { label: 'Course', value: assignment.course } : null,
       assignment.type ? { label: 'Type', value: assignment.type } : null,
       assignment.status ? { label: 'Status', value: assignment.status } : null,
-      assignment.dueDateObject ? { label: 'Due', value: formatDate(assignment.dueDateObject) } : null,
+      assignment.dueLabel ? { label: 'Due', value: assignment.dueLabel } : null,
       assignment.estimatedTimeCommitment
         ? { label: 'Estimated time', value: assignment.estimatedTimeCommitment }
         : null,
@@ -2149,7 +2658,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         cardType: assignment.looksLikeExam ? 'exam' : 'assignment',
         category: assignment.looksLikeExam ? 'Exam' : 'Assignment',
         tone: 'Sheets deadline',
-        urgency: isOverdue || assignment.daysUntilDue <= 1 || assignment.priority >= 3 ? 3 : 2,
+        urgency: isOverdue || (typeof assignment.daysUntilDue === 'number' && assignment.daysUntilDue <= 1) || assignment.priority >= 3 ? 3 : 2,
         title: assignment.assignment,
         summary: joinFragments(assignmentFragments) || 'Assignment needs attention',
         detailSections: [
@@ -2161,7 +2670,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
             items: [
               assignment.course ? `Course: ${assignment.course}` : '',
               assignment.type ? `Type: ${assignment.type}` : '',
-              assignment.dueDateObject ? `Due: ${formatDate(assignment.dueDateObject)}` : '',
+              assignment.dueLabel ? `Due: ${assignment.dueLabel}` : '',
               assignmentWorkload
                 ? `Estimated time: ${assignmentWorkload}`
                 : '',
@@ -2174,7 +2683,9 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         source: 'Google Sheets',
         sourceStatus,
         estimatedTime: assignment.estimatedTimeCommitment || '30 min',
-        dueDate: assignment.dueDateObject?.toISOString() ?? null,
+        dueDate: assignment.hasDueTime
+          ? formatLocalDateTimeValue(assignment.dueDateTimeObject)
+          : assignment.rawDueDate,
         createdAt,
         inclusionReason,
         evidenceFields,
@@ -2185,6 +2696,29 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
           evidenceFields,
           options: metadataOptions,
         }, now),
+        sourcePayload: {
+          assignmentDeadlineTrace: buildAssignmentDeadlineTracePayload(assignment, assignment, options),
+          assignment: assignment.assignment,
+          course: assignment.course ?? '',
+          status: assignment.status ?? '',
+          priority: assignment.priority,
+          rawDueDate: assignment.rawDueDate,
+          rawDueTime: assignment.rawDueTime,
+          actualDueDateLocal: assignment.actualDueDateLocalLabel,
+          actualDueDateTimeLocal: assignment.actualDueDateTimeLocalLabel,
+          hasDueTime: assignment.hasDueTime,
+          practicalDueDate: assignment.practicalDueDateLabel,
+          practicalDueDateReason: assignment.practicalDueDateReason,
+          isDueOnPracticalToday: assignment.isDueOnPracticalToday,
+          isDueOnPracticalTomorrow: assignment.isDueOnPracticalTomorrow,
+          isActualDueToday: assignment.isActualDueToday,
+          isOverdue: assignment.isOverdue,
+          dueLabel: assignment.dueLabel,
+          minutesUntilDue: assignment.minutesUntilDue,
+          hoursUntilDue: assignment.hoursUntilDue,
+          lookAheadDayBucket: assignment.lookAheadDayBucket,
+          progressBarMeaning: 'assignment progress',
+        },
       }),
     )
   }
@@ -2198,6 +2732,8 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       const daysUntilReview = getDaysUntil(reviewDate, now)
       const priority = getPriorityValue(topic)
       const level = String(topic.level ?? '').toLowerCase()
+      const rawMasteryOrUnderstanding = topic.mastery ?? topic.understanding ?? topic.level ?? ''
+      const masteryPercent = getTopicMasteryPercent(rawMasteryOrUnderstanding)
       const normalizedTopicName = normalizeLookupKey(topic.topic)
       const hasLowUnderstanding =
         level.includes('shaky') ||
@@ -2213,6 +2749,8 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         reviewDateObject: reviewDate,
         daysUntilReview,
         priority,
+        rawMasteryOrUnderstanding,
+        masteryPercent,
         hasLowUnderstanding,
         linkedToUpcomingExam,
       }
@@ -2245,6 +2783,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     const evidenceFields = [
       reviewTopic.course ? { label: 'Course', value: reviewTopic.course } : null,
       reviewTopic.level ? { label: 'Understanding', value: reviewTopic.level } : null,
+      reviewTopic.masteryPercent !== null ? { label: 'Mastery', value: `${reviewTopic.masteryPercent}%` } : null,
       reviewTopic.learnedDateObject
         ? { label: 'Last reviewed', value: formatDate(reviewTopic.learnedDateObject) }
         : null,
@@ -2266,11 +2805,11 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         title: reviewTopic.topic,
         summary: joinFragments([
           reviewTopic.reviewDateObject ? `Review ${formatDate(reviewTopic.reviewDateObject)}` : '',
-          reviewTopic.level,
+          reviewTopic.rawMasteryOrUnderstanding || reviewTopic.level,
           formatPriorityLabel(reviewTopic.priority),
         ]),
         detailSections: [
-          { title: 'Progress', items: [formatStatusLabel(reviewTopic.status, 'Studying')] },
+          { title: 'Status', items: [formatStatusLabel(reviewTopic.status, 'Studying')] },
           {
             title: 'Key details',
             items: [
@@ -2307,6 +2846,8 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
           topic: reviewTopic.topic,
           status: reviewTopic.status,
           level: reviewTopic.level,
+          rawMasteryOrUnderstanding: reviewTopic.rawMasteryOrUnderstanding,
+          masteryPercent: reviewTopic.masteryPercent,
           reviewDate: reviewTopic.reviewDateObject?.toISOString() ?? null,
           learnedDate: reviewTopic.learnedDateObject?.toISOString() ?? null,
           course: reviewTopic.course ?? '',
@@ -2756,7 +3297,7 @@ function getDaySignalLabels(day) {
   return [
     ...day.calendarEvents.map((event) => `${event.title}${getCalendarEventDisplayTimeText(event) ? ` \u00b7 ${getCalendarEventDisplayTimeText(event)}` : ''}`),
     ...day.exams.map((exam) => exam.title),
-    ...day.assignmentsDue.map((assignment) => assignment.title),
+    ...day.assignmentsDue.map((assignment) => [assignment.title, assignment.timing].filter(Boolean).join(' · ')),
     ...day.adminDeadlines.map((deadline) => `${deadline.title} due`),
     ...day.projectDeadlines.map((project) => `${project.title} deadline`),
     ...(day.todoistTasks ?? []).map((task) => `${task.title} due`),

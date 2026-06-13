@@ -472,6 +472,7 @@ function getStatusTag(suggestion) {
   const dueDateLabel = formatDueDate(suggestion.dueDate)
   const categoryTag = getCategoryTag(suggestion)
   const decisionLabel = String(suggestion.decisionLabel ?? '')
+  const assignmentTiming = getAssignmentTimingPayload(suggestion)
 
   if (explicitKind === 'today_schedule') {
     return 'Schedule'
@@ -519,6 +520,22 @@ function getStatusTag(suggestion) {
 
   if (isTimeBoundSuggestion(suggestion) && searchText.includes('overdue')) {
     return 'Overdue'
+  }
+
+  if (assignmentTiming?.isOverdue) {
+    return 'Overdue'
+  }
+
+  if (assignmentTiming?.isDueOnPracticalToday) {
+    return 'Today'
+  }
+
+  if (assignmentTiming?.isActualDueToday) {
+    return 'Today'
+  }
+
+  if (assignmentTiming?.isDueOnPracticalTomorrow) {
+    return 'Tomorrow'
   }
 
   if (isTimeBoundSuggestion(suggestion) && (searchText.includes('due today') || (dueDateLabel && isSameDay(suggestion.dueDate, new Date())))) {
@@ -807,6 +824,60 @@ function cleanDisplayTitle(suggestion) {
 
 function stripSentencePunctuation(value) {
   return String(value ?? '').replace(/[.!?]\s*$/g, '').trim()
+}
+
+function getAssignmentTimingPayload(suggestion) {
+  const payload = suggestion.sourcePayload ?? {}
+
+  if (normalizeCardKind(suggestion.cardType) !== 'assignment') {
+    return null
+  }
+
+  return {
+    rawDueDate: cleanDisplayText(payload.rawDueDate),
+    rawDueTime: cleanDisplayText(payload.rawDueTime),
+    actualDueDateLocal: cleanDisplayText(payload.actualDueDateLocal),
+    actualDueDateTimeLocal: cleanDisplayText(payload.actualDueDateTimeLocal),
+    hasDueTime: Boolean(payload.hasDueTime),
+    practicalDueDate: cleanDisplayText(payload.practicalDueDate),
+    practicalDueDateReason: cleanDisplayText(payload.practicalDueDateReason),
+    isDueOnPracticalToday: Boolean(payload.isDueOnPracticalToday),
+    isDueOnPracticalTomorrow: Boolean(payload.isDueOnPracticalTomorrow),
+    isActualDueToday: Boolean(payload.isActualDueToday),
+    isOverdue: Boolean(payload.isOverdue),
+    dueLabel: cleanDisplayText(payload.dueLabel),
+    minutesUntilDue: Number.isFinite(Number(payload.minutesUntilDue)) ? Number(payload.minutesUntilDue) : null,
+    hoursUntilDue: Number.isFinite(Number(payload.hoursUntilDue)) ? Number(payload.hoursUntilDue) : null,
+    lookAheadDayBucket: cleanDisplayText(payload.lookAheadDayBucket),
+  }
+}
+
+function getAssignmentDueDaysFromToday(suggestion) {
+  const timing = getAssignmentTimingPayload(suggestion)
+
+  if (!timing) {
+    return getDaysFromToday(suggestion.dueDate)
+  }
+
+  if (timing.isOverdue) {
+    return timing.hasDueTime && Number.isFinite(timing.minutesUntilDue)
+      ? Math.min(-1, Math.floor(timing.minutesUntilDue / (24 * 60)) || -1)
+      : -1
+  }
+
+  if (timing.isDueOnPracticalToday) {
+    return 0
+  }
+
+  if (timing.isActualDueToday) {
+    return 0
+  }
+
+  if (timing.isDueOnPracticalTomorrow) {
+    return 1
+  }
+
+  return timing.lookAheadDayBucket ? getDaysFromToday(timing.lookAheadDayBucket) : getDaysFromToday(suggestion.dueDate)
 }
 
 function formatRelativeDue(value, source) {
@@ -1352,10 +1423,14 @@ function hasFollowUpDueSignal(suggestion, searchText = getSuggestionSearchText(s
 
 function hasSourceDueTodaySignal(suggestion, searchText = getSuggestionSearchText(suggestion)) {
   return /\b(action due today|due today|dated today|do today|follow up due|follow-up due)\b/i.test(searchText) ||
-    getDueDaysFromToday(suggestion.dueDate) === 0
+    getDueDaysFromToday(suggestion.dueDate, suggestion) === 0
 }
 
-function getDueDaysFromToday(value) {
+function getDueDaysFromToday(value, suggestion = null) {
+  if (suggestion) {
+    return getAssignmentDueDaysFromToday(suggestion)
+  }
+
   return getDaysFromToday(value)
 }
 
@@ -1463,7 +1538,7 @@ function examNeedsIndependentAttention(suggestion, searchText = getSuggestionSea
 }
 
 function isTodoistTaskAllowedIntoActive(suggestion, searchText = getSuggestionSearchText(suggestion)) {
-  const daysUntilDue = getDueDaysFromToday(suggestion.dueDate)
+  const daysUntilDue = getDueDaysFromToday(suggestion.dueDate, suggestion)
 
   return Boolean(
     hasPinnedSignal(suggestion, searchText) ||
@@ -1819,7 +1894,7 @@ function getAssignmentTemplate(suggestion, base) {
   const stateTag = ['Overdue', 'Today', 'Tomorrow', 'Upcoming'].includes(getStatusTag(suggestion))
     ? getStatusTag(suggestion)
     : 'Upcoming'
-  const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
+  const dueLabel = getAssignmentTimingPayload(suggestion)?.dueLabel || formatRelativeDue(suggestion.dueDate, suggestion.source)
   const workload = cleanDisplayText(suggestion.estimatedTime).replace(/^(\d+)$/i, '$1 tasks')
   const usefulWorkload = workload && !['Today', 'Tomorrow', 'Readiness', 'Weather'].includes(workload) ? workload : ''
 
@@ -2033,7 +2108,7 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
   const statusTag = getStatusTag(suggestion)
   const searchText = getSuggestionSearchText(suggestion)
   const fallbackSection = getTemplateFallbackSection(suggestion, template)
-  const daysUntilDue = getDueDaysFromToday(suggestion.dueDate)
+  const daysUntilDue = getDueDaysFromToday(suggestion.dueDate, suggestion)
   let section = fallbackSection
   let rank = 100
   let role = 'context'
@@ -2165,7 +2240,7 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
       demoted = fallbackSection === 'Active'
     }
   } else if (categoryTag === 'Topic') {
-    const topicDueDays = getDueDaysFromToday(suggestion.dueDate)
+    const topicDueDays = getDueDaysFromToday(suggestion.dueDate, suggestion)
     const level = normalizeStatusKey(suggestion.sourcePayload?.level || getEvidenceValue(suggestion, 'Understanding'))
     const lowMastery = ['basic', 'low', 'weak', 'shaky', 'unclear'].some((value) => level.includes(value))
 
@@ -3083,6 +3158,91 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
   const allCards = routedEntries.length ? getRoutedCardsForDiagnostic(routedEntries) : visibleCards
   const scheduleContext = getDiagnosticScheduleContext(allCards)
   const warnings = []
+  const assignmentDueTimeSamples = allCards
+    .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'assignment')
+    .map(({ suggestion, section, route }) => {
+      const timing = getAssignmentTimingPayload(suggestion)
+      const template = getRoutedNotificationTemplate(suggestion)
+      const todayScheduleItem = (scheduleContext?.today?.deadlines ?? []).find((deadline) =>
+        deadline.type === 'assignment' && cleanDisplayText(deadline.title) === cleanDisplayTitle(suggestion),
+      ) ?? null
+      const lookAheadDay = (scheduleContext?.lookahead?.days ?? []).find((day) =>
+        (day.assignmentsDue ?? []).some((assignment) => cleanDisplayText(assignment.title) === cleanDisplayTitle(suggestion)),
+      ) ?? null
+      const todayScheduleIncluded = (scheduleContext?.today?.deadlines ?? []).some((deadline) =>
+        deadline.type === 'assignment' && cleanDisplayText(deadline.title) === cleanDisplayTitle(suggestion),
+      )
+
+      return {
+        ...summarizePolishCard(suggestion, section),
+        title: cleanDisplayTitle(suggestion),
+        rawDueDate: timing?.rawDueDate ?? '',
+        rawDueTime: timing?.rawDueTime ?? '',
+        actualDueDateLocal: timing?.actualDueDateLocal ?? '',
+        actualDueDateTimeLocal: timing?.actualDueDateTimeLocal ?? '',
+        hasDueTime: Boolean(timing?.hasDueTime),
+        practicalDueDate: timing?.practicalDueDate ?? '',
+        practicalDueDateReason: timing?.practicalDueDateReason ?? '',
+        currentLocalDateTime: scheduleContext?.debug?.scheduleDurationDiagnostic?.currentLocalTime ?? '',
+        isDueOnPracticalToday: Boolean(timing?.isDueOnPracticalToday),
+        isDueOnPracticalTomorrow: Boolean(timing?.isDueOnPracticalTomorrow),
+        isOverdue: Boolean(timing?.isOverdue),
+        dueLabel: timing?.dueLabel ?? '',
+        todayScheduleIncluded,
+        lookAheadDayBucket: timing?.lookAheadDayBucket ?? '',
+        rawSheetRow: suggestion.sourcePayload?.assignmentDeadlineTrace?.rawSheetRow ?? null,
+        parsedAssignment: suggestion.sourcePayload?.assignmentDeadlineTrace?.parsedAssignment ?? null,
+        normalizedAssignment: suggestion.sourcePayload?.assignmentDeadlineTrace?.normalizedAssignment ?? null,
+        combinedContext: {
+          assignmentTitle: cleanDisplayTitle(suggestion),
+          dueFieldsPresent: {
+            dueDate: suggestion.sourcePayload?.rawDueDate ?? suggestion.dueDate ?? '',
+            dueTime: suggestion.sourcePayload?.rawDueTime ?? '',
+            actualDueDateTimeLocal: suggestion.sourcePayload?.actualDueDateTimeLocal ?? '',
+            practicalDueDate: suggestion.sourcePayload?.practicalDueDate ?? '',
+          },
+          todayScheduleIncluded,
+          reasonIncludedOrExcluded: todayScheduleIncluded
+            ? `Included via scheduleContext.today.deadlines using ${todayScheduleItem?.timing || timing?.dueLabel || 'assignment timing'}.`
+            : 'Excluded because scheduleContext.today.deadlines did not include this assignment.',
+        },
+        routedCard: {
+          cardId: String(suggestion.id ?? ''),
+          title: template.title || cleanDisplayTitle(suggestion),
+          subtitle: template.subtitle || '',
+          dateLabel: formatDueDate(suggestion.dueDate) || '',
+          dueLabel: timing?.dueLabel ?? '',
+          section: route?.section ?? section,
+          tags: template.visibleTags ?? [],
+          sortDate: suggestion.dueDate ?? '',
+          bucketDate: timing?.lookAheadDayBucket ?? '',
+          displayDateFields: {
+            suggestionDueDate: suggestion.dueDate ?? '',
+            sourcePayloadActualDueDateTimeLocal: suggestion.sourcePayload?.actualDueDateTimeLocal ?? '',
+            sourcePayloadPracticalDueDate: suggestion.sourcePayload?.practicalDueDate ?? '',
+          },
+        },
+        renderedTemplate: {
+          finalCollapsedTitle: template.title || cleanDisplayTitle(suggestion),
+          finalCollapsedSubtitle: template.subtitle || '',
+          finalExpandedDueDateLines: (makeExpandedSections(template) ?? [])
+            .flatMap((detailSection) => detailSection.items ?? [])
+            .filter((item) => /\b(due|date|midnight|morning|tonight)\b/i.test(String(item))),
+          sourceFieldUsedForSubtitle: 'suggestion.sourcePayload.dueLabel',
+          sourceFieldUsedForSectionOrTag: 'getStatusTag(suggestion) + template.visibleTags',
+        },
+        lookAhead: {
+          bucketLabel: lookAheadDay?.label ?? '',
+          bucketDate: lookAheadDay?.date ?? '',
+          sourceFieldUsedForBucket: 'assignment.lookAheadDayOffset -> scheduleContext.lookahead.days.assignmentsDue',
+        },
+        todaySchedule: {
+          includedInAlsoToday: todayScheduleIncluded,
+          sourceFieldUsedForInclusion: 'scheduleContext.today.deadlines',
+          displayedText: todayScheduleItem ? `${todayScheduleItem.title} ${todayScheduleItem.timing}` : '',
+        },
+      }
+    })
   const examDateParsingSamples = getExamDateParsingSamples(allCards, scheduleContext)
   const todayScheduleExamInclusions = getTodayScheduleExamInclusions(scheduleContext)
   const todoistVisibleCategoryLabels = visibleCards
@@ -3160,6 +3320,26 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
         renderedTopicCount: 0,
       }),
     }))
+  const standaloneTopicCards = visibleCards
+    .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'topic')
+    .map(({ suggestion, section }) => {
+      const progress = getProgressModel(suggestion)
+      const template = getRoutedNotificationTemplate(suggestion)
+      const visibleCategory = getVisibleCategoryFromTags(template.visibleTags ?? [])
+
+      return {
+        ...summarizePolishCard(suggestion, section),
+        title: cleanDisplayTitle(suggestion),
+        cardType: normalizeCardKind(suggestion.cardType),
+        visibleCategory,
+        rawStatus: cleanDisplayText(suggestion.sourcePayload?.status || getPrimaryStatus(suggestion)),
+        rawMasteryOrUnderstanding: cleanDisplayText(suggestion.sourcePayload?.rawMasteryOrUnderstanding || suggestion.sourcePayload?.level || getEvidenceValue(suggestion, 'Understanding')),
+        masteryPercent: Number.isFinite(Number(progress?.value)) ? Number(progress.value) : null,
+        progressBarMeaning: progress?.meaning ?? 'status',
+        progressBarLabel: progress?.shortLabel || progress?.label || '',
+        renderedAsAssignment: normalizeCardKind(suggestion.cardType) === 'assignment' || visibleCategory === 'Assignment',
+      }
+    })
   const weatherCards = visibleCards.filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'weather')
   const weather = weatherCards.map(({ suggestion, section }) => {
     const hourlyPoints = getWeatherHourlyPoints(suggestion)
@@ -3204,10 +3384,25 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
     }
   }
 
+  for (const topic of standaloneTopicCards) {
+    if (topic.progressBarMeaning !== 'mastery') {
+      warnings.push(`${topic.title || 'Topic'} is not using mastery for its progress bar.`)
+    }
+
+    if (topic.renderedAsAssignment) {
+      warnings.push(`${topic.title || 'Topic'} is rendering as Assignment.`)
+    }
+  }
+
   return {
     status: warnings.length ? 'warning' : 'ok',
     generatedAt: new Date().toISOString(),
     todayLocalDate: getLocalDateKey(new Date()),
+    assignmentDueTimeSamples,
+    midnightEdgeCaseLabel: assignmentDueTimeSamples.find((entry) => /midnight tonight/i.test(entry.dueLabel))?.dueLabel ?? '',
+    todayScheduleAssignmentInclusions: assignmentDueTimeSamples
+      .filter((entry) => entry.todayScheduleIncluded)
+      .map((entry) => ({ title: entry.title, dueLabel: entry.dueLabel, lookAheadDayBucket: entry.lookAheadDayBucket })),
     examDateParsingSamples,
     todayScheduleExamInclusions,
     todoistVisibleCategoryLabels,
@@ -3215,6 +3410,15 @@ function getNonAiCardBugfixDiagnostic(groups, routedEntries = []) {
     applicationRendering,
     repeatedStatusFieldsRemovedCount: getRepeatedStatusFieldsRemovedCount(visibleCards),
     examTopicMatches,
+    topicCardCount: standaloneTopicCards.length,
+    topicMasteryMapping: standaloneTopicCards.map((entry) => ({
+      title: entry.title,
+      rawMasteryOrUnderstanding: entry.rawMasteryOrUnderstanding,
+      masteryPercent: entry.masteryPercent,
+      progressBarMeaning: entry.progressBarMeaning,
+    })),
+    standaloneTopicCards,
+    renderedAsAssignmentCount: standaloneTopicCards.filter((entry) => entry.renderedAsAssignment).length,
     passedMealWindowsHiddenCount,
     weather,
     brownEventActionLabels,
@@ -3579,9 +3783,16 @@ function maybeLogNonAiCardBugfixDiagnostic(diagnostic) {
   }
 
   window.__NORTHLINE_NON_AI_CARD_BUGFIX_DIAGNOSTIC__ = diagnostic
+  window.__NORTHLINE_NON_AI_NOTIFICATION_CLEANUP_DIAGNOSTIC__ = diagnostic
 
   const diagnosticKey = JSON.stringify({
     status: diagnostic.status,
+    assignments: diagnostic.assignmentDueTimeSamples.map((entry) => [
+      entry.id,
+      entry.dueLabel,
+      entry.todayScheduleIncluded,
+      entry.lookAheadDayBucket,
+    ]),
     exams: diagnostic.examDateParsingSamples.map((entry) => [
       entry.id,
       entry.parsedLocalExamDate,
@@ -3601,6 +3812,12 @@ function maybeLogNonAiCardBugfixDiagnostic(diagnostic) {
       entry.matchedTopicCount,
       entry.renderedTopicCount,
     ]),
+    standaloneTopics: diagnostic.standaloneTopicCards.map((entry) => [
+      entry.id,
+      entry.masteryPercent,
+      entry.progressBarMeaning,
+      entry.renderedAsAssignment,
+    ]),
     passedMealWindowsHiddenCount: diagnostic.passedMealWindowsHiddenCount,
     warnings: diagnostic.warnings,
   })
@@ -3610,7 +3827,7 @@ function maybeLogNonAiCardBugfixDiagnostic(diagnostic) {
   }
 
   lastNonAiCardBugfixDiagnosticKey = diagnosticKey
-  console.debug('Northline Non-AI Card Bugfix Diagnostic', diagnostic)
+  console.debug('Northline Non-AI Notification Cleanup Diagnostic', diagnostic)
 }
 
 function maybeLogNonAiPolishDiagnostic(diagnostic) {
@@ -3846,6 +4063,9 @@ function buildSourceNotificationRenderModel(
     () => getNonAiCardBugfixDiagnostic(groups, routedEntries),
     {
       todayLocalDate: getLocalDateKey(new Date()),
+      assignmentDueTimeSamples: [],
+      midnightEdgeCaseLabel: '',
+      todayScheduleAssignmentInclusions: [],
       examDateParsingSamples: [],
       todayScheduleExamInclusions: [],
       todoistVisibleCategoryLabels: [],
@@ -3853,6 +4073,10 @@ function buildSourceNotificationRenderModel(
       applicationRendering: [],
       repeatedStatusFieldsRemovedCount: 0,
       examTopicMatches: [],
+      topicCardCount: 0,
+      topicMasteryMapping: [],
+      standaloneTopicCards: [],
+      renderedAsAssignmentCount: 0,
       passedMealWindowsHiddenCount: 0,
       weather: [],
       brownEventActionLabels: [],
@@ -4189,10 +4413,6 @@ const assignmentProgressMap = {
 }
 
 const topicProgressMap = {
-  not_started: 0,
-  studying: 45,
-  ready: 85,
-  completed: 100,
   basic: 25,
   intermediate: 50,
   advanced: 75,
@@ -4269,15 +4489,45 @@ function getPrimaryStatus(suggestion) {
   )
 }
 
+function getTopicMasteryModel(suggestion) {
+  if (normalizeCardKind(suggestion.cardType) !== 'topic') {
+    return null
+  }
+
+  const payload = suggestion.sourcePayload ?? {}
+  const masteryPercentCandidate = Number(payload.masteryPercent)
+  const rawMastery = cleanDisplayText(payload.rawMasteryOrUnderstanding || getEvidenceValue(suggestion, 'Mastery') || getEvidenceValue(suggestion, 'Understanding'))
+  const normalizedMasteryKey = normalizeStatusKey(rawMastery)
+  const masteryPercent = Number.isFinite(masteryPercentCandidate)
+    ? Math.max(0, Math.min(100, masteryPercentCandidate))
+    : topicProgressMap[normalizedMasteryKey]
+
+  if (!Number.isFinite(masteryPercent)) {
+    return null
+  }
+
+  return {
+    label: rawMastery ? `Mastery · ${formatStatusLabel(rawMastery, 'Understanding')}` : 'Mastery',
+    shortLabel: 'Mastery',
+    value: masteryPercent,
+    terminalMuted: false,
+    meaning: 'mastery',
+  }
+}
+
 function getProgressModel(suggestion) {
   const cardType = normalizeCardKind(suggestion.cardType)
+  const topicMastery = getTopicMasteryModel(suggestion)
+
+  if (topicMastery) {
+    return topicMastery
+  }
+
   const status = getPrimaryStatus(suggestion)
   const statusKey = normalizeStatusKey(status)
-  const map = cardType === 'topic'
-      ? topicProgressMap
-      : ['assignment', 'project', 'admin'].includes(cardType)
-        ? assignmentProgressMap
-        : null
+  const map = ['assignment', 'project', 'admin'].includes(cardType)
+    ? assignmentProgressMap
+    : null
 
   if (!map || map[statusKey] === undefined) {
     return null
@@ -4365,9 +4615,12 @@ function ProgressBar({ progress }) {
   return (
     <div className="min-w-0">
       <div className="flex items-center justify-between gap-3 text-[11px] text-[color:var(--text-muted)]">
-        <span>{progress.label}</span>
+        <span>{progress.shortLabel || progress.label}</span>
         <span>{progress.value}%</span>
       </div>
+      {progress.shortLabel && progress.label && progress.label !== progress.shortLabel ? (
+        <div className="mt-1 text-xs text-[color:var(--text-soft)]">{progress.label.replace(`${progress.shortLabel} · `, '')}</div>
+      ) : null}
       <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/8">
         <div
           className={`h-full rounded-full ${progress.terminalMuted ? 'bg-white/28' : 'bg-[color:var(--accent)]/75'}`}
@@ -4463,16 +4716,15 @@ function ApplicationStagePanel({ suggestion, template }) {
   )
 }
 
-function getTopicMasteryValue(level) {
-  const key = normalizeStatusKey(level)
-  const values = {
-    basic: 25,
-    intermediate: 50,
-    advanced: 75,
-    mastered: 100,
+function getTopicMasteryValue(rawMasteryOrUnderstanding, explicitPercent = null) {
+  const numericValue = Number(explicitPercent)
+
+  if (Number.isFinite(numericValue)) {
+    return Math.max(0, Math.min(100, numericValue))
   }
 
-  return values[key] ?? null
+  const key = normalizeStatusKey(rawMasteryOrUnderstanding)
+  return topicProgressMap[key] ?? null
 }
 
 function ExamTopicPolishPanel({ suggestion }) {
@@ -4493,8 +4745,9 @@ function ExamTopicPolishPanel({ suggestion }) {
           const title = cleanDisplayText(topic.title || topic.name)
           const status = cleanDisplayText(topic.status)
           const level = cleanDisplayText(topic.level)
+          const rawMasteryOrUnderstanding = cleanDisplayText(topic.rawMasteryOrUnderstanding || topic.level)
           const studyBy = cleanDisplayText(topic.studyBy)
-          const mastery = getTopicMasteryValue(level)
+          const mastery = getTopicMasteryValue(rawMasteryOrUnderstanding, topic.masteryPercent)
 
           return (
             <div key={`${title}-${level}-${studyBy}`} className="rounded-[12px] bg-white/5 px-2.5 py-2">
