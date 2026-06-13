@@ -1683,13 +1683,19 @@ function getWeatherTemplate(suggestion, base) {
   const payload = suggestion.sourcePayload ?? {}
   const currentSnapshot = payload.current ?? payload.weather?.current ?? {}
   const weather = payload.weather ?? {}
-  const condition = cleanDisplayText(getEvidenceValue(suggestion, 'Condition') || base.title)
-  const location = cleanDisplayText(getEvidenceValue(suggestion, 'Location'))
+  const condition = cleanDisplayText(currentSnapshot.condition || weather.condition || getEvidenceValue(suggestion, 'Condition') || base.title)
+  const location = cleanDisplayText(weather.location || getEvidenceValue(suggestion, 'Location'))
   const current =
     cleanDisplayText(getEvidenceValue(suggestion, 'Current')).replace(/\s*deg\b/i, '°') ||
     (Number.isFinite(Number(currentSnapshot.temperature))
       ? `${Math.round(Number(currentSnapshot.temperature))}°`
       : '')
+  const collapsedCurrent = Number.isFinite(Number(currentSnapshot.temperature))
+    ? `${Math.round(Number(currentSnapshot.temperature))}°`
+    : current.replace(/Â°/g, '°')
+  const feelsLike = Number.isFinite(Number(currentSnapshot.feelsLike))
+    ? `feels ${Math.round(Number(currentSnapshot.feelsLike))}°`
+    : ''
   const nearTermSummary = cleanDisplayText(payload.nearTermSummary || getEvidenceValue(suggestion, 'Near term'))
   const scheduleImpactSummary = cleanDisplayText(payload.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact'))
   const impacts = payload.impacts ?? weather.impacts ?? {}
@@ -1699,7 +1705,10 @@ function getWeatherTemplate(suggestion, base) {
       Array.isArray(impacts?.[key]) &&
       impacts[key].some((flag) => !['outdoor_good'].includes(flag)),
     )
-  const impact = nearTermSummary || (hasWeatherImpact ? 'avoid outdoor block' : 'no schedule impact')
+  const high = Number(currentSnapshot.high ?? weather.high)
+  const impact = Number.isFinite(high) && high >= 90
+    ? 'hot today'
+    : nearTermSummary || (hasWeatherImpact ? 'keep plans flexible' : 'no weather issue tonight')
   const expandedSections = Array.isArray(suggestion.detailSections)
     ? suggestion.detailSections.filter((section) => !isSourceDetailSection(section))
     : []
@@ -1708,7 +1717,7 @@ function getWeatherTemplate(suggestion, base) {
     ...base,
     visibleTags: ['Info', 'Weather'],
     title: location && !condition.toLowerCase().includes(location.toLowerCase()) ? `${condition} in ${location}` : condition,
-    subtitle: joinDisplayParts([current, impact]) || impact,
+    subtitle: [collapsedCurrent, feelsLike, impact].filter(Boolean).join(' · ') || impact,
     status: hasWeatherImpact ? 'Weather may affect outdoor timing.' : 'Weather has no clear schedule impact.',
     lastStep: 'Weather snapshot updated.',
     nextStep: hasWeatherImpact ? 'Keep outdoor plans flexible.' : 'Use as background context.',
@@ -3235,9 +3244,21 @@ function getNonAiPolishDiagnostic(groups, routedEntries = []) {
     .map(({ suggestion, section }) => {
       const weatherDiagnostic = suggestion.sourcePayload?.weatherDiagnostic ?? {}
       const hourlyPoints = getWeatherHourlyPoints(suggestion)
+      const fullDayPoints = getWeatherFullDayPoints(suggestion)
       const hourlyChronological = areWeatherPointsChronological(hourlyPoints)
       const dailyRendered = getWeatherNotableDays(suggestion)
       const daily = suggestion.sourcePayload?.daily ?? suggestion.sourcePayload?.weather?.daily ?? []
+      const template = getRoutedNotificationTemplate(suggestion)
+      const chartTemperatures = fullDayPoints.map((point) => Number(point.temperature)).filter(Number.isFinite)
+      const rawChartMin = chartTemperatures.length ? Math.min(...chartTemperatures) : null
+      const rawChartMax = chartTemperatures.length ? Math.max(...chartTemperatures) : null
+      let chartMin = rawChartMin === null ? null : Math.floor(rawChartMin - 2)
+      let chartMax = rawChartMax === null ? null : Math.ceil(rawChartMax + 2)
+      if (chartMin !== null && chartMax !== null && chartMax - chartMin < 8) {
+        const midpoint = (chartMin + chartMax) / 2
+        chartMin = Math.floor(midpoint - 4)
+        chartMax = Math.ceil(midpoint + 4)
+      }
       const dailyRenderedDates = (dailyRendered.length ? dailyRendered : (Array.isArray(daily) ? daily : []).slice(0, 2))
         .slice(0, 4)
         .map((day) => day.date || day.label || '')
@@ -3275,13 +3296,29 @@ function getNonAiPolishDiagnostic(groups, routedEntries = []) {
         notableWeatherReasons: weatherDiagnostic.notableWeatherReasons ?? [],
         fieldMapping: weatherDiagnostic.fieldMapping ?? {},
         staleWeatherWarning: Boolean(weatherDiagnostic.staleWeatherWarning),
+        weatherLocationDiagnostic: weatherDiagnostic.weatherLocationDiagnostic ?? suggestion.sourcePayload?.weather?.diagnostics?.weatherLocationDiagnostic ?? null,
         hourlyRenderedTimes: hourlyPoints.slice(0, 6).map((entry) => entry.timeLocal || entry.time || ''),
+        widgetFieldsRendered: ['title', 'location', 'icon', 'currentTemp', 'condition', 'high', 'low'],
+        collapsedTitle: template.title,
+        collapsedSubtitle: template.subtitle,
+        expandedSectionsRendered: ['Current summary', "Today's temperature graph", 'Upcoming weather', 'Impact sentence'],
+        fullDayChartPointCount: fullDayPoints.length,
+        fullDayChartStartLocal: fullDayPoints[0]?.time || '',
+        fullDayChartEndLocal: fullDayPoints.at(-1)?.time || '',
+        chartUsesFullWidth: fullDayPoints.length >= 2,
+        chartXAxisLabel: 'time',
+        chartYAxisLabel: 'temp',
+        chartYDomain: chartMin !== null && chartMax !== null ? [chartMin, chartMax] : [],
+        hourlyCrumbsRendered: false,
         dailyRenderedDates,
         notableDaysRendered: dailyRendered.length,
-        weatherImpactText: cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact')) || 'No major weather impact.',
+        weatherImpactText: Number(suggestion.sourcePayload?.current?.high ?? suggestion.sourcePayload?.weather?.current?.high) >= 90
+          ? 'Hot today; keep outdoor blocks short.'
+          : cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact')) || 'No major weather issues coming up.',
         rainLikelyDays,
         rainPossibleDays,
-        visualVariantName: 'compact-structured-weather-v2',
+        visualVariantName: 'full-day-temperature-chart-v1',
+        unicodeEscapingDetected: /\\u00b0|&deg;|Â°/.test(JSON.stringify(suggestion)),
       }
     })
   const scheduleDebug = scheduleContext?.debug ?? {}
@@ -3297,6 +3334,19 @@ function getNonAiPolishDiagnostic(groups, routedEntries = []) {
     blocksRejectedForOverlap: scheduleDebug.blocksRejectedForOverlap ?? scheduleDebug.blocksExcludedBecauseOverlapEvent ?? 0,
     focusBlockSelected: null,
     scheduleSummaryText: '',
+  }
+  const calendarRuntimeDiagnostic = scheduleDebug.calendarRuntimeDiagnostic ?? scheduleDurationDiagnostic.calendarRuntimeDiagnostic ?? null
+  const calendarEventDisplayDiagnostic =
+    scheduleDebug.calendarEventDisplayDiagnostic ??
+    scheduleDurationDiagnostic.calendarEventDisplayDiagnostic ??
+    scheduleDurationDiagnostic.normalizedCalendarEvents ??
+    []
+  const scheduleBlockDiagnostic = scheduleDebug.scheduleBlockDiagnostic ?? {
+    busyIntervals: scheduleDurationDiagnostic.busyIntervalsAfterMerge ?? [],
+    usableBlocks: scheduleDurationDiagnostic.generatedUsableBlocks ?? [],
+    overlapCount: (scheduleDurationDiagnostic.generatedUsableBlocks ?? [])
+      .filter((block) => block.overlapsBusyInterval).length,
+    focusBlockSelected: scheduleDurationDiagnostic.focusBlockSelected ?? null,
   }
   const examTopicVisuals = allCards
     .filter(({ suggestion }) => normalizeCardKind(suggestion.cardType) === 'exam')
@@ -3398,20 +3448,60 @@ function getNonAiPolishDiagnostic(groups, routedEntries = []) {
       fieldMapping: entry.fieldMapping,
       staleWeatherWarning: entry.staleWeatherWarning,
     })),
+    weatherLocationDiagnostic: weather.map((entry) => entry.weatherLocationDiagnostic).filter(Boolean),
+    weatherDataDiagnostic: weather.map((entry) => ({
+      latitude: entry.weatherLocationDiagnostic?.latitude ?? null,
+      longitude: entry.weatherLocationDiagnostic?.longitude ?? null,
+      timezone: entry.weatherLocationDiagnostic?.timezone ?? '',
+      cacheHit: entry.cacheHit,
+      cacheAgeMinutes: entry.cacheAgeMinutes,
+      currentTemp: entry.currentTemp,
+      currentCondition: entry.currentCondition,
+      dailyHighLow: entry.dailySampleNext7?.map((day) => ({
+        date: day.localDate ?? day.dateLocal ?? '',
+        high: day.high ?? null,
+        low: day.low ?? null,
+      })) ?? [],
+      activeHoursRainProbabilities: entry.dailySampleNext7?.map((day) => ({
+        date: day.localDate ?? day.dateLocal ?? '',
+        activeHoursProbability: day.maxHourlyProbabilityActiveHours ?? day.displayedProbability ?? day.displayedPrecipProbability ?? null,
+      })) ?? [],
+      displayedRainLabels: entry.dailySampleNext7?.map((day) => ({
+        date: day.localDate ?? day.dateLocal ?? '',
+        label: day.displayedRainLabel ?? '',
+      })) ?? [],
+    })),
     weatherRenderDiagnostic: weather.map((entry) => ({
+      widgetFieldsRendered: entry.widgetFieldsRendered,
+      collapsedTitle: entry.collapsedTitle,
+      collapsedSubtitle: entry.collapsedSubtitle,
+      expandedSectionsRendered: entry.expandedSectionsRendered,
       hourlyChronological: entry.hourlyChronological,
       hourlyRenderedTimes: entry.hourlyRenderedTimes,
       dailyRenderedDates: entry.dailyRenderedDates,
       notableDaysRendered: entry.notableDaysRendered,
+      fullDayChartPointCount: entry.fullDayChartPointCount,
+      fullDayChartStartLocal: entry.fullDayChartStartLocal,
+      fullDayChartEndLocal: entry.fullDayChartEndLocal,
+      chartUsesFullWidth: entry.chartUsesFullWidth,
+      chartXAxisLabel: entry.chartXAxisLabel,
+      chartYAxisLabel: entry.chartYAxisLabel,
+      chartYDomain: entry.chartYDomain,
+      hourlyCrumbsRendered: entry.hourlyCrumbsRendered,
+      outlierDaysRendered: entry.dailyRenderedDates,
       weatherImpactText: entry.weatherImpactText,
       rainLikelyDays: entry.rainLikelyDays,
       rainPossibleDays: entry.rainPossibleDays,
       visualVariantName: entry.visualVariantName,
+      unicodeEscapingDetected: entry.unicodeEscapingDetected,
     })),
     iconResolution,
     iconFallbackCount: fallbackIconCards.length,
     cardsUsingFallbackIcon: fallbackIconCards,
     scheduleDurationDiagnostic,
+    calendarRuntimeDiagnostic,
+    calendarEventDisplayDiagnostic,
+    scheduleBlockDiagnostic,
     examTopicVisuals,
     whoop,
     waitingCards,
@@ -4506,7 +4596,35 @@ function getWeatherHourlyPoints(suggestion) {
   return (useful.length ? useful : entries).slice(0, 6)
 }
 
+function getWeatherFullDayPoints(suggestion) {
+  const weather = suggestion.sourcePayload?.weather ?? {}
+  const hourlyAll = weather.hourlyAll ?? suggestion.sourcePayload?.hourlyAll ?? []
+  const allEntries = sortWeatherEntriesChronologically(Array.isArray(hourlyAll) ? hourlyAll : [])
+  const daily = suggestion.sourcePayload?.daily ?? weather.daily ?? []
+  const todayDate = Array.isArray(daily) && daily[0]?.date
+    ? daily[0].date
+    : allEntries[0]?.time
+      ? String(allEntries[0].time).slice(0, 10)
+      : ''
+  const fullDay = allEntries.filter((entry) =>
+    String(entry.time ?? '').slice(0, 10) === todayDate && Number.isFinite(Number(entry.temperature)),
+  )
+
+  if (fullDay.length >= 4) {
+    return fullDay
+  }
+
+  const hourly = suggestion.sourcePayload?.hourly ?? weather.hourly ?? []
+  return sortWeatherEntriesChronologically(Array.isArray(hourly) ? hourly : [])
+    .filter((entry) => Number.isFinite(Number(entry.temperature)))
+    .slice(0, 24)
+}
+
 function isNotableWeatherDay(entry) {
+  if (entry?.reasonIncludedAsOutlier) {
+    return true
+  }
+
   const precipitationChance = getWeatherPrecipitationChance(entry)
   const high = Number(entry?.high)
   const low = Number(entry?.low)
@@ -4561,8 +4679,13 @@ function WeatherSparkline({ points }) {
     return null
   }
 
-  const min = Math.min(...temperatures)
-  const max = Math.max(...temperatures)
+  let min = Math.floor(Math.min(...temperatures) - 2)
+  let max = Math.ceil(Math.max(...temperatures) + 2)
+  if (max - min < 8) {
+    const midpoint = (min + max) / 2
+    min = Math.floor(midpoint - 4)
+    max = Math.ceil(midpoint + 4)
+  }
   const range = Math.max(1, max - min)
   const coords = points
     .map((point, index) => {
@@ -4578,6 +4701,101 @@ function WeatherSparkline({ points }) {
     <svg className="mt-2 h-10 w-full overflow-visible" viewBox="0 0 100 40" role="img" aria-label="Hourly temperature trend">
       <polyline points={coords} fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" className="text-[color:var(--accent)]/80" />
     </svg>
+  )
+}
+
+function WeatherFullDayChart({ points }) {
+  const temperatures = points.map((point) => Number(point.temperature)).filter((value) => Number.isFinite(value))
+
+  if (temperatures.length < 2) {
+    return null
+  }
+
+  let min = Math.floor(Math.min(...temperatures) - 2)
+  let max = Math.ceil(Math.max(...temperatures) + 2)
+  if (max - min < 8) {
+    const midpoint = (min + max) / 2
+    min = Math.floor(midpoint - 4)
+    max = Math.ceil(midpoint + 4)
+  }
+  const width = 320
+  const height = 150
+  const padding = { top: 14, right: 10, bottom: 34, left: 38 }
+  const innerWidth = width - padding.left - padding.right
+  const innerHeight = height - padding.top - padding.bottom
+  const range = Math.max(1, max - min)
+  const xForIndex = (index) => padding.left + (index / Math.max(1, points.length - 1)) * innerWidth
+  const yForTemp = (temperature) => padding.top + (1 - ((temperature - min) / range)) * innerHeight
+  const coords = points
+    .map((point, index) => {
+      const temperature = Number(point.temperature)
+      const x = xForIndex(index)
+      const y = yForTemp(temperature)
+      return Number.isFinite(temperature) ? `${x.toFixed(1)},${y.toFixed(1)}` : ''
+    })
+    .filter(Boolean)
+    .join(' ')
+  const getHour = (point) => Number(String(point?.time ?? '').match(/T(\d{1,2}):/)?.[1])
+  const xTicks = [0, 6, 12, 18, 23]
+    .map((hour) => {
+      const index = points.findIndex((point) => getHour(point) === hour)
+      return index >= 0 ? { hour, index } : null
+    })
+    .filter(Boolean)
+  const xTickLabel = (hour) => {
+    if (hour === 0) return '12 AM'
+    if (hour === 12) return '12 PM'
+    if (hour < 12) return `${hour} AM`
+    return `${hour - 12} PM`
+  }
+  const yTicks = [max, Math.round((max + min) / 2), min]
+  const startLabel = points[0]?.timeLocal || ''
+  const midLabel = points[Math.floor(points.length / 2)]?.timeLocal || ''
+  const endLabel = points.at(-1)?.timeLocal || ''
+
+  return (
+    <div className="mt-3 border-t border-white/8 pt-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[color:var(--text-soft)]">
+          Today&apos;s temperature
+        </p>
+        <p className="text-[11px] text-[color:var(--text-soft)]">
+          {Math.round(min)}°-{Math.round(max)}°
+        </p>
+      </div>
+      <svg className="mt-2 h-[150px] w-full overflow-visible" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Today's temperature by time">
+        <line x1={padding.left} y1={padding.top} x2={padding.left} y2={height - padding.bottom} className="stroke-white/16" strokeWidth="1" />
+        <line x1={padding.left} y1={height - padding.bottom} x2={width - padding.right} y2={height - padding.bottom} className="stroke-white/16" strokeWidth="1" />
+        {yTicks.map((tick) => {
+          const y = yForTemp(tick)
+          return (
+            <g key={tick}>
+              <line x1={padding.left} y1={y} x2={width - padding.right} y2={y} className="stroke-white/8" strokeWidth="1" />
+              <text x={padding.left - 8} y={y + 4} textAnchor="end" className="fill-[color:var(--text-soft)] text-[10px]">
+                {tick}°
+              </text>
+            </g>
+          )
+        })}
+        {xTicks.map(({ hour, index }) => {
+          const x = xForIndex(index)
+          return (
+            <g key={hour}>
+              <line x1={x} y1={height - padding.bottom} x2={x} y2={height - padding.bottom + 4} className="stroke-white/20" strokeWidth="1" />
+              <text x={x} y={height - 10} textAnchor="middle" className="fill-[color:var(--text-soft)] text-[9px]">
+                {xTickLabel(hour)}
+              </text>
+            </g>
+          )
+        })}
+        <polyline points={coords} fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" className="text-[color:var(--accent)]/80" />
+      </svg>
+      <div className="hidden">
+        <span>{startLabel}</span>
+        <span>{midLabel}</span>
+        <span>{endLabel}</span>
+      </div>
+    </div>
   )
 }
 
@@ -4644,21 +4862,19 @@ function WeatherPolishPanel({ suggestion }) {
 
 function WeatherPolishPanelV2({ suggestion }) {
   const current = suggestion.sourcePayload?.current ?? suggestion.sourcePayload?.weather?.current ?? {}
-  const hourlyPoints = getWeatherHourlyPoints(suggestion)
+  const fullDayPoints = getWeatherFullDayPoints(suggestion)
   const notableDays = getWeatherNotableDays(suggestion)
-  const daily = suggestion.sourcePayload?.daily ?? suggestion.sourcePayload?.weather?.daily ?? []
-  const impact = cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact')) || 'No major weather impact.'
+  const location = cleanDisplayText(suggestion.sourcePayload?.weather?.location || suggestion.sourcePayload?.weatherDiagnostic?.location)
+  const hourlyPoints = fullDayPoints
+  const daily = notableDays
+  const impact = Number(current.high) >= 90
+    ? 'Hot today; keep outdoor blocks short.'
+    : cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact')) || 'No major weather issues coming up.'
   const currentCondition = cleanDisplayText(current.condition || suggestion.sourcePayload?.weather?.condition || suggestion.title)
-  const currentTemp = Number.isFinite(Number(current.temperature)) ? `${Math.round(Number(current.temperature))}\u00b0` : ''
-  const feelsLike = Number.isFinite(Number(current.feelsLike)) ? `feels like ${Math.round(Number(current.feelsLike))}\u00b0` : ''
+  const currentTemp = Number.isFinite(Number(current.temperature)) ? `${Math.round(Number(current.temperature))}°` : ''
+  const feelsLike = Number.isFinite(Number(current.feelsLike)) ? `feels ${Math.round(Number(current.feelsLike))}°` : ''
   const high = Number(current.high)
   const low = Number(current.low)
-  const rainLabel = getWeatherRainLabel(current) || 'Rain not expected'
-  const primaryBadges = [
-    Number.isFinite(high) && high >= 90 ? `Hot today · High ${Math.round(high)}\u00b0` : '',
-    Number.isFinite(low) ? `Tonight ${low <= 45 ? 'cool' : 'clear'} · Low ${Math.round(low)}\u00b0` : '',
-    rainLabel === 'Rain not expected' ? rainLabel : `${rainLabel} · ${Math.round(getWeatherPrecipitationChance(current))}%`,
-  ].filter(Boolean)
   const dailyRows = (notableDays.length ? notableDays : (Array.isArray(daily) ? daily : []).slice(0, 2))
     .slice(0, 4)
     .map((day) => {
@@ -4669,11 +4885,12 @@ function WeatherPolishPanelV2({ suggestion }) {
       const chance = getWeatherPrecipitationChance(day)
       const rain = getWeatherRainLabel(day)
       const condition = cleanDisplayText(day.condition || day.summary)
+      const outlierReason = cleanDisplayText(day.reasonIncludedAsOutlier)
       const useful = Number.isFinite(Number(day.high)) && Number(day.high) >= 90
         ? 'Hot'
         : rain
-          ? `${Math.round(chance)}% rain`
-          : condition
+          ? `${rain} · active-hours chance ${Math.round(chance)}%`
+          : outlierReason || condition
 
       return [label, useful, range].filter(Boolean).join(' · ')
     })
@@ -4690,33 +4907,21 @@ function WeatherPolishPanelV2({ suggestion }) {
             {currentCondition || 'Weather'}
           </p>
           <p className="mt-1 text-xs leading-5 text-[color:var(--text-muted)]">
-            {[currentTemp, feelsLike].filter(Boolean).join(' · ')}
+            {[location, currentTemp, feelsLike].filter(Boolean).join(' · ')}
+          </p>
+          <p className="mt-0.5 text-xs leading-5 text-[color:var(--text-muted)]">
+            {[Number.isFinite(high) ? `High ${Math.round(high)}°` : '', Number.isFinite(low) ? `Low ${Math.round(low)}°` : ''].filter(Boolean).join(' · ')}
           </p>
         </div>
-        {Number.isFinite(high) && Number.isFinite(low) ? (
-          <p className="shrink-0 text-xs text-[color:var(--text-soft)]">
-            {Math.round(high)}\u00b0/{Math.round(low)}\u00b0
-          </p>
-        ) : null}
       </div>
-
-      {primaryBadges.length ? (
-        <div className="mt-3 grid gap-1.5 sm:grid-cols-3">
-          {primaryBadges.slice(0, 3).map((badge) => (
-            <span key={badge} className="rounded-[10px] border border-white/8 bg-white/5 px-2 py-1.5 text-[11px] leading-4 text-[color:var(--text-muted)]">
-              {badge}
-            </span>
-          ))}
-        </div>
-      ) : null}
 
       {hourlyPoints.length ? (
         <div className="mt-3 border-t border-white/8 pt-3">
-          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[color:var(--text-soft)]">
-            Hourly temp
+          <p className="sr-only">
+            Today&apos;s temperature
           </p>
-          <WeatherSparkline points={hourlyPoints} />
-          <div className="mt-2 grid grid-cols-3 gap-1.5">
+          <WeatherFullDayChart points={hourlyPoints} />
+          <div className="hidden">
             {hourlyPoints.slice(0, 6).map((point) => (
               <span key={`${point.timeLocal || point.time}-${point.temperature}`} className="rounded-[10px] bg-white/5 px-2 py-1 text-[11px] text-[color:var(--text-muted)]">
                 {point.timeLocal || point.time} · {Number.isFinite(Number(point.temperature)) ? `${Math.round(Number(point.temperature))}\u00b0` : cleanDisplayText(point.condition)}
@@ -4728,11 +4933,21 @@ function WeatherPolishPanelV2({ suggestion }) {
 
       {dailyRows.length ? (
         <div className="mt-3 space-y-1 border-t border-white/8 pt-2 text-xs text-[color:var(--text-muted)]">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[color:var(--text-soft)]">
+            Upcoming weather
+          </p>
           {dailyRows.map((line) => (
             <p key={line}>{line}</p>
           ))}
         </div>
-      ) : null}
+      ) : (
+        <div className="mt-3 space-y-1 border-t border-white/8 pt-2 text-xs text-[color:var(--text-muted)]">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[color:var(--text-soft)]">
+            Upcoming weather
+          </p>
+          <p>No notable weather in the next few days.</p>
+        </div>
+      )}
 
       <p className="mt-3 border-t border-white/8 pt-2 text-xs leading-5 text-[color:var(--text-muted)]">
         {impact}

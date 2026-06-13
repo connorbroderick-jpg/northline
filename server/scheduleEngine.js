@@ -207,6 +207,22 @@ function formatExactScheduleRange(start, end) {
   return startLabel && endLabel ? `${startLabel}-${endLabel}` : startLabel || endLabel
 }
 
+function formatCalendarEventDisplayTimeText(event) {
+  if (!event) {
+    return ''
+  }
+
+  if (event.usedFallbackEnd) {
+    return event.startLocal || formatExactScheduleTime(event.start)
+  }
+
+  if (event.startLocal && event.endLocal) {
+    return `${event.startLocal}–${event.endLocal}`
+  }
+
+  return event.localRange || event.startLocal || formatExactScheduleTime(event.start)
+}
+
 function formatDiagnosticLocalDateTime(value) {
   const date = parseDate(value)
 
@@ -1090,6 +1106,15 @@ export function buildScheduleContext({
       lookaheadDaysCount: lookaheadDays.length,
       openBlocksCount: openBlocks.length,
       scheduleDurationDiagnostic: engine.todaySchedule?.scheduleDiagnostics ?? null,
+      calendarRuntimeDiagnostic: calendarSnapshot.runtimeDiagnostic ?? null,
+      calendarEventDisplayDiagnostic: engine.todaySchedule?.scheduleDiagnostics?.calendarEventDisplayDiagnostic ?? [],
+      scheduleBlockDiagnostic: {
+        busyIntervals: engine.todaySchedule?.scheduleDiagnostics?.busyIntervalsAfterMerge ?? [],
+        usableBlocks: engine.todaySchedule?.scheduleDiagnostics?.generatedUsableBlocks ?? [],
+        overlapCount: (engine.todaySchedule?.scheduleDiagnostics?.generatedUsableBlocks ?? [])
+          .filter((block) => block.overlapsBusyInterval).length,
+        focusBlockSelected: engine.todaySchedule?.scheduleDiagnostics?.focusBlockSelected ?? null,
+      },
       scheduleEventDurations: engine.todaySchedule?.scheduleDiagnostics?.normalizedCalendarEvents ?? [],
       busyIntervalsBeforeMerge: engine.todaySchedule?.scheduleDiagnostics?.busyIntervalsBeforeMerge ?? [],
       busyIntervalsAfterMerge: engine.todaySchedule?.scheduleDiagnostics?.busyIntervalsAfterMerge ?? [],
@@ -1255,6 +1280,7 @@ export function buildScheduleEngine({
           title: event.title,
           startLocal: event.startLocalDateTime,
           endLocal: event.endLocalDateTime,
+          displayTimeText: formatCalendarEventDisplayTimeText(event),
           durationMinutes: event.durationMinutes,
           usedFallbackEnd: Boolean(event.usedFallbackEnd),
         })),
@@ -1262,7 +1288,16 @@ export function buildScheduleEngine({
           title: event.title,
           startLocal: event.startLocalDateTime,
           endLocal: event.endLocalDateTime,
+          displayTimeText: formatCalendarEventDisplayTimeText(event),
           durationMinutes: event.durationMinutes,
+          usedFallbackEnd: Boolean(event.usedFallbackEnd),
+        })),
+        calendarRuntimeDiagnostic: calendarSnapshot.runtimeDiagnostic ?? null,
+        calendarEventDisplayDiagnostic: fixedCalendarEvents.map((event) => ({
+          title: event.title,
+          startLocal: event.startLocalDateTime,
+          endLocal: event.endLocalDateTime,
+          displayTimeText: formatCalendarEventDisplayTimeText(event),
           usedFallbackEnd: Boolean(event.usedFallbackEnd),
         })),
         busyIntervalsBeforeMerge: busyBlocks.map(formatBusyInterval),

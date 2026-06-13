@@ -402,7 +402,9 @@ function buildCalendarSample(event) {
 function buildCalendarDiagnostic(result, warnings, now = new Date()) {
   const snapshot = result.snapshot ?? {}
   const mode = result.mode
-  const configured = hasEnvValue('GOOGLE_CALENDAR_ID') && hasEnvValue('GOOGLE_SERVICE_ACCOUNT_KEY_PATH')
+  const runtimeDiagnostic = snapshot.runtimeDiagnostic ?? null
+  const configured = runtimeDiagnostic?.calendarConfigured ??
+    (hasEnvValue('GOOGLE_CALENDAR_ID') && hasEnvValue('GOOGLE_SERVICE_ACCOUNT_KEY_PATH'))
   const events = Array.isArray(snapshot.events) ? snapshot.events : []
   const todayStart = startOfLocalDay(now)
   const tomorrowStart = addDays(todayStart, 1)
@@ -456,6 +458,12 @@ function buildCalendarDiagnostic(result, warnings, now = new Date()) {
     syncedAt: snapshot.syncedAt ?? null,
     message: sanitizeText(result.error || snapshot.message || '', 220),
     samples: events.slice(0, MAX_SAMPLE_COUNT).map(buildCalendarSample),
+    calendarRuntimeDiagnostic: runtimeDiagnostic,
+    calendarSourceMode: runtimeDiagnostic?.calendarSourceMode ?? mode,
+    sampleEventSources: (runtimeDiagnostic?.sampleEvents ?? events.slice(0, MAX_SAMPLE_COUNT).map((event) => ({
+      title: event.title ?? event.summary ?? '',
+      source: mode === 'live' ? 'live' : mode === 'mock' ? 'fixture' : mode === 'error' ? 'error' : 'fallback',
+    }))),
   }
 }
 

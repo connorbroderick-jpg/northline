@@ -1,4 +1,6 @@
 import { getGoogleAccessToken } from './googleAuth.js'
+import { getEnvLoadStatus } from './loadEnv.js'
+import { getNorthlineUserDataDirectory, resolveRuntimeConfigPath } from './runtimePaths.js'
 
 const GOOGLE_CALENDAR_EVENTS_URL = 'https://www.googleapis.com/calendar/v3/calendars'
 const GOOGLE_CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.readonly'
@@ -342,6 +344,61 @@ function isMockSourceFallbackEnabled() {
   )
 }
 
+function hasEnvValue(name) {
+  return Boolean(String(process.env[name] ?? '').trim())
+}
+
+function getCalendarSourceMode(mode) {
+  if (mode === 'live') {
+    return 'live'
+  }
+
+  if (mode === 'mock') {
+    return 'fixture'
+  }
+
+  if (mode === 'error') {
+    return 'error'
+  }
+
+  return 'fallback'
+}
+
+function buildCalendarRuntimeDiagnostic({ mode, events }) {
+  const envStatus = getEnvLoadStatus()
+  const serviceAccountPath = resolveRuntimeConfigPath(
+    process.env.GOOGLE_SERVICE_ACCOUNT_KEY_PATH,
+    'credentials',
+  )
+  const calendarIdConfigured = hasEnvValue('GOOGLE_CALENDAR_ID')
+  const serviceAccountKeyPathConfigured = hasEnvValue('GOOGLE_SERVICE_ACCOUNT_KEY_PATH')
+  const calendarSourceMode = getCalendarSourceMode(mode)
+
+  return {
+    backendEnvironment: {
+      nodeEnv: process.env.NODE_ENV ?? '',
+      cwd: process.cwd(),
+      envPathChecked: envStatus.envPathChecked,
+      envPathExists: envStatus.envPathExists,
+      envLoaded: Boolean(envStatus.loaded),
+      userDataDir: getNorthlineUserDataDirectory(),
+      envError: envStatus.error ?? '',
+    },
+    runtimeConfigPath: serviceAccountPath,
+    calendarConfigured: calendarIdConfigured && serviceAccountKeyPathConfigured,
+    calendarIdConfigured,
+    serviceAccountKeyPathConfigured,
+    calendarSourceMode,
+    rawEventCount: Array.isArray(events) ? events.length : 0,
+    sampleEvents: (Array.isArray(events) ? events : []).slice(0, 8).map((event) => ({
+      title: event.title ?? '',
+      start: event.start ?? null,
+      end: event.end ?? null,
+      source: calendarSourceMode,
+    })),
+  }
+}
+
 async function fetchLiveCalendarEvents(calendarId, accessToken, now = new Date()) {
   const window = getSnapshotWindow(now)
   const url = new URL(
@@ -458,6 +515,7 @@ function buildCalendarSnapshot({ mode, events, syncedAt, message = '' }) {
         .slice()
         .sort((left, right) => right.durationMinutes - left.durationMinutes)[0] ?? null,
     },
+    runtimeDiagnostic: buildCalendarRuntimeDiagnostic({ mode, events }),
   }
 }
 

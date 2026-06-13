@@ -2718,8 +2718,24 @@ function withOverflow(items, maxItems = 8) {
 function formatCalendarEventSignal(event) {
   return [
     cleanText(event?.title, 56),
-    event?.startLocal ? cleanText(event.startLocal, 24) : '',
+    getCalendarEventDisplayTimeText(event) ? cleanText(getCalendarEventDisplayTimeText(event), 32) : '',
   ].filter(Boolean).join(' ')
+}
+
+function getCalendarEventDisplayTimeText(event) {
+  if (!event) {
+    return ''
+  }
+
+  if (event.usedFallbackEnd) {
+    return event.startLocal || ''
+  }
+
+  if (event.startLocal && event.endLocal) {
+    return `${event.startLocal}–${event.endLocal}`
+  }
+
+  return event.localRange || event.startLocal || ''
 }
 
 function getTodayScheduleSummary(scheduleContext) {
@@ -2738,7 +2754,7 @@ function getTodayScheduleSummary(scheduleContext) {
 
 function getDaySignalLabels(day) {
   return [
-    ...day.calendarEvents.map((event) => `${event.title}${event.startLocal ? ` \u00b7 ${event.startLocal}` : ''}`),
+    ...day.calendarEvents.map((event) => `${event.title}${getCalendarEventDisplayTimeText(event) ? ` \u00b7 ${getCalendarEventDisplayTimeText(event)}` : ''}`),
     ...day.exams.map((exam) => exam.title),
     ...day.assignmentsDue.map((assignment) => assignment.title),
     ...day.adminDeadlines.map((deadline) => `${deadline.title} due`),
@@ -3017,7 +3033,7 @@ function buildExamConflictCards({ scheduleContext, sheetsTabs, sourceStatus, met
         {
           title: 'Key details',
           items: [
-            `Calendar: ${cleanText(event.title, 80)} - ${calendarLabel}${event.startLocal ? ` at ${event.startLocal}` : ''}`,
+            `Calendar: ${cleanText(event.title, 80)} - ${calendarLabel}${getCalendarEventDisplayTimeText(event) ? ` at ${getCalendarEventDisplayTimeText(event)}` : ''}`,
             `Sheets: ${examTitle} - ${sheetsLabel}`,
           ],
         },
@@ -3085,7 +3101,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     .map((event) =>
       [
         cleanText(event.title, 70),
-        event.startLocal || event.localRange,
+        getCalendarEventDisplayTimeText(event),
         event.location ? cleanText(event.location, 40) : '',
       ]
         .filter(Boolean)
@@ -3132,6 +3148,20 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   const calendarSourceUrl = getSafeSourceUrl(
     timedEventsToday.find((event) => event.htmlLink)?.htmlLink,
   )
+  const calendarRuntimeDiagnostic = scheduleContext.debug?.calendarRuntimeDiagnostic ?? snapshot.runtimeDiagnostic ?? null
+  const calendarEventDisplayDiagnostic = timedEventsToday.map((event) => ({
+    title: event.title,
+    startLocal: event.startLocalDateTime || event.startLocal || '',
+    endLocal: event.endLocalDateTime || event.endLocal || '',
+    displayTimeText: getCalendarEventDisplayTimeText(event),
+    usedFallbackEnd: Boolean(event.usedFallbackEnd),
+  }))
+  const scheduleBlockDiagnostic = {
+    busyIntervals: scheduleContext.debug?.busyIntervalsAfterMerge ?? [],
+    usableBlocks: scheduleContext.debug?.generatedUsableBlocks ?? [],
+    overlapCount: scheduleContext.debug?.generatedUsableBlocks?.filter((block) => block.overlapsBusyInterval).length ?? 0,
+    focusBlockSelected: scheduleContext.debug?.scheduleDurationDiagnostic?.focusBlockSelected ?? null,
+  }
   const cards = [
     buildCard({
       id: `schedule-today-${now.toISOString().slice(0, 10)}`,
@@ -3187,6 +3217,9 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
         },
         workoutTrustDiagnostic,
         scheduleContextDebug: scheduleContext.debug,
+        calendarRuntimeDiagnostic,
+        calendarEventDisplayDiagnostic,
+        scheduleBlockDiagnostic,
       },
     }),
   ]
@@ -3809,6 +3842,7 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
     provider: weather.provider ?? weather.source ?? 'Open-Meteo',
     source: weather.source ?? 'Open-Meteo',
     location: weather.location ?? '',
+    weatherLocationDiagnostic: weather.diagnostics?.weatherLocationDiagnostic ?? null,
     snapshotGeneratedAt: weather.diagnostics?.snapshotGeneratedAt ?? weather.updatedAt ?? snapshot.fetchedAt ?? createdAt,
     cacheHit: Boolean(weather.diagnostics?.cacheHit ?? snapshot.isCached),
     cacheAgeMinutes: weather.diagnostics?.cacheAgeMinutes ?? snapshot.cacheAgeMinutes ?? null,
@@ -3832,15 +3866,22 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
       const reasons = getWeatherNotableReasons(entry)
 
       return {
+        dateLocal: entry.date ?? '',
         localDate: entry.date ?? '',
         high: entry.high ?? null,
         low: entry.low ?? null,
         condition: entry.condition ?? '',
-        precipitationProbabilityRaw: entry.precipitationProbabilityRaw ?? entry.precipitationChance ?? null,
+        providerDailyProbabilityRaw: entry.providerDailyProbabilityRaw ?? entry.precipitationProbabilityRaw ?? null,
+        hourlyProbabilitiesActiveHours: entry.hourlyProbabilitiesActiveHours ?? [],
+        maxHourlyProbabilityActiveHours: entry.maxHourlyProbabilityActiveHours ?? null,
+        maxHourlyProbabilityAllDay: entry.maxHourlyProbabilityAllDay ?? null,
+        precipitationProbabilityRaw: entry.providerDailyProbabilityRaw ?? entry.precipitationProbabilityRaw ?? null,
         precipitationAmountRaw: entry.precipitationAmountRaw ?? null,
-        displayedPrecipProbability: getWeatherPrecipitationChance(entry) ?? null,
+        displayedProbability: entry.displayedPrecipProbability ?? getWeatherPrecipitationChance(entry) ?? null,
+        displayedPrecipProbability: entry.displayedPrecipProbability ?? getWeatherPrecipitationChance(entry) ?? null,
         displayedRainLabel: label,
-        reasonIncludedAsNotable: reasons.join(', '),
+        reasonIncludedAsOutlier: entry.reasonIncludedAsOutlier ?? reasons.join(', '),
+        reasonIncludedAsNotable: entry.reasonIncludedAsOutlier ?? reasons.join(', '),
       }
     }),
     dailyCount: daily.length,
@@ -3854,7 +3895,8 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
     fieldMapping: weather.diagnostics?.fieldMapping ?? {
       precipitationProbability: {
         hourly: 'hourly.precipitation_probability -> precipitationChance',
-        daily: 'daily.precipitation_probability_max -> precipitationChance',
+        daily: 'daily.precipitation_probability_max -> providerDailyProbabilityRaw',
+        displayedDaily: 'max hourly.precipitation_probability during 7 AM-11 PM local active hours -> precipitationChance/displayedPrecipProbability',
       },
       precipitationAmount: {
         hourly: 'hourly.precipitation -> precipitationAmountRaw',
@@ -3899,6 +3941,7 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
         weather,
         current,
         hourly,
+        hourlyAll: weather.hourlyAll ?? [],
         daily,
         impacts: weather.impacts ?? { today: [], next24Hours: [], next7Days: [] },
         nearTermSummary,

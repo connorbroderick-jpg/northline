@@ -1,12 +1,19 @@
 import { loadWeatherCache, saveWeatherCache } from './dashboardStorage.js'
 
 const CACHE_MAX_AGE_MS = 30 * 60 * 1000
+const WEATHER_CACHE_VERSION = 2
+const WEATHER_TIMEZONE = 'America/New_York'
 const WEATHER_LOCATION_STORAGE_KEY = 'signal-weather-location-v1'
 const FALLBACK_LOCATION = {
   latitude: 43.2081,
   longitude: -71.5376,
   label: 'Concord, NH',
   locationKey: 'concord nh',
+  requestedLocationString: 'Concord, NH',
+  resolvedName: 'Concord',
+  resolvedAdmin1: 'New Hampshire',
+  resolvedCountry: 'United States',
+  timezone: WEATHER_TIMEZONE,
 }
 const HOURS_IN_OUTLOOK = 24
 const MIN_HOURLY_OUTLOOK = 12
@@ -410,6 +417,7 @@ function isFreshCache(cacheEntry, locationKey) {
     cacheEntry.locationKey ?? normalizeLocationKey(cacheEntry.weather?.location)
 
   return (
+    cacheEntry.version === WEATHER_CACHE_VERSION &&
     cacheLocationKey === locationKey &&
     Date.now() - new Date(cacheEntry.fetchedAt).getTime() < CACHE_MAX_AGE_MS
   )
@@ -437,8 +445,66 @@ function withWeatherCacheDiagnostic(weather, { cacheHit, cacheAgeMinutes, fetche
       cacheAgeMinutes,
       snapshotGeneratedAt: weather?.diagnostics?.snapshotGeneratedAt ?? weather?.generatedAt ?? fetchedAt ?? null,
       staleWeatherWarning,
+      weatherLocationDiagnostic: {
+        ...(weather?.diagnostics?.weatherLocationDiagnostic ?? {}),
+        snapshotGeneratedAt: weather?.diagnostics?.snapshotGeneratedAt ?? weather?.generatedAt ?? fetchedAt ?? null,
+        cacheHit,
+        cacheAgeMinutes,
+      },
     },
   }
+}
+
+function getWeatherLocalDateKey(value) {
+  return String(value ?? '').slice(0, 10)
+}
+
+function getWeatherLocalHourNumber(value) {
+  const match = String(value ?? '').match(/T(\d{1,2}):/)
+  return match ? Number(match[1]) : null
+}
+
+function getDailyRainLabel(precipitationChance) {
+  const label = getRainLabel(precipitationChance)
+  return label ? label.replace(/^r/, 'R') : ''
+}
+
+function getOutlierReason(day) {
+  const high = Number(day.high)
+  const low = Number(day.low)
+  const windSpeed = Number(day.windSpeed)
+  const displayedProbability = Number(day.displayedPrecipProbability ?? day.precipitationChance)
+  const condition = String(day.condition ?? '').toLowerCase()
+
+  if (/\b(thunder|storm)\b/.test(condition)) {
+    return 'Storms'
+  }
+
+  if (Number.isFinite(displayedProbability) && displayedProbability >= 50) {
+    return 'Rain likely'
+  }
+
+  if (Number.isFinite(high) && high >= 90) {
+    return 'Hot'
+  }
+
+  if (Number.isFinite(low) && low <= 20) {
+    return 'Cold'
+  }
+
+  if (Number.isFinite(windSpeed) && windSpeed >= 20) {
+    return 'Windy'
+  }
+
+  if (Number.isFinite(high) && Number.isFinite(low) && high - low >= 28) {
+    return 'Large temperature swing'
+  }
+
+  if (Number.isFinite(displayedProbability) && displayedProbability >= 25) {
+    return 'Rain possible'
+  }
+
+  return ''
 }
 
 function formatGeocodedLocation(result) {
@@ -462,6 +528,35 @@ function formatGeocodedLocation(result) {
   return formatWeatherLocationLabel([city, admin].filter(Boolean).join(', '))
 }
 
+function getCachedResolvedLocation(cacheEntry, requestedLocation, locationKey) {
+  const diagnostic = cacheEntry?.weather?.diagnostics?.weatherLocationDiagnostic ?? {}
+  const latitude = Number(cacheEntry?.location?.latitude ?? diagnostic.latitude)
+  const longitude = Number(cacheEntry?.location?.longitude ?? diagnostic.longitude)
+  const cacheLocationKey = cacheEntry?.locationKey ?? normalizeLocationKey(cacheEntry?.weather?.location)
+
+  if (
+    cacheEntry?.version !== WEATHER_CACHE_VERSION ||
+    cacheLocationKey !== locationKey ||
+    !Number.isFinite(latitude) ||
+    !Number.isFinite(longitude)
+  ) {
+    return null
+  }
+
+  return {
+    latitude,
+    longitude,
+    label: cacheEntry?.weather?.location || formatWeatherLocationLabel(requestedLocation) || requestedLocation,
+    usedFallbackLocation: false,
+    locationKey,
+    requestedLocationString: requestedLocation,
+    resolvedName: diagnostic.resolvedName ?? cacheEntry?.location?.resolvedName ?? '',
+    resolvedAdmin1: diagnostic.resolvedAdmin1 ?? cacheEntry?.location?.resolvedAdmin1 ?? '',
+    resolvedCountry: diagnostic.resolvedCountry ?? cacheEntry?.location?.resolvedCountry ?? '',
+    timezone: diagnostic.timezone ?? cacheEntry?.location?.timezone ?? WEATHER_TIMEZONE,
+  }
+}
+
 async function resolveCoordinates(locationName) {
   const requestedLocation = String(locationName || loadSavedWeatherLocation() || FALLBACK_LOCATION.label)
     .replace(/\s+/g, ' ')
@@ -471,6 +566,7 @@ async function resolveCoordinates(locationName) {
   if (!requestedLocation || requestedLocationKey === FALLBACK_LOCATION.locationKey) {
     return {
       ...FALLBACK_LOCATION,
+      requestedLocationString: requestedLocation || FALLBACK_LOCATION.label,
       usedFallbackLocation: false,
       locationKey: FALLBACK_LOCATION.locationKey,
     }
@@ -501,6 +597,11 @@ async function resolveCoordinates(locationName) {
     label: formatGeocodedLocation(result) || requestedLocation,
     usedFallbackLocation: false,
     locationKey: requestedLocationKey,
+    requestedLocationString: requestedLocation,
+    resolvedName: String(result.name ?? '').trim(),
+    resolvedAdmin1: String(result.admin1 ?? '').trim(),
+    resolvedCountry: String(result.country ?? result.country_code ?? '').trim(),
+    timezone: String(result.timezone ?? WEATHER_TIMEZONE).trim() || WEATHER_TIMEZONE,
   }
 }
 
@@ -543,8 +644,10 @@ async function fetchWeatherForLocation(location) {
   )
   url.searchParams.set('temperature_unit', 'fahrenheit')
   url.searchParams.set('wind_speed_unit', 'mph')
-  url.searchParams.set('timezone', 'auto')
+  const timezoneParam = location.timezone || WEATHER_TIMEZONE
+  url.searchParams.set('timezone', timezoneParam)
   url.searchParams.set('forecast_days', String(DAILY_OUTLOOK_DAYS))
+  const weatherRequestUrl = url.toString()
 
   const response = await fetch(url)
 
@@ -570,10 +673,8 @@ async function fetchWeatherForLocation(location) {
     return Number.isFinite(parsedTime) && parsedTime >= currentTime
   })
   const safeHourlyStartIndex = Math.max(0, nextHourlyStartIndex)
-  const hourlyOutlook = hourlyTimes
-    .slice(safeHourlyStartIndex, safeHourlyStartIndex + HOURS_IN_OUTLOOK)
-    .map((time, offset) => {
-      const index = safeHourlyStartIndex + offset
+  const allHourly = hourlyTimes
+    .map((time, index) => {
       const hourlyCodeInfo = getWeatherCodeInfo(hourly.weather_code?.[index])
       const precipitationType = getPrecipitationType({
         weatherCode: hourly.weather_code?.[index],
@@ -598,6 +699,7 @@ async function fetchWeatherForLocation(location) {
         cloudCover: roundOptional(hourly.cloud_cover?.[index]),
       })
     })
+  const hourlyOutlook = allHourly.slice(safeHourlyStartIndex, safeHourlyStartIndex + HOURS_IN_OUTLOOK)
   const currentHourly =
     hourlyOutlook[0] ??
     (safeHourlyStartIndex >= 0
@@ -622,23 +724,53 @@ async function fetchWeatherForLocation(location) {
         snowfall: daily.snowfall_sum?.[index],
         precipitation: daily.precipitation_sum?.[index],
       })
+      const dayHourly = allHourly.filter((entry) => getWeatherLocalDateKey(entry.time) === date)
+      const activeHourly = dayHourly.filter((entry) => {
+        const hour = getWeatherLocalHourNumber(entry.time)
+        return Number.isFinite(hour) && hour >= 7 && hour <= 23
+      })
+      const hourlyProbabilitiesActiveHours = activeHourly
+        .map((entry) => entry.precipitationProbabilityRaw ?? entry.precipitationChance)
+        .filter((value) => Number.isFinite(Number(value)))
+        .map((value) => Math.round(Number(value)))
+      const allDayProbabilities = dayHourly
+        .map((entry) => entry.precipitationProbabilityRaw ?? entry.precipitationChance)
+        .filter((value) => Number.isFinite(Number(value)))
+        .map((value) => Math.round(Number(value)))
+      const maxHourlyProbabilityActiveHours = hourlyProbabilitiesActiveHours.length
+        ? Math.max(...hourlyProbabilitiesActiveHours)
+        : undefined
+      const maxHourlyProbabilityAllDay = allDayProbabilities.length
+        ? Math.max(...allDayProbabilities)
+        : undefined
+      const providerDailyProbabilityRaw = daily.precipitation_probability_max?.[index]
+      const displayedProbability = maxHourlyProbabilityActiveHours ?? roundOptional(providerDailyProbabilityRaw)
       const day = withDefined({
         date,
         label: formatLocalDateLabel(date, index),
         condition: dailyCodeInfo.label,
         high: roundOptional(daily.temperature_2m_max?.[index]),
         low: roundOptional(daily.temperature_2m_min?.[index]),
-        precipitationChance: roundOptional(daily.precipitation_probability_max?.[index]),
-        precipitationProbabilityRaw: daily.precipitation_probability_max?.[index],
+        precipitationChance: displayedProbability,
+        precipitationProbabilityRaw: displayedProbability,
+        providerDailyProbabilityRaw,
         precipitationAmountRaw: daily.precipitation_sum?.[index],
         precipitationType,
         windSpeed: roundOptional(daily.wind_speed_10m_max?.[index]),
+        hourlyProbabilitiesActiveHours,
+        maxHourlyProbabilityActiveHours,
+        maxHourlyProbabilityAllDay,
+      })
+      const reasonIncludedAsOutlier = getOutlierReason({
+        ...day,
+        displayedPrecipProbability: displayedProbability,
       })
 
       return withDefined({
         ...day,
-        displayedPrecipProbability: day.precipitationChance,
-        displayedRainLabel: getRainLabel(day.precipitationChance),
+        displayedPrecipProbability: displayedProbability,
+        displayedRainLabel: getDailyRainLabel(displayedProbability),
+        reasonIncludedAsOutlier,
         summary: buildDailySummary(day),
       })
     })
@@ -667,7 +799,7 @@ async function fetchWeatherForLocation(location) {
     sourceTimestamp: current.time ?? null,
     cacheHit: false,
     cacheAgeMinutes: 0,
-    currentLocalTime: new Date().toLocaleString(),
+    currentLocalTime: current.time ?? new Date().toLocaleString(),
     currentCondition: currentSnapshot.condition,
     currentTemp: currentSnapshot.temperature ?? null,
     hourlySampleFirst12: hourlyOutlook.slice(0, 12).map((entry) => ({
@@ -684,16 +816,23 @@ async function fetchWeatherForLocation(location) {
       high: entry.high ?? null,
       low: entry.low ?? null,
       condition: entry.condition ?? '',
-      precipitationProbabilityRaw: entry.precipitationProbabilityRaw ?? null,
+      providerDailyProbabilityRaw: entry.providerDailyProbabilityRaw ?? null,
+      hourlyProbabilitiesActiveHours: entry.hourlyProbabilitiesActiveHours ?? [],
+      maxHourlyProbabilityActiveHours: entry.maxHourlyProbabilityActiveHours ?? null,
+      maxHourlyProbabilityAllDay: entry.maxHourlyProbabilityAllDay ?? null,
+      precipitationProbabilityRaw: entry.providerDailyProbabilityRaw ?? null,
       precipitationAmountRaw: entry.precipitationAmountRaw ?? null,
+      displayedProbability: entry.displayedPrecipProbability ?? null,
       displayedPrecipProbability: entry.displayedPrecipProbability ?? null,
       displayedRainLabel: entry.displayedRainLabel ?? '',
-      reasonIncludedAsNotable: '',
+      reasonIncludedAsOutlier: entry.reasonIncludedAsOutlier ?? '',
+      reasonIncludedAsNotable: entry.reasonIncludedAsOutlier ?? '',
     })),
     fieldMapping: {
       precipitationProbability: {
         hourly: 'hourly.precipitation_probability',
-        daily: 'daily.precipitation_probability_max',
+        daily: 'daily.precipitation_probability_max (provider max; diagnostic only)',
+        displayedDaily: 'max hourly.precipitation_probability during 7 AM-11 PM local active hours',
         current: 'nearest hourly.precipitation_probability',
       },
       precipitationAmount: {
@@ -705,6 +844,21 @@ async function fetchWeatherForLocation(location) {
         hourly: 'hourly.weather_code',
         daily: 'daily.weather_code',
       },
+    },
+    weatherLocationDiagnostic: {
+      requestedLocationString: location.requestedLocationString ?? location.label ?? '',
+      resolvedName: location.resolvedName ?? location.label ?? '',
+      resolvedAdmin1: location.resolvedAdmin1 ?? '',
+      resolvedCountry: location.resolvedCountry ?? '',
+      latitude: location.latitude,
+      longitude: location.longitude,
+      timezone: timezoneParam,
+      weatherRequestUrl,
+      timezoneParam,
+      currentWeatherLocalTime: current.time ?? null,
+      snapshotGeneratedAt: updatedAt,
+      cacheHit: false,
+      cacheAgeMinutes: 0,
     },
     staleWeatherWarning: false,
   }
@@ -719,6 +873,7 @@ async function fetchWeatherForLocation(location) {
       sourceTimestamp: current.time ?? null,
       current: currentSnapshot,
       hourly: hourlyOutlook,
+      hourlyAll: allHourly,
       daily: dailyOutlook,
       impacts,
       temperature: currentSnapshot.temperature,
@@ -737,6 +892,8 @@ async function fetchWeatherForLocation(location) {
     fetchedAt: updatedAt,
     isLive: true,
     locationKey: location.locationKey,
+    location,
+    version: WEATHER_CACHE_VERSION,
   }
 }
 
@@ -765,7 +922,8 @@ export async function getWeatherSnapshot({ forceRefresh = false, fallbackWeather
   }
 
   try {
-    const location = await resolveCoordinates(requestedLocation)
+    const location = getCachedResolvedLocation(cachedWeather, requestedLocation, locationKey) ??
+      await resolveCoordinates(requestedLocation)
     const weatherSnapshot = await fetchWeatherForLocation(location)
 
     saveWeatherCache(weatherSnapshot)
