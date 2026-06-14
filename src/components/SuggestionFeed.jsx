@@ -1,4 +1,4 @@
-import { Component, createElement, useEffect, useRef, useState } from 'react'
+import { Component, createElement, memo, useEffect, useMemo, useRef, useState } from 'react'
 import GlassCard from './GlassCard.jsx'
 import { commonIconMap, getSuggestionIcon, getSuggestionIconDiagnostic } from '../utils/iconMap.js'
 import { normalizeSuggestionCard } from '../utils/suggestionCard.js'
@@ -8,17 +8,12 @@ import {
   getSnoozePresetOptions,
 } from '../utils/cardActions.js'
 import {
-  getInsightFeedbackForCard,
   INSIGHT_FEEDBACK_LABELS,
   INSIGHT_FEEDBACK_OPTIONS,
 } from '../utils/insightFeedback.js'
 
-const suggestionTabs = [
-  { id: 'insights', label: 'Insights' },
-  { id: 'all', label: 'All' },
-]
-
 const GROUP_COLLAPSE_STORAGE_KEY = 'northline-all-source-group-collapse-v1'
+const suggestionTabs = []
 const APP_LOCAL_TIMEZONE = 'America/New_York'
 const defaultCollapsedGroups = new Set(['Context'])
 const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
@@ -282,6 +277,7 @@ const allowedCategories = new Set([
   'Application',
   'Task',
   'Topic',
+  'AI',
 ])
 
 function normalizeCardKind(value) {
@@ -414,6 +410,10 @@ function getCategoryTag(suggestion) {
 
   if (category === 'Health' || source.includes('whoop')) {
     return 'Health'
+  }
+
+  if (category === 'AI' || source.includes('ai insight')) {
+    return 'AI'
   }
 
   return allowedCategories.has(category) ? category : 'Task'
@@ -2005,6 +2005,38 @@ function getDataTemplate(suggestion, base) {
   }
 }
 
+function getAiNotificationTemplate(suggestion, base) {
+  const aiKind = normalizeCardKind(suggestion.sourcePayload?.aiKind || suggestion.cardType)
+  const isDailyBrief = aiKind === 'daily_brief' || aiKind === 'ai_daily_brief'
+  const tag = isDailyBrief
+    ? 'AI Brief'
+    : aiKind === 'cleanup'
+      ? 'AI Cleanup'
+      : aiKind === 'pattern'
+        ? 'AI Pattern'
+        : aiKind === 'tradeoff'
+          ? 'AI Tradeoff'
+          : 'AI Plan'
+  const section = suggestion.sourcePayload?.aiSection === 'Needs Review'
+    ? 'Needs Review'
+    : suggestion.sourcePayload?.aiSection === 'Context'
+      ? 'Context'
+      : 'Active'
+
+  return {
+    ...base,
+    visibleTags: [tag, 'AI'],
+    title: cleanDisplayTitle(suggestion),
+    subtitle: cleanDisplayText(suggestion.summary || suggestion.short || ''),
+    status: suggestion.summary || suggestion.short || 'AI insight is available.',
+    lastStep: 'Built from compact deterministic notification context.',
+    nextStep: suggestion.recommendedAction || suggestion.actionLabel || 'Review the suggestion before acting.',
+    whyShown: 'AI can enrich the feed, but deterministic cards remain source of truth.',
+    source: suggestion.sourceStatus || 'AI insight over deterministic cards',
+    section,
+  }
+}
+
 function getNotificationTemplate(suggestion) {
   const base = getSourceTemplateBase(suggestion)
   const categoryTag = getCategoryTag(suggestion)
@@ -2012,6 +2044,10 @@ function getNotificationTemplate(suggestion) {
 
   if (categoryTag === 'Data') {
     return getDataTemplate(suggestion, base)
+  }
+
+  if (categoryTag === 'AI') {
+    return getAiNotificationTemplate(suggestion, base)
   }
 
   if (categoryTag === 'Project') {
@@ -2159,6 +2195,27 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
       demoted: fallbackSection !== 'Needs Review',
       visibleTags: ['Look Ahead', 'Week'],
       title: 'Next 7 days',
+    }
+  }
+
+  if (categoryTag === 'AI') {
+    const aiKind = normalizeCardKind(suggestion.sourcePayload?.aiKind || suggestion.cardType)
+    const isDailyBrief = aiKind === 'daily_brief' || aiKind === 'ai_daily_brief'
+    const isReview = ['cleanup', 'pattern'].includes(aiKind)
+    const aiSection = isReview ? 'Needs Review' : 'Active'
+    const aiRank = isDailyBrief
+      ? 2
+      : aiKind === 'plan' || aiKind === 'tradeoff'
+        ? 3
+        : 45
+
+    return {
+      section: aiSection,
+      rank: aiRank,
+      role: isReview ? 'review' : 'action',
+      demoted: fallbackSection !== aiSection,
+      visibleTags: template.visibleTags,
+      title,
     }
   }
 
@@ -5447,8 +5504,10 @@ function isAiInsightCard(suggestion) {
   return (
     suggestion.source === 'Ask Signal' ||
     suggestion.source === 'Ask Northline' ||
+    suggestion.source === 'AI Insight' ||
     suggestion.source === 'Daily AI Briefing' ||
     suggestion.source === 'Week Ahead Forecast' ||
+    String(suggestion.sourceStatus ?? '').includes('AI insight') ||
     String(suggestion.sourceStatus ?? '').includes('Daily AI Briefing') ||
     String(suggestion.sourceStatus ?? '').includes('Week Ahead Forecast') ||
     String(suggestion.sourceStatus ?? '').includes('Ask Signal') ||
@@ -5458,50 +5517,6 @@ function isAiInsightCard(suggestion) {
     suggestion.sourcesUsed?.includes('AI Briefing') ||
     suggestion.sourcesUsed?.includes('Week Ahead Forecast')
   )
-}
-
-function getInsightSectionTitle(suggestion) {
-  const source = String(suggestion.source ?? '').toLowerCase()
-  const sourceStatus = String(suggestion.sourceStatus ?? '').toLowerCase()
-
-  if (
-    source.includes('ask northline') ||
-    source.includes('ask signal') ||
-    source.includes('prompt') ||
-    suggestion.isUserGenerated
-  ) {
-    return 'Ask Northline'
-  }
-
-  if (
-    source.includes('week ahead forecast') ||
-    sourceStatus.includes('week ahead forecast') ||
-    suggestion.cardGroup === 'weekly_forecast'
-  ) {
-    return 'Week Ahead Forecast'
-  }
-
-  return 'Daily AI Briefing'
-}
-
-function groupInsightSuggestions(suggestions) {
-  const groups = []
-
-  for (const suggestion of suggestions) {
-    const title = getInsightSectionTitle(suggestion)
-    const currentGroup = groups.at(-1)
-
-    if (currentGroup?.title === title) {
-      currentGroup.suggestions.push(suggestion)
-    } else {
-      groups.push({
-        title,
-        suggestions: [suggestion],
-      })
-    }
-  }
-
-  return groups
 }
 
 const cardToggleIgnoreSelector = [
@@ -5678,7 +5693,11 @@ function SuggestionCard({
   const HandledIcon = commonIconMap.handled
   const MoreIcon = commonIconMap.more
   const SourceIcon = commonIconMap.source
+  const AiInsightIcon = commonIconMap.aiInsight ?? commonIconMap.prompt
   const isAiInsight = isAiInsightCard(suggestion)
+  const inlineAiInsight = suggestion.aiInsight && typeof suggestion.aiInsight === 'object'
+    ? suggestion.aiInsight
+    : null
   const template = isAiInsight ? null : getRoutedNotificationTemplate(suggestion)
   const CategoryIcon = template?.icon || getSuggestionIcon(suggestion) || commonIconMap.panelTitle
   const isBrownEventCard = normalizeCardKind(suggestion.cardType) === 'brown_event'
@@ -5887,6 +5906,29 @@ function SuggestionCard({
         </div>
       ) : null}
 
+      {inlineAiInsight ? (
+        <div
+          className="mt-2.5 ml-14 rounded-[16px] border border-emerald-100/12 bg-emerald-100/7 px-3 py-2 text-[12px] leading-5 text-[color:var(--text-muted)]"
+          data-no-card-toggle
+        >
+          <div className="flex items-start gap-2">
+            {createElement(AiInsightIcon, {
+              className: 'mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-100/80',
+              strokeWidth: 1.8,
+            })}
+            <div className="min-w-0">
+              <p className="font-medium text-[color:var(--text-primary)]">
+                {inlineAiInsight.insight}
+              </p>
+              <p className="mt-1 text-[11px] text-[color:var(--text-soft)]">
+                {inlineAiInsight.freshnessLabel || 'AI insight'}
+                {inlineAiInsight.confidence ? ` / ${inlineAiInsight.confidence} confidence` : ''}
+              </p>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {expanded ? (
         <div className="mt-2.5 ml-14 min-w-0 max-w-full border-t border-white/8 pt-2.5">
           {polishPanel ? <div className="mb-2.5">{polishPanel}</div> : null}
@@ -5938,6 +5980,16 @@ function SuggestionCard({
     </article>
   )
 }
+
+const MemoizedSuggestionCard = memo(SuggestionCard, (previousProps, nextProps) =>
+  previousProps.suggestion === nextProps.suggestion &&
+  previousProps.expanded === nextProps.expanded &&
+  previousProps.feedbackEntry === nextProps.feedbackEntry &&
+  previousProps.isFocusActive === nextProps.isFocusActive &&
+  previousProps.renderIndex === nextProps.renderIndex &&
+  previousProps.renderSection === nextProps.renderSection &&
+  previousProps.showFeedbackControls === nextProps.showFeedbackControls
+)
 
 function NotificationRenderErrorState({ errorMessage, compact = false }) {
   return (
@@ -6058,7 +6110,7 @@ function SourceNotificationGroups({
                 onRenderError={onRenderError}
                 resetKey={`${group.name}:${suggestion.id}:${suggestion.updatedAt ?? ''}`}
               >
-                <SuggestionCard
+                <MemoizedSuggestionCard
                   expanded={Boolean(expandedIds?.[suggestion.id])}
                   feedbackEntry={null}
                   isFocusActive={isFocusActive}
@@ -6084,19 +6136,23 @@ function SourceNotificationGroups({
 
 export default function SuggestionFeed({
   activeSuggestionsTab,
+  aiStatus = 'idle',
   actionNotice,
+  canRefreshAi = false,
   canUndo,
   dismissedHistoryItems,
   emptyHistoryLabel,
   expandedIds,
-  feedbackState,
   handledItems = [],
   historyLabel,
   isFocusActive,
   isRefreshing,
+  isAiRefreshing = false,
   isWeekAheadRefreshing = false,
   lastRefreshedAt,
+  lastAiRefreshedAt = null,
   onSuggestionsTabChange,
+  onAiRefresh,
   onClearSnooze,
   onDismiss,
   onFeedbackChange,
@@ -6124,13 +6180,18 @@ export default function SuggestionFeed({
   const [isHistoryOpen, setIsHistoryOpen] = useState(false)
   const [groupCollapseState, setGroupCollapseState] = useState(loadGroupCollapseState)
   const [lastRenderError, setLastRenderError] = useState('')
-  const isInsightsTab = activeSuggestionsTab === 'insights'
-  const safeSuggestions = Array.isArray(suggestions) ? suggestions : []
+  const isInsightsTab = false
+  const safeSuggestions = useMemo(
+    () => (Array.isArray(suggestions) ? suggestions : []),
+    [suggestions],
+  )
   const refreshTimestamp = formatRefreshTimestamp(lastRefreshedAt)
+  const aiRefreshTimestamp = formatRefreshTimestamp(lastAiRefreshedAt)
   const normalizedSearchValue = searchValue.trim()
-  const isAllSearchActive = !isInsightsTab && Boolean(normalizedSearchValue)
+  const isAllSearchActive = Boolean(normalizedSearchValue)
   const PanelIcon = commonIconMap.panelTitle
   const RefreshIcon = commonIconMap.refresh
+  const AiInsightIcon = commonIconMap.aiInsight ?? commonIconMap.prompt
   const WeekAheadIcon = commonIconMap.weekAhead
   const ClearSearchIcon = commonIconMap.close
   const UndoIcon = commonIconMap.restore
@@ -6139,26 +6200,30 @@ export default function SuggestionFeed({
   const refreshDisabled = isRefreshing
   const weekAheadDisabled = isRefreshing || isWeekAheadRefreshing || typeof onWeekAhead !== 'function'
   const undoDisabled = !canUndo
-  const refreshLabel = isInsightsTab
-    ? isRefreshing
-      ? 'Refreshing Daily AI Briefing'
-      : 'Refresh Daily AI Briefing'
-    : isRefreshing
-      ? 'Refreshing suggestions'
-      : 'Refresh suggestions'
+  const aiRefreshDisabled = isAiRefreshing || !canRefreshAi || typeof onAiRefresh !== 'function'
+  const refreshLabel = isRefreshing
+    ? 'Refreshing source suggestions'
+    : 'Refresh source suggestions'
+  const aiRefreshLabel = isAiRefreshing
+    ? 'Refreshing AI insights'
+    : 'Refresh AI insights'
+  const aiRefreshTitle = [
+    aiRefreshLabel,
+    aiStatus ? `Status: ${aiStatus}` : '',
+    aiRefreshTimestamp ? `Last AI refresh: ${aiRefreshTimestamp}` : '',
+  ].filter(Boolean).join('. ')
   const recordRenderError = (error) => {
     const message = sanitizeRenderErrorMessage(error)
 
     setLastRenderError((currentMessage) => currentMessage === message ? currentMessage : message)
   }
-  const sourceInput = isInsightsTab
-    ? { suggestions: [], diagnostic: emptyNotificationRenderNormalization }
-    : normalizeNotificationSuggestionsForRender(suggestions)
-  let sourceRenderModel = null
-
-  if (!isInsightsTab) {
+  const sourceInput = useMemo(
+    () => normalizeNotificationSuggestionsForRender(safeSuggestions),
+    [safeSuggestions],
+  )
+  const sourceRenderModel = useMemo(() => {
     try {
-      sourceRenderModel = buildSourceNotificationRenderModel(sourceInput.suggestions, {
+      return buildSourceNotificationRenderModel(sourceInput.suggestions, {
         normalizationDiagnostic: sourceInput.diagnostic,
         runtimeContext: renderDiagnosticContext,
         lastRenderError,
@@ -6166,7 +6231,7 @@ export default function SuggestionFeed({
     } catch (error) {
       const errorMessage = sanitizeRenderErrorMessage(error)
 
-      sourceRenderModel = {
+      return {
         groups: [],
         allCards: [],
         routedCards: {
@@ -6188,19 +6253,18 @@ export default function SuggestionFeed({
         lastRenderError: errorMessage,
       }
     }
-  }
+  }, [lastRenderError, renderDiagnosticContext, sourceInput])
 
   const sourceGroups = sourceRenderModel?.groups.filter((group) => group.suggestions.length) ?? []
   const sourceCardCount = sourceRenderModel?.allCards.length ?? 0
-  const visibleCardCount = isInsightsTab ? safeSuggestions.length : sourceCardCount
-  const insightGroups = isInsightsTab ? groupInsightSuggestions(safeSuggestions) : []
-  const isFullPanelState = (isInsightsTab && isRefreshing) || !visibleCardCount
+  const visibleCardCount = sourceCardCount
+  const isFullPanelState = !visibleCardCount
   const sourceRenderResetKey = sourceRenderModel?.allCards
     .map((card) => `${card.id}:${card.updatedAt ?? ''}`)
     .join('|') || 'empty'
 
   useEffect(() => {
-    if (isInsightsTab || !sourceRenderModel?.diagnostic) {
+    if (!sourceRenderModel?.diagnostic) {
       return
     }
 
@@ -6209,7 +6273,6 @@ export default function SuggestionFeed({
     maybeLogNonAiCardBugfixDiagnostic(sourceRenderModel.nonAiCardBugfixDiagnostic)
     maybeLogNonAiPolishDiagnostic(sourceRenderModel.nonAiPolishDiagnostic)
   }, [
-    isInsightsTab,
     sourceRenderModel?.diagnostic,
     sourceRenderModel?.uiCardPolishDiagnostic,
     sourceRenderModel?.nonAiCardBugfixDiagnostic,
@@ -6228,10 +6291,13 @@ export default function SuggestionFeed({
       [groupKey]: !isGroupCollapsed(groupName, currentState),
     }))
   }
+  const showHiddenDiagnostics =
+    Boolean(import.meta.env?.DEV) &&
+    renderDiagnosticContext.renderDiagnosticsEnabled === true
 
   return (
     <GlassCard className="flex h-full min-h-0 flex-col overflow-hidden rounded-[34px] border-white/10 bg-white/5 p-0 shadow-[0_14px_42px_rgba(0,0,0,0.12)]">
-      {import.meta.env?.DEV && sourceRenderModel?.diagnostic ? (
+      {showHiddenDiagnostics && sourceRenderModel?.diagnostic ? (
         <output
           hidden
           aria-hidden="true"
@@ -6240,7 +6306,7 @@ export default function SuggestionFeed({
           {JSON.stringify(sourceRenderModel.diagnostic)}
         </output>
       ) : null}
-      {import.meta.env?.DEV && sourceRenderModel?.uiCardPolishDiagnostic ? (
+      {showHiddenDiagnostics && sourceRenderModel?.uiCardPolishDiagnostic ? (
         <output
           hidden
           aria-hidden="true"
@@ -6249,7 +6315,7 @@ export default function SuggestionFeed({
           {JSON.stringify(sourceRenderModel.uiCardPolishDiagnostic)}
         </output>
       ) : null}
-      {import.meta.env?.DEV && sourceRenderModel?.nonAiCardBugfixDiagnostic ? (
+      {showHiddenDiagnostics && sourceRenderModel?.nonAiCardBugfixDiagnostic ? (
         <output
           hidden
           aria-hidden="true"
@@ -6258,7 +6324,7 @@ export default function SuggestionFeed({
           {JSON.stringify(sourceRenderModel.nonAiCardBugfixDiagnostic)}
         </output>
       ) : null}
-      {import.meta.env?.DEV && sourceRenderModel?.nonAiPolishDiagnostic ? (
+      {showHiddenDiagnostics && sourceRenderModel?.nonAiPolishDiagnostic ? (
         <output
           hidden
           aria-hidden="true"
@@ -6288,6 +6354,19 @@ export default function SuggestionFeed({
               title={refreshLabel}
             >
               {createElement(RefreshIcon, { className: 'h-4 w-4', strokeWidth: 1.8 })}
+            </button>
+            <button
+              type="button"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/8 bg-white/5 text-[color:var(--icon-muted)] transition duration-200 hover:bg-white/9 hover:text-[color:var(--icon-primary)] disabled:opacity-45"
+              onClick={onAiRefresh}
+              disabled={aiRefreshDisabled}
+              aria-label={aiRefreshLabel}
+              title={aiRefreshTitle}
+            >
+              {createElement(AiInsightIcon, {
+                className: `h-4 w-4 ${isAiRefreshing ? 'animate-pulse' : ''}`,
+                strokeWidth: 1.8,
+              })}
             </button>
             <button
               type="button"
@@ -6360,7 +6439,7 @@ export default function SuggestionFeed({
           </p>
         ) : null}
 
-        {isInsightsTab && statusMessage ? (
+        {statusMessage ? (
           <p className="mt-2 rounded-[16px] border border-white/8 bg-black/8 px-3 py-2 text-xs leading-5 text-[color:var(--text-muted)]">
             {statusMessage}
           </p>
@@ -6383,7 +6462,7 @@ export default function SuggestionFeed({
                 type="text"
                 value={searchValue}
                 onChange={(event) => onSearchChange?.(event.target.value)}
-                placeholder="Search source cards..."
+                placeholder="Search cards..."
                 className="w-full bg-transparent text-sm text-[color:var(--text-primary)] outline-none placeholder:text-[color:var(--text-soft)]"
               />
               {normalizedSearchValue ? (
@@ -6549,98 +6628,43 @@ export default function SuggestionFeed({
         className="signal-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-3.5"
       >
         <div className={isFullPanelState ? 'min-h-full' : 'flex min-w-0 flex-col gap-2 py-3.5'}>
-          {isInsightsTab && isRefreshing ? (
-          <div className="flex min-h-full items-center justify-center rounded-[24px] border border-dashed border-white/12 bg-black/8 p-8 text-center">
-            <div className="max-w-[18rem]">
-              <p className="text-lg font-semibold text-[color:var(--text-primary)]">
-                Refreshing Daily AI Briefing...
-              </p>
-              <p className="mt-2 text-sm leading-6 text-[color:var(--text-muted)]">
-                Northline is compressing source context before asking for decision cards.
-              </p>
-            </div>
-          </div>
-          ) : !isInsightsTab && sourceRenderModel?.lastRenderError ? (
-          <NotificationRenderErrorState errorMessage={sourceRenderModel.lastRenderError} />
+          {sourceRenderModel?.lastRenderError ? (
+            <NotificationRenderErrorState errorMessage={sourceRenderModel.lastRenderError} />
           ) : visibleCardCount ? (
-            isInsightsTab ? (
-              insightGroups.map((group) => (
-                <section key={group.title} className="space-y-2">
-                  <div className="px-1 pt-1">
-                    <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[color:var(--text-soft)]">
-                      {group.title}
-                    </p>
-                  </div>
-                  {group.suggestions.map((suggestion) => {
-                    const feedbackEntry = getInsightFeedbackForCard(feedbackState, suggestion)
-
-                    return (
-                      <SuggestionCard
-                        key={suggestion.id}
-                        expanded={Boolean(expandedIds?.[suggestion.id])}
-                        feedbackEntry={feedbackEntry}
-                        isFocusActive={isFocusActive}
-                        onDismiss={() => onDismiss(suggestion)}
-                        onFeedbackChange={onFeedbackChange}
-                        onFeedbackClear={onFeedbackClear}
-                        onMarkHandled={onMarkHandled}
-                        onSnooze={onSnooze}
-                        onStartFocus={onStartFocus}
-                        onToggle={() => onToggle(suggestion.id)}
-                        showFeedbackControls
-                        suggestion={suggestion}
-                      />
-                    )
-                  })}
-                </section>
-              ))
-            ) : (
-              <NotificationTabErrorBoundary
+            <NotificationTabErrorBoundary
+              onRenderError={recordRenderError}
+              resetKey={sourceRenderResetKey}
+            >
+              <SourceNotificationGroups
+                expandedIds={expandedIds}
+                groupCollapseState={groupCollapseState}
+                isAllSearchActive={isAllSearchActive}
+                isFocusActive={isFocusActive}
+                onDismiss={onDismiss}
+                onFeedbackChange={onFeedbackChange}
+                onFeedbackClear={onFeedbackClear}
+                onMarkHandled={onMarkHandled}
                 onRenderError={recordRenderError}
-                resetKey={sourceRenderResetKey}
-              >
-                <SourceNotificationGroups
-                  expandedIds={expandedIds}
-                  groupCollapseState={groupCollapseState}
-                  isAllSearchActive={isAllSearchActive}
-                  isFocusActive={isFocusActive}
-                  onDismiss={onDismiss}
-                  onFeedbackChange={onFeedbackChange}
-                  onFeedbackClear={onFeedbackClear}
-                  onMarkHandled={onMarkHandled}
-                  onRenderError={recordRenderError}
-                  onSnooze={onSnooze}
-                  onStartFocus={onStartFocus}
-                  onToggle={onToggle}
-                  onToggleGroupCollapsed={toggleGroupCollapsed}
-                  sourceGroups={sourceGroups}
-                />
-              </NotificationTabErrorBoundary>
-            )
-          ) : isInsightsTab ? (
-          <div className="flex min-h-full items-center justify-center rounded-[24px] border border-dashed border-white/12 bg-black/8 p-8 text-center">
-            <div className="max-w-[18rem]">
-              <p className="text-lg font-semibold text-[color:var(--text-primary)]">
-                Refresh the Daily AI Briefing to generate insight cards.
-              </p>
-              <p className="mt-2 text-sm leading-6 text-[color:var(--text-muted)]">
-                The All tab still holds source-derived cards; Insights is reserved for AI briefing decisions.
-              </p>
-            </div>
-          </div>
+                onSnooze={onSnooze}
+                onStartFocus={onStartFocus}
+                onToggle={onToggle}
+                onToggleGroupCollapsed={toggleGroupCollapsed}
+                sourceGroups={sourceGroups}
+              />
+            </NotificationTabErrorBoundary>
           ) : (
-          <div className="flex min-h-full items-center justify-center rounded-[24px] border border-dashed border-white/12 bg-black/8 p-8 text-center">
-            <div>
-              <p className="text-lg font-semibold text-[color:var(--text-primary)]">
-                {isAllSearchActive ? 'No source cards match that search.' : 'No suggestions match right now.'}
-              </p>
-              <p className="mt-2 text-sm leading-6 text-[color:var(--text-muted)]">
-                {isAllSearchActive
-                  ? 'Clear the search or try another source, title, or detail.'
-                  : 'Refresh sources or open history for dismissed cards.'}
-              </p>
+            <div className="flex min-h-full items-center justify-center rounded-[24px] border border-dashed border-white/12 bg-black/8 p-8 text-center">
+              <div>
+                <p className="text-lg font-semibold text-[color:var(--text-primary)]">
+                  {isAllSearchActive ? 'No source cards match that search.' : 'No suggestions match right now.'}
+                </p>
+                <p className="mt-2 text-sm leading-6 text-[color:var(--text-muted)]">
+                  {isAllSearchActive
+                    ? 'Clear the search or try another source, title, or detail.'
+                    : 'Refresh sources or open history for dismissed cards.'}
+                </p>
+              </div>
             </div>
-          </div>
           )}
         </div>
       </div>

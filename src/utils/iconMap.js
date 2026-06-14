@@ -85,6 +85,7 @@ export const commonIconMap = {
   wrong: AlertTriangle,
   tooGeneric: SlidersHorizontal,
   alreadyDone: CheckCircle2,
+  aiInsight: Sparkles,
   backgroundDaily: Image,
   backgroundGradient: Palette,
   backgroundStatic: Mountain,
@@ -104,7 +105,7 @@ export const focusCategoryIconMap = {
 
 export const suggestionCategoryIconMap = {
   Admin: ClipboardList,
-  AI: Bot,
+  AI: Sparkles,
   Application: ClipboardList,
   Campus: Landmark,
   Data: AlertTriangle,
@@ -150,6 +151,11 @@ export const suggestionCardTypeIconMap = {
   topic: BookOpen,
   travel_conflict: AlertTriangle,
   weather: CloudSun,
+  ai_daily_brief: Sparkles,
+  ai_plan: Sparkles,
+  ai_pattern: Brain,
+  ai_tradeoff: SlidersHorizontal,
+  ai_cleanup: ClipboardList,
 }
 
 export const suggestionCardTypeIconNameMap = {
@@ -172,6 +178,11 @@ export const suggestionCardTypeIconNameMap = {
   topic: 'BookOpen',
   travel_conflict: 'AlertTriangle',
   weather: 'CloudSun',
+  ai_daily_brief: 'Sparkles',
+  ai_plan: 'Sparkles',
+  ai_pattern: 'Brain',
+  ai_tradeoff: 'SlidersHorizontal',
+  ai_cleanup: 'ClipboardList',
 }
 
 export const suggestionDecisionIconMap = {

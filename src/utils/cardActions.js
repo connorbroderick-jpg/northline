@@ -546,6 +546,10 @@ export function canStartFocusFromCard(card) {
       /\b(today'?s focus|selected for current block|current main project)\b/i.test(searchText),
   )
 
+  if (card?.sourcePayload?.aiGenerated || source.includes('ai insight') || category === 'ai') {
+    return false
+  }
+
   if (cardType === 'focus_block') {
     return true
   }

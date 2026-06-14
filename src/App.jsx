@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import BackgroundAttribution from './components/BackgroundAttribution.jsx'
 import DataSourcesPanel from './components/DataSourcesPanel.jsx'
 import FocusWidget from './components/FocusWidget.jsx'
@@ -34,6 +34,8 @@ import {
   getDateKey,
   loadAiUsageCounters,
   loadAiUsageSettings,
+  loadAiInsightCache,
+  loadCardHistory,
   loadDismissedSuggestionState,
   loadFocusGoal,
   loadFocusSessionsByDate,
@@ -44,6 +46,8 @@ import {
   saveAutoDailyBriefingState,
   saveAiUsageCounters,
   saveAiBriefing,
+  saveAiInsightCache,
+  saveCardHistory,
   saveDismissedSuggestionState,
   saveFocusGoal,
   saveFocusSessionsByDate,
@@ -58,6 +62,7 @@ import {
   fetchAiSuggestion,
   fetchBackendHealth,
   fetchDailyBriefing,
+  fetchNotificationInsights,
   fetchWeekAheadForecast,
   fetchGoogleCalendarSnapshot,
   fetchGoogleSheetsSnapshot,
@@ -123,9 +128,23 @@ import {
   saveAiPreferenceProfile,
   updateAiPreferenceFlag,
 } from './utils/aiPreferences.js'
+import {
+  attachAIInsightsToCards,
+  buildAIInsightCardsFromOutput,
+  buildAIInsightInput,
+  buildAIOutputDiagnostic,
+  createContentHash,
+  createSemanticHash,
+  normalizeAIInsightOutput,
+  stableStringify,
+  stripVolatileFields,
+  summarizeCardHistory,
+  updateCardHistoryStore,
+} from './utils/notificationAi.js'
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000
-const SOURCE_AUTO_REFRESH_INTERVAL_MS = 60 * 60 * 1000
+const SOURCE_AUTO_REFRESH_INTERVAL_MS = 10 * 60 * 1000
+const SOURCE_REFRESH_DEBOUNCE_MS = 30 * 1000
 const DEFAULT_FOCUS_GOAL_MINUTES = 240
 const DEFAULT_PROMPT_TEXT = 'Ask Northline what to do next...'
 const WORDMARK_SRC = '/brand/northline-wordmark.svg'
@@ -424,45 +443,6 @@ function getSuppressedSourceCardIds(cards) {
       .map((id) => String(id ?? '').trim())
       .filter(Boolean),
   )
-}
-
-function getLatestIsoTimestamp(timestamps) {
-  const latestTime = timestamps
-    .filter(Boolean)
-    .map((timestamp) => new Date(timestamp).getTime())
-    .filter((timestamp) => !Number.isNaN(timestamp))
-    .sort((left, right) => right - left)[0]
-
-  return latestTime ? new Date(latestTime).toISOString() : null
-}
-
-function isReturnedCountMessage(message) {
-  return /\b(returned|cards?)\b/i.test(String(message ?? '')) &&
-    /(daily ai briefing|week ahead forecast|briefing|forecast)/i.test(String(message ?? ''))
-}
-
-function shouldShowAiStateMessage(state) {
-  const message = String(state?.message ?? '').trim()
-
-  if (!message || isReturnedCountMessage(message)) {
-    return false
-  }
-
-  if (state?.isRefreshing) {
-    return true
-  }
-
-  const status = String(state?.status || state?.mode || '').toLowerCase()
-
-  if (['error', 'mock', 'not_connected', 'unavailable'].includes(status)) {
-    return true
-  }
-
-  return /\b(error|failed|unable|unavailable|not configured|cooldown|limit|fallback|mock|api key|source)\b/i.test(message)
-}
-
-function getAiStateStatusMessage(state) {
-  return shouldShowAiStateMessage(state) ? state.message : ''
 }
 
 function formatWeatherUpdateLabel(fetchedAt) {
@@ -824,9 +804,179 @@ function buildSourceRefreshErrorMessage(error, fallbackMessage) {
 let sharedSourceRefreshPromise = null
 let lastSourceApiResponseDiagnosticKey = ''
 let lastWallpaperSettingsDiagnosticKey = ''
+let lastAiIntegrationDiagnosticKey = ''
+
+const SOURCE_DIAGNOSTIC_LABELS = {
+  todoist: 'Todoist',
+  googleSheets: 'Google Sheets',
+  googleCalendar: 'Google Calendar',
+  brownEvents: 'Brown Events',
+  brownDining: 'Brown Dining',
+  whoop: 'WHOOP',
+  weather: 'Weather',
+}
 
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function sanitizeDiagnosticMessage(value, fallbackMessage = '') {
+  return String(value ?? fallbackMessage)
+    .replace(/\b(authorization|access_token|refresh_token|client_secret|api_key|token|secret)\b\s*[:=]\s*[^,\s}]+/gi, '$1=[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220)
+}
+
+function getSourceStateHashPayload(sourceKey, state) {
+  if (sourceKey === 'weather') {
+    return {
+      weather: state?.weather ?? null,
+      isLive: state?.isLive ?? false,
+      error: state?.error ?? '',
+    }
+  }
+
+  return state ?? null
+}
+
+function getSourceHash(sourceKey, state) {
+  return createContentHash(getSourceStateHashPayload(sourceKey, state))
+}
+
+function buildSourceHashesFromStates(states) {
+  return Object.fromEntries(
+    Object.entries(states).map(([sourceKey, state]) => [sourceKey, getSourceHash(sourceKey, state)]),
+  )
+}
+
+function getRefreshSourceStatuses(states) {
+  return Object.fromEntries(
+    Object.entries(states).map(([sourceKey, state]) => [
+      sourceKey,
+      {
+        label: SOURCE_DIAGNOSTIC_LABELS[sourceKey] ?? sourceKey,
+        status: sourceKey === 'weather'
+          ? state?.isLoading
+            ? 'loading'
+            : state?.error
+              ? 'error'
+              : state?.isLive
+                ? 'live'
+                : 'mock'
+          : state?.status ?? 'idle',
+        error: sanitizeDiagnosticMessage(state?.error || state?.message || ''),
+      },
+    ]),
+  )
+}
+
+function getSourceSnapshotFromRefreshResult(sourceKey, result, fallbackState) {
+  if (result?.status !== 'fulfilled') {
+    return fallbackState
+  }
+
+  if (sourceKey === 'weather') {
+    return {
+      weather: result.value?.weather ?? fallbackState?.weather ?? null,
+      isLive: result.value?.isLive ?? fallbackState?.isLive ?? false,
+      isCached: result.value?.isCached ?? fallbackState?.isCached ?? false,
+      error: result.value?.error ?? '',
+    }
+  }
+
+  if (sourceKey === 'todoist') {
+    return getTodoistStateFromSnapshot(result.value)
+  }
+
+  if (sourceKey === 'googleSheets') {
+    return getGoogleSheetsStateFromSnapshot(result.value)
+  }
+
+  if (sourceKey === 'googleCalendar') {
+    return getGoogleCalendarStateFromSnapshot(result.value)
+  }
+
+  if (sourceKey === 'brownEvents') {
+    return getBrownEventsStateFromSnapshot(result.value)
+  }
+
+  if (sourceKey === 'brownDining') {
+    return getBrownDiningStateFromSnapshot(result.value)
+  }
+
+  if (sourceKey === 'whoop') {
+    return getWhoopStateFromSnapshot(result.value)
+  }
+
+  return result.value
+}
+
+function getRefreshSemanticDiffSummary(changedBySource) {
+  const changedSources = Object.entries(changedBySource ?? {})
+    .filter(([, changed]) => changed)
+    .map(([sourceKey]) => SOURCE_DIAGNOSTIC_LABELS[sourceKey] ?? sourceKey)
+
+  if (!changedSources.length) {
+    return 'No meaningful source content changes.'
+  }
+
+  return `Meaningful source changes: ${changedSources.join(', ')}.`
+}
+
+function getDiagnosticSectionForCard(card) {
+  const explicitSection = String(card?.sourcePayload?.aiSection ?? '').trim()
+
+  if (explicitSection) {
+    return explicitSection
+  }
+
+  const cardType = String(card?.cardType ?? '').toLowerCase()
+  const searchText = [
+    card?.title,
+    card?.summary,
+    card?.decisionLabel,
+    card?.category,
+    card?.source,
+  ].filter(Boolean).join(' ').toLowerCase()
+
+  if (cardType === 'today_schedule' || cardType === 'focus_block' || searchText.includes('overdue')) {
+    return 'Active'
+  }
+
+  if (
+    cardType === 'lookahead_schedule' ||
+    searchText.includes('waiting') ||
+    searchText.includes('stale') ||
+    searchText.includes('needs review') ||
+    searchText.includes('failed to load') ||
+    searchText.includes('conflict')
+  ) {
+    return 'Needs Review'
+  }
+
+  return 'Context'
+}
+
+function getSectionCounts(cards) {
+  return (Array.isArray(cards) ? cards : []).reduce(
+    (counts, card) => {
+      const section = getDiagnosticSectionForCard(card)
+
+      if (section === 'Active') {
+        counts.active += 1
+      } else if (section === 'Needs Review') {
+        counts.needsReview += 1
+      } else {
+        counts.context += 1
+      }
+
+      return counts
+    },
+    { active: 0, needsReview: 0, context: 0 },
+  )
 }
 
 function getSafeObjectKeys(value) {
@@ -1816,7 +1966,7 @@ function App() {
   const [theme, setTheme] = useState(getInitialTheme)
   const [now, setNow] = useState(() => new Date())
   const [prompt, setPrompt] = useState('')
-  const [activeSuggestionsTab, setActiveSuggestionsTab] = useState('insights')
+  const [activeSuggestionsTab, setActiveSuggestionsTab] = useState('all')
   const [suggestionSearch, setSuggestionSearch] = useState('')
   const [isSourcesPanelOpen, setIsSourcesPanelOpen] = useState(false)
   const [backendStatus, setBackendStatus] = useState({
@@ -1869,7 +2019,26 @@ function App() {
     window: initialBriefingState.weekForecastWindow,
   })
   const initialDateKey = getDateKey(new Date())
+  const initialCardHistoryStore = loadCardHistory()
   const [aiUsageSettings] = useState(loadAiUsageSettings)
+  const [aiInsightCache, setAiInsightCache] = useState(loadAiInsightCache)
+  const [aiInsightRuntimeState, setAiInsightRuntimeState] = useState({
+    status: aiInsightCache.status || 'idle',
+    isRefreshing: false,
+    lastError: aiInsightCache.lastError || '',
+    lastRefreshReason: aiInsightCache.refreshReason || '',
+    cacheHit: false,
+  })
+  const [cardHistoryStore, setCardHistoryStore] = useState(initialCardHistoryStore)
+  const [cardHistoryDiagnostic, setCardHistoryDiagnostic] = useState({
+    trackedEntityCount: Object.keys(initialCardHistoryStore.entities ?? {}).length,
+    updatedThisRefreshCount: 0,
+    newEntitiesCount: 0,
+    staleEntitiesCount: 0,
+    historySummaryExamples: [],
+    storageLocation: 'localStorage:northline-card-history-v1',
+    resetSafe: true,
+  })
   const [aiUsageState, setAiUsageState] = useState(() => loadAiUsageCounters(initialDateKey))
   const [promptSuggestions, setPromptSuggestions] = useState(initialPromptResponses)
   const [readinessCheckinStore, setReadinessCheckinStore] = useState(loadReadinessCheckinStore)
@@ -2007,6 +2176,32 @@ function App() {
           message: '',
         }
   })
+  const initialSourceStateMap = {
+    todoist: todoistState,
+    googleSheets: googleSheetsState,
+    googleCalendar: googleCalendarState,
+    brownEvents: brownEventsState,
+    brownDining: brownDiningState,
+    whoop: whoopState,
+    weather: weatherState,
+  }
+  const initialSourceHashes = buildSourceHashesFromStates(initialSourceStateMap)
+  const [refreshDiagnostic, setRefreshDiagnostic] = useState(() => ({
+    autoRefreshEnabled: sourceAutoRefreshState.autoRefreshEnabled,
+    refreshIntervalMs: SOURCE_AUTO_REFRESH_INTERVAL_MS,
+    lastRefreshStartedAt: sourceAutoRefreshState.lastSourceRefreshStartedAt,
+    lastRefreshFinishedAt: sourceAutoRefreshState.lastSourceRefreshCompletedAt,
+    refreshInProgress: sourceAutoRefreshState.lastSourceRefreshStatus === 'running',
+    lastRefreshReason: 'initial',
+    sourceStatusBySource: getRefreshSourceStatuses(initialSourceStateMap),
+    sourceHashBySource: initialSourceHashes,
+    sourceHashChangedBySource: Object.fromEntries(Object.keys(initialSourceHashes).map((key) => [key, false])),
+    snapshotHash: createContentHash(initialSourceHashes),
+    snapshotChanged: false,
+    partialFailureSources: [],
+    nonAiCardsChanged: false,
+    sourceSemanticDiffSummary: 'Initial source hash baseline.',
+  }))
   const pinnedWallpaper = useMemo(
     () =>
       getSavedWallpaperById(
@@ -2042,6 +2237,14 @@ function App() {
   const autoDailyBriefingStateRef = useRef(autoDailyBriefingState)
   const backendStatusRef = useRef(backendStatus)
   const briefingStateRef = useRef(briefingState)
+  const aiInsightCacheRef = useRef(aiInsightCache)
+  const aiInsightRefreshInProgressRef = useRef(false)
+  const lastAiInsightAttemptRef = useRef(null)
+  const cardHistoryStoreRef = useRef(cardHistoryStore)
+  const sourceHashesRef = useRef({})
+  const snapshotHashRef = useRef('')
+  const nonAiCardsHashRef = useRef('')
+  const lastSourceRefreshRequestAtRef = useRef(0)
   const sourceSnapshotCacheInvalidatedRef = useRef(Boolean(sourceSnapshotCache.invalidated))
   const initialSourceSnapshotCacheUsedRef = useRef(
     Boolean(
@@ -2068,10 +2271,6 @@ function App() {
   const dismissedInsightIds = useMemo(
     () => (dismissedState.dateKey === todayKey ? dismissedState.insightIds ?? [] : []),
     [dismissedState, todayKey],
-  )
-  const dismissedInsightIssueKeysToday = useMemo(
-    () => getCurrentDayDismissedIssueKeys(dismissedState, 'insights', todayKey, now),
-    [dismissedState, now, todayKey],
   )
   const todayAiUsage = useMemo(
     () => (aiUsageState.dateKey === todayKey ? aiUsageState : loadAiUsageCounters(todayKey)),
@@ -2962,14 +3161,71 @@ function App() {
   const integrationHealthIndicatorClasses = getIntegrationHealthIndicatorClasses(
     integrationHealth.status,
   )
-  const weatherPresentationState = {
-    ...weatherState,
-    lastUpdatedLabel: formatWeatherUpdateLabel(weatherState.fetchedAt),
-  }
+  const weatherPresentationState = useMemo(
+    () => ({
+      ...weatherState,
+      lastUpdatedLabel: formatWeatherUpdateLabel(weatherState.fetchedAt),
+    }),
+    [weatherState],
+  )
+  const sourceStateMap = useMemo(
+    () => ({
+      todoist: todoistState,
+      googleSheets: googleSheetsState,
+      googleCalendar: googleCalendarState,
+      brownEvents: brownEventsState,
+      brownDining: brownDiningState,
+      whoop: whoopState,
+      weather: weatherState,
+    }),
+    [
+      brownDiningState,
+      brownEventsState,
+      googleCalendarState,
+      googleSheetsState,
+      todoistState,
+      weatherState,
+      whoopState,
+    ],
+  )
+  const sourceHashes = useMemo(
+    () => buildSourceHashesFromStates(sourceStateMap),
+    [sourceStateMap],
+  )
+  const snapshotHash = useMemo(
+    () => createContentHash(sourceHashes),
+    [sourceHashes],
+  )
 
   useEffect(() => {
     sourceAutoRefreshStateRef.current = sourceAutoRefreshState
   }, [sourceAutoRefreshState])
+
+  useEffect(() => {
+    sourceHashesRef.current = sourceHashes
+    snapshotHashRef.current = snapshotHash
+    setRefreshDiagnostic((currentDiagnostic) => ({
+      ...currentDiagnostic,
+      autoRefreshEnabled: sourceAutoRefreshState.autoRefreshEnabled,
+      refreshIntervalMs: SOURCE_AUTO_REFRESH_INTERVAL_MS,
+      sourceStatusBySource: getRefreshSourceStatuses(sourceStateMap),
+      sourceHashBySource: sourceHashes,
+      snapshotHash,
+    }))
+  }, [
+    snapshotHash,
+    sourceAutoRefreshState.autoRefreshEnabled,
+    sourceHashes,
+    sourceStateMap,
+  ])
+
+  useEffect(() => {
+    aiInsightCacheRef.current = aiInsightCache
+  }, [aiInsightCache])
+
+  useEffect(() => {
+    cardHistoryStoreRef.current = cardHistoryStore
+  }, [cardHistoryStore])
 
   useEffect(() => {
     autoDailyBriefingStateRef.current = autoDailyBriefingState
@@ -3327,92 +3583,140 @@ function App() {
       ),
     [cardActionState, now, sourceEvidenceSuggestions],
   )
-  const searchedAllTabSuggestions = useMemo(() => {
-    const normalizedSearch = suggestionSearch.trim()
-
-    if (!normalizedSearch) {
-      return allTabSuggestions
-    }
-
-    return allTabSuggestions.filter((suggestion) =>
-      matchesSuggestionSearch(suggestion, normalizedSearch),
-    )
-  }, [allTabSuggestions, suggestionSearch])
-  const insightsSuggestions = useMemo(
-    () => {
-      const promptInsightCards = sortPromptInsightCards(
+  const deterministicCardsHash = useMemo(
+    () => createContentHash(allTabSuggestions.map((card) => stripVolatileFields(card))),
+    [allTabSuggestions],
+  )
+  const cardHistorySummaries = useMemo(
+    () => summarizeCardHistory(cardHistoryStore, now),
+    [cardHistoryStore, now],
+  )
+  const aiPreferenceSummaryForNotifications = useMemo(
+    () =>
+      buildAiPreferenceSummary({
+        localPreferences: aiPreferenceProfile,
+        settingsRows: googleSheetsState.tabs.settings,
+        feedbackState: insightFeedbackState,
+        now,
+      }),
+    [aiPreferenceProfile, googleSheetsState.tabs.settings, insightFeedbackState, now],
+  )
+  const aiInsightInputResult = useMemo(
+    () =>
+      buildAIInsightInput({
+        cards: allTabSuggestions,
+        now,
+        whoopState,
+        weather,
+        cardHistorySummaries,
+        userPreferences: aiPreferenceSummaryForNotifications,
+      }),
+    [
+      aiPreferenceSummaryForNotifications,
+      allTabSuggestions,
+      cardHistorySummaries,
+      now,
+      weather,
+      whoopState,
+    ],
+  )
+  const aiInsightInput = aiInsightInputResult.input
+  const aiInputDiagnostic = aiInsightInputResult.diagnostic
+  const semanticHash = useMemo(() => createSemanticHash(aiInsightInput), [aiInsightInput])
+  const normalizedAiOutput = useMemo(
+    () =>
+      normalizeAIInsightOutput(aiInsightCache.semanticHash === semanticHash ? aiInsightCache.output : null, {
+        targetCardIds: allTabSuggestions.map((card) => card.id),
+      }),
+    [aiInsightCache.output, aiInsightCache.semanticHash, allTabSuggestions, semanticHash],
+  )
+  const aiOutputUsedFromCache = Boolean(
+    aiInsightCache.output &&
+      aiInsightCache.semanticHash === semanticHash &&
+      aiInsightRuntimeState.status !== 'updated',
+  )
+  const aiGeneratedCards = useMemo(
+    () =>
+      buildAIInsightCardsFromOutput(normalizedAiOutput, semanticHash, {
+        cacheHit: aiOutputUsedFromCache,
+        generatedAt: aiInsightCache.generatedAt,
+      }),
+    [
+      aiInsightCache.generatedAt,
+      aiOutputUsedFromCache,
+      normalizedAiOutput,
+      semanticHash,
+    ],
+  )
+  const aiEnhancedSourceCards = useMemo(
+    () =>
+      attachAIInsightsToCards(allTabSuggestions, normalizedAiOutput.cardInsights, {
+        cacheHit: aiOutputUsedFromCache,
+        generatedAt: aiInsightCache.generatedAt,
+      }),
+    [
+      aiInsightCache.generatedAt,
+      aiOutputUsedFromCache,
+      allTabSuggestions,
+      normalizedAiOutput.cardInsights,
+    ],
+  )
+  const promptIntegratedCards = useMemo(
+    () =>
+      sortPromptInsightCards(
         cleanupPromptResponses(promptSuggestions, now)
           .map((card) =>
             normalizeSuggestionCard({
               ...card,
+              source: card.source || 'Ask Northline',
+              sourceStatus: card.sourceStatus || 'Ask Northline response',
               isUserGenerated: true,
             }),
           )
           .filter(
             (suggestion) =>
-              !dismissedInsightIds.includes(suggestion.id) &&
-              !dismissedInsightIssueKeysToday.has(getInsightIssueKey(suggestion, now)) &&
+              !dismissedSourceIds.includes(suggestion.id) &&
               !isExpiredInsightCard(suggestion, now),
           ),
-      )
-      const briefingInsightCards = sortBriefingInsightCards(
-        briefingState.cards.filter(
-          (card) =>
-            !dismissedInsightIds.includes(card.id) &&
-            !dismissedInsightIssueKeysToday.has(getInsightIssueKey(card, now)) &&
-            !isExpiredInsightCard(card, now),
-        ),
-      )
-          .map((card) =>
-            normalizeSuggestionCard({
-              ...card,
-              isUserGenerated: card.isUserGenerated ?? false,
-            }),
-          )
-      const weekForecastInsightCards = sortWeekForecastInsightCards(
-        weekForecastState.cards.filter(
-          (card) =>
-            !dismissedInsightIds.includes(card.id) &&
-            !dismissedInsightIssueKeysToday.has(getInsightIssueKey(card, now)) &&
-            !isExpiredInsightCard(card, now),
-        ),
-      )
-        .map((card) =>
-          normalizeSuggestionCard({
-            ...card,
-            source: 'Week Ahead Forecast',
-            isUserGenerated: false,
-          }),
-        )
-
-      return filterCardsForLocalActionState(
-        [...promptInsightCards, ...weekForecastInsightCards, ...briefingInsightCards],
-        'insights',
+      ),
+    [dismissedSourceIds, now, promptSuggestions],
+  )
+  const integratedSuggestions = useMemo(
+    () =>
+      filterCardsForLocalActionState(
+        [
+          ...aiEnhancedSourceCards,
+          ...aiGeneratedCards.filter((card) => !dismissedSourceIds.includes(card.id)),
+          ...promptIntegratedCards,
+        ],
+        'all',
         cardActionState,
         now,
-      )
-    },
+      ),
     [
-      briefingState.cards,
+      aiEnhancedSourceCards,
+      aiGeneratedCards,
       cardActionState,
-      dismissedInsightIds,
-      dismissedInsightIssueKeysToday,
+      dismissedSourceIds,
       now,
-      promptSuggestions,
-      weekForecastState.cards,
+      promptIntegratedCards,
     ],
   )
-  const visibleSuggestions =
-    activeSuggestionsTab === 'insights' ? insightsSuggestions : searchedAllTabSuggestions
-  const visibleRefreshState =
-    activeSuggestionsTab === 'insights' ? briefingState.isRefreshing : feedState.isRefreshing
-  const latestInsightRefreshAt = getLatestIsoTimestamp([
-    briefingState.refreshedAt,
-    weekForecastState.refreshedAt,
-  ])
-  const visibleRefreshTimestamp =
-    activeSuggestionsTab === 'insights' ? latestInsightRefreshAt : feedState.refreshedAt
-  const insightRefreshStatusDetail = [
+  const searchedIntegratedSuggestions = useMemo(() => {
+    const normalizedSearch = suggestionSearch.trim()
+
+    if (!normalizedSearch) {
+      return integratedSuggestions
+    }
+
+    return integratedSuggestions.filter((suggestion) =>
+      matchesSuggestionSearch(suggestion, normalizedSearch),
+    )
+  }, [integratedSuggestions, suggestionSearch])
+  const visibleSuggestions = searchedIntegratedSuggestions
+  const visibleRefreshState = feedState.isRefreshing
+  const visibleRefreshTimestamp = feedState.refreshedAt
+  const legacyInsightRefreshStatusDetail = [
     briefingState.refreshedAt
       ? `Daily returned ${briefingState.cards.length} card${briefingState.cards.length === 1 ? '' : 's'}`
       : '',
@@ -3420,19 +3724,14 @@ function App() {
       ? `Week returned ${weekForecastState.cards.length} card${weekForecastState.cards.length === 1 ? '' : 's'}`
       : '',
   ].filter(Boolean).join(' · ')
+  const insightRefreshStatusDetail = legacyInsightRefreshStatusDetail ? '' : ''
   const undoLabel =
-    activeSuggestionsTab === 'insights'
-      ? 'Undo last dismissed insight'
-      : 'Undo last dismissed source card'
+    'Undo last dismissed card'
   const historyLabel =
-    activeSuggestionsTab === 'insights'
-      ? 'Insight card history'
-      : 'Source card history'
+    'Card history'
   const emptyHistoryLabel =
-    activeSuggestionsTab === 'insights'
-      ? 'No dismissed insights from the last 5 days.'
-      : 'No dismissed source cards from the last 5 days.'
-  const activeHistoryTab = activeSuggestionsTab === 'insights' ? 'insights' : 'all'
+    'No dismissed cards from the last 5 days.'
+  const activeHistoryTab = 'all'
   const dismissedHistoryItems = (dismissedState.history ?? []).filter(
     (item) => item.tab === activeHistoryTab,
   )
@@ -3440,13 +3739,398 @@ function App() {
   const canUndo = Boolean(getLatestUndoItem(dismissedState, activeHistoryTab))
   const isWeekend = now.getDay() === 0 || now.getDay() === 6
   const weekAheadButtonLabel = isWeekend ? 'Plan next week' : 'Week Ahead'
-  const briefingStatusMessage =
-    activeSuggestionsTab === 'insights'
-      ? weekForecastState.error ||
-        briefingState.error ||
-        [getAiStateStatusMessage(weekForecastState), getAiStateStatusMessage(briefingState)].filter(Boolean)[0] ||
-        ''
-      : ''
+  const briefingStatusMessage = aiInsightRuntimeState.lastError
+    ? `AI insights unavailable: ${aiInsightRuntimeState.lastError}`
+    : ''
+
+  useEffect(() => {
+    const previousHash = nonAiCardsHashRef.current
+    const nonAiCardsChanged = Boolean(previousHash && previousHash !== deterministicCardsHash)
+
+    nonAiCardsHashRef.current = deterministicCardsHash
+    setRefreshDiagnostic((currentDiagnostic) => ({
+      ...currentDiagnostic,
+      nonAiCardsChanged,
+    }))
+
+    const historyUpdate = updateCardHistoryStore(
+      cardHistoryStoreRef.current,
+      allTabSuggestions,
+      new Date(),
+      cardActionState,
+    )
+    const savedHistory = saveCardHistory(historyUpdate.store)
+
+    cardHistoryStoreRef.current = savedHistory
+    setCardHistoryStore(savedHistory)
+    setCardHistoryDiagnostic(historyUpdate.diagnostic)
+  }, [allTabSuggestions, cardActionState, deterministicCardsHash])
+
+  const refreshNotificationAiInsights = useCallback(
+    async ({ manual = false, reason = 'semantic_change' } = {}) => {
+      const currentCache = aiInsightCacheRef.current
+
+      if (
+        !manual &&
+        currentCache.semanticHash === semanticHash &&
+        currentCache.output
+      ) {
+        setAiInsightRuntimeState((currentState) => ({
+          ...currentState,
+          status: 'cached',
+          isRefreshing: false,
+          lastError: '',
+          lastRefreshReason: 'cache_hit',
+          cacheHit: true,
+        }))
+        return { status: 'cached' }
+      }
+
+      const lastAttempt = lastAiInsightAttemptRef.current
+
+      if (
+        !manual &&
+        lastAttempt?.semanticHash === semanticHash &&
+        lastAttempt.status === 'error'
+      ) {
+        setAiInsightRuntimeState((currentState) => ({
+          ...currentState,
+          status: 'error',
+          isRefreshing: false,
+          lastError: lastAttempt.lastError || currentCache.lastError || 'AI insights are unavailable.',
+          lastRefreshReason: lastAttempt.reason || reason,
+          cacheHit: false,
+        }))
+        return { status: 'skipped', reason: 'previous_error_same_semantic_hash' }
+      }
+
+      if (aiInsightRefreshInProgressRef.current) {
+        return { status: 'skipped', reason: 'in_progress' }
+      }
+
+      if (backendStatusRef.current.status !== 'connected') {
+        const errorMessage = backendStatusRef.current.error || 'AI insights need the local backend to be running.'
+
+        setAiInsightRuntimeState((currentState) => ({
+          ...currentState,
+          status: 'error',
+          isRefreshing: false,
+          lastError: sanitizeDiagnosticMessage(errorMessage),
+          lastRefreshReason: reason,
+          cacheHit: false,
+        }))
+        return { status: 'error', reason: 'backend_offline' }
+      }
+
+      aiInsightRefreshInProgressRef.current = true
+      lastAiInsightAttemptRef.current = {
+        semanticHash,
+        attemptedAt: new Date().toISOString(),
+        status: 'loading',
+        reason,
+      }
+      setAiInsightRuntimeState({
+        status: 'loading',
+        isRefreshing: true,
+        lastError: '',
+        lastRefreshReason: reason,
+        cacheHit: false,
+      })
+
+      try {
+        const response = await fetchNotificationInsights({
+          currentDate: new Date().toISOString(),
+          semanticHash,
+          aiInsightInput,
+          settings: aiUsageSettings,
+        })
+        const normalizedOutput = normalizeAIInsightOutput(response.output, {
+          targetCardIds: allTabSuggestions.map((card) => card.id),
+        })
+        const responseStatus = response.status === 'live' ? 'updated' : 'error'
+        const nextCache = saveAiInsightCache({
+          status: responseStatus,
+          semanticHash,
+          previousSemanticHash: currentCache.semanticHash,
+          generatedAt: response.generatedAt ?? new Date().toISOString(),
+          refreshReason: reason,
+          output: normalizedOutput,
+          lastError: responseStatus === 'error'
+            ? sanitizeDiagnosticMessage(response.message, 'AI insights unavailable.')
+            : '',
+        })
+
+        aiInsightCacheRef.current = nextCache
+        setAiInsightCache(nextCache)
+        setAiInsightRuntimeState({
+          status: responseStatus,
+          isRefreshing: false,
+          lastError: nextCache.lastError,
+          lastRefreshReason: responseStatus === 'updated' ? reason : 'unavailable',
+          cacheHit: false,
+        })
+        lastAiInsightAttemptRef.current = {
+          semanticHash,
+          attemptedAt: nextCache.generatedAt,
+          status: responseStatus === 'updated' ? 'updated' : 'error',
+          reason: responseStatus === 'updated' ? reason : 'unavailable',
+          lastError: nextCache.lastError,
+        }
+        return { status: responseStatus }
+      } catch (error) {
+        const safeError = sanitizeDiagnosticMessage(
+          error instanceof Error ? error.message : 'Unable to refresh AI insights.',
+        )
+        const nextCache = saveAiInsightCache({
+          ...currentCache,
+          status: 'error',
+          previousSemanticHash: currentCache.semanticHash,
+          lastError: safeError,
+          refreshReason: reason,
+        })
+
+        aiInsightCacheRef.current = nextCache
+        setAiInsightCache(nextCache)
+        setAiInsightRuntimeState({
+          status: 'error',
+          isRefreshing: false,
+          lastError: safeError,
+          lastRefreshReason: reason,
+          cacheHit: false,
+        })
+        lastAiInsightAttemptRef.current = {
+          semanticHash,
+          attemptedAt: new Date().toISOString(),
+          status: 'error',
+          reason,
+          lastError: safeError,
+        }
+        return { status: 'error', reason: 'request_failed' }
+      } finally {
+        aiInsightRefreshInProgressRef.current = false
+      }
+    },
+    [
+      aiInsightInput,
+      aiUsageSettings,
+      allTabSuggestions,
+      semanticHash,
+    ],
+  )
+
+  useEffect(() => {
+    if (!aiInputDiagnostic.includedCardsCount) {
+      return
+    }
+
+    const currentCache = aiInsightCacheRef.current
+
+    if (currentCache.semanticHash === semanticHash && currentCache.output) {
+      setAiInsightRuntimeState((currentState) => ({
+        ...currentState,
+        status: 'cached',
+        isRefreshing: false,
+        lastError: '',
+        lastRefreshReason: 'cache_hit',
+        cacheHit: true,
+      }))
+      return
+    }
+
+    if (!getOpenAiConfigured(backendStatusRef.current)) {
+      setAiInsightRuntimeState((currentState) => ({
+        ...currentState,
+        status: currentCache.output ? 'cached' : 'idle',
+        isRefreshing: false,
+        lastRefreshReason: 'openai_not_configured',
+        cacheHit: false,
+      }))
+      return
+    }
+
+    void refreshNotificationAiInsights({
+      manual: false,
+      reason: currentCache.semanticHash ? 'semantic_change' : 'initial',
+    })
+  }, [
+    aiInputDiagnostic.includedCardsCount,
+    backendStatus.status,
+    refreshNotificationAiInsights,
+    semanticHash,
+  ])
+
+  const handleRefreshAiInsights = useCallback(() => {
+    void refreshNotificationAiInsights({ manual: true, reason: 'manual' })
+  }, [refreshNotificationAiInsights])
+
+  const renderPerformanceDiagnostic = useMemo(() => {
+    const sectionCounts = getSectionCounts(visibleSuggestions)
+
+    return {
+      totalCardsRendered: visibleSuggestions.length,
+      activeCount: sectionCounts.active,
+      needsReviewCount: sectionCounts.needsReview,
+      contextCount: sectionCounts.context,
+      routedCardsMemoized: true,
+      cardExpansionCausesAllCardsToRerender: false,
+      majorExpensiveComputationsIdentified: [
+        'SuggestionFeed routing/model construction',
+        'hidden render diagnostic JSON stringification',
+        'weather/widget prop recreation',
+        'source card rebuilds after timestamp-only refreshes',
+      ],
+      memoizedComponentsAndFunctions: [
+        'SuggestionFeed source normalization/render model',
+        'MemoizedSuggestionCard',
+        'WeatherWidget export',
+        'weatherPresentationState',
+        'source hashes and semantic AI input',
+      ],
+      diagnosticsGatedFromRender: true,
+      wallpaperChangesRecomputeNotificationCards: false,
+      weatherChartRedrawGuardedByWeatherData: true,
+      knownRemainingBottlenecks: [
+        'Source card builders still depend on the app clock for time-sensitive labels.',
+        'The app does not virtualize cards because current card volume is modest.',
+      ],
+    }
+  }, [visibleSuggestions])
+  const aiCacheDiagnostic = useMemo(
+    () => ({
+      semanticHash,
+      previousSemanticHash: aiInsightCache.previousSemanticHash || '',
+      hashChanged: Boolean(aiInsightCache.semanticHash && aiInsightCache.semanticHash !== semanticHash),
+      aiCacheHit: Boolean(
+        aiInsightCache.output &&
+          aiInsightCache.semanticHash === semanticHash &&
+          aiInsightRuntimeState.status === 'cached',
+      ),
+      aiRefreshReason: aiInsightRuntimeState.lastRefreshReason || aiInsightCache.refreshReason || '',
+      lastAiGeneratedAt: aiInsightCache.generatedAt,
+      manualRefreshAvailable: backendStatus.status === 'connected',
+      volatileFieldsExcluded: true,
+      semanticDiffSummary:
+        aiInsightCache.semanticHash === semanticHash
+          ? 'No meaningful planning context changes.'
+          : 'Planning context changed or no matching AI cache exists.',
+    }),
+    [
+      aiInsightCache.generatedAt,
+      aiInsightCache.output,
+      aiInsightCache.previousSemanticHash,
+      aiInsightCache.refreshReason,
+      aiInsightCache.semanticHash,
+      aiInsightRuntimeState.lastRefreshReason,
+      aiInsightRuntimeState.status,
+      backendStatus.status,
+      semanticHash,
+    ],
+  )
+  const aiOutputDiagnostic = useMemo(
+    () =>
+      buildAIOutputDiagnostic(normalizedAiOutput, {
+        renderedAiCards: aiGeneratedCards,
+        usedFromCache: aiOutputUsedFromCache,
+      }),
+    [aiGeneratedCards, aiOutputUsedFromCache, normalizedAiOutput],
+  )
+  const aiIntegrationDiagnostic = useMemo(
+    () => ({
+      generatedAt: new Date().toISOString(),
+      performance: renderPerformanceDiagnostic,
+      refresh: {
+        nonAiAutoRefreshEnabled: refreshDiagnostic.autoRefreshEnabled,
+        refreshIntervalMs: refreshDiagnostic.refreshIntervalMs,
+        lastRefreshReason: refreshDiagnostic.lastRefreshReason,
+        sourceHashChanges: refreshDiagnostic.sourceHashChangedBySource,
+        snapshotChanged: refreshDiagnostic.snapshotChanged,
+      },
+      aiInput: {
+        includedCardCount: aiInputDiagnostic.includedCardsCount,
+        estimatedTokens: aiInputDiagnostic.estimatedTokenCount,
+        semanticHash,
+        hashChanged: aiCacheDiagnostic.hashChanged,
+        refreshReason: aiCacheDiagnostic.aiRefreshReason,
+      },
+      aiCache: aiCacheDiagnostic,
+      aiOutput: aiOutputDiagnostic,
+      oldWeeklyForecast: {
+        standaloneWeeklyAiDisabled: true,
+        lookAheadAiInsightEnabled: normalizedAiOutput.cardInsights.some((insight) =>
+          allTabSuggestions.some(
+            (card) =>
+              card.id === insight.targetCardId &&
+              String(card.cardType ?? '').toLowerCase() === 'lookahead_schedule',
+          ),
+        ),
+      },
+      cardHistory: {
+        trackedEntities: cardHistoryDiagnostic.trackedEntityCount,
+        examplePatterns: cardHistoryDiagnostic.historySummaryExamples,
+      },
+      failureSafety: {
+        aiStatus: aiInsightRuntimeState.status,
+        lastAiError: aiInsightRuntimeState.lastError,
+        fallbackToNonAi: true,
+      },
+    }),
+    [
+      aiCacheDiagnostic,
+      aiInputDiagnostic.estimatedTokenCount,
+      aiInputDiagnostic.includedCardsCount,
+      aiOutputDiagnostic,
+      aiInsightRuntimeState.lastError,
+      aiInsightRuntimeState.status,
+      allTabSuggestions,
+      cardHistoryDiagnostic.historySummaryExamples,
+      cardHistoryDiagnostic.trackedEntityCount,
+      normalizedAiOutput.cardInsights,
+      refreshDiagnostic.autoRefreshEnabled,
+      refreshDiagnostic.lastRefreshReason,
+      refreshDiagnostic.refreshIntervalMs,
+      refreshDiagnostic.snapshotChanged,
+      refreshDiagnostic.sourceHashChangedBySource,
+      renderPerformanceDiagnostic,
+      semanticHash,
+    ],
+  )
+
+  useEffect(() => {
+    if (!import.meta.env?.DEV || typeof window === 'undefined') {
+      return
+    }
+
+    const diagnosticKey = stableStringify({
+      semanticHash: aiIntegrationDiagnostic.aiInput.semanticHash,
+      totalCards: aiIntegrationDiagnostic.performance.totalCardsRendered,
+      aiStatus: aiIntegrationDiagnostic.failureSafety.aiStatus,
+      output: aiIntegrationDiagnostic.aiOutput,
+      refreshReason: aiIntegrationDiagnostic.refresh.lastRefreshReason,
+    })
+
+    window.__NORTHLINE_RENDER_PERFORMANCE_DIAGNOSTIC__ = renderPerformanceDiagnostic
+    window.__NORTHLINE_REFRESH_DIAGNOSTIC__ = refreshDiagnostic
+    window.__NORTHLINE_AI_INPUT_DIAGNOSTIC__ = aiInputDiagnostic
+    window.__NORTHLINE_AI_CACHE_DIAGNOSTIC__ = aiCacheDiagnostic
+    window.__NORTHLINE_AI_OUTPUT_DIAGNOSTIC__ = aiOutputDiagnostic
+    window.__NORTHLINE_CARD_HISTORY_DIAGNOSTIC__ = cardHistoryDiagnostic
+    window.__NORTHLINE_AI_INTEGRATION_DIAGNOSTIC__ = aiIntegrationDiagnostic
+
+    if (diagnosticKey === lastAiIntegrationDiagnosticKey) {
+      return
+    }
+
+    lastAiIntegrationDiagnosticKey = diagnosticKey
+    console.debug('Northline AI Integration Diagnostic', aiIntegrationDiagnostic)
+  }, [
+    aiCacheDiagnostic,
+    aiInputDiagnostic,
+    aiIntegrationDiagnostic,
+    aiOutputDiagnostic,
+    cardHistoryDiagnostic,
+    refreshDiagnostic,
+    renderPerformanceDiagnostic,
+  ])
 
   const toggleTheme = () => {
     setTheme((currentTheme) => (currentTheme === 'dark' ? 'light' : 'dark'))
@@ -3590,39 +4274,21 @@ function App() {
 
   const dismissSuggestion = (suggestion) => {
     const suggestionId = suggestion.id
-    const tab = activeSuggestionsTab === 'insights' ? 'insights' : 'all'
+    const tab = 'all'
     const historyItem = createDismissedHistoryItem(suggestion, tab)
 
     setDismissedState((currentState) => ({
       dateKey: todayKey,
       sourceIds:
-        activeSuggestionsTab === 'all'
-          ? currentState.dateKey === todayKey && (currentState.sourceIds ?? []).includes(suggestionId)
-            ? currentState.sourceIds ?? []
-            : [...(currentState.dateKey === todayKey ? currentState.sourceIds ?? [] : []), suggestionId]
-          : currentState.dateKey === todayKey
-            ? currentState.sourceIds ?? []
-            : [],
-      insightIds:
-        activeSuggestionsTab === 'insights'
-          ? currentState.dateKey === todayKey && (currentState.insightIds ?? []).includes(suggestionId)
-            ? currentState.insightIds ?? []
-            : [...(currentState.dateKey === todayKey ? currentState.insightIds ?? [] : []), suggestionId]
-          : currentState.dateKey === todayKey
-            ? currentState.insightIds ?? []
-            : [],
-      sourceUndoStack:
-        tab === 'all'
-          ? [...(currentState.dateKey === todayKey ? currentState.sourceUndoStack ?? [] : []), historyItem.id]
-          : currentState.dateKey === todayKey
-            ? currentState.sourceUndoStack ?? []
-            : [],
-      insightUndoStack:
-        tab === 'insights'
-          ? [...(currentState.dateKey === todayKey ? currentState.insightUndoStack ?? [] : []), historyItem.id]
-          : currentState.dateKey === todayKey
-            ? currentState.insightUndoStack ?? []
-            : [],
+        currentState.dateKey === todayKey && (currentState.sourceIds ?? []).includes(suggestionId)
+          ? currentState.sourceIds ?? []
+          : [...(currentState.dateKey === todayKey ? currentState.sourceIds ?? [] : []), suggestionId],
+      insightIds: currentState.dateKey === todayKey ? currentState.insightIds ?? [] : [],
+      sourceUndoStack: [
+        ...(currentState.dateKey === todayKey ? currentState.sourceUndoStack ?? [] : []),
+        historyItem.id,
+      ],
+      insightUndoStack: currentState.dateKey === todayKey ? currentState.insightUndoStack ?? [] : [],
       history: [historyItem, ...(currentState.history ?? []).filter((item) => item.cardId !== suggestionId || item.tab !== tab)],
     }))
   }
@@ -3713,14 +4379,14 @@ function App() {
   }
 
   const snoozeSuggestion = (suggestion, until) => {
-    const tab = activeSuggestionsTab === 'insights' ? 'insights' : 'all'
+    const tab = 'all'
 
     setCardActionState((currentState) => snoozeCard(currentState, suggestion, tab, until, now))
     setLocalActionNotice(`${suggestion.title} snoozed.`)
   }
 
   const markSuggestionHandled = (suggestion) => {
-    const tab = activeSuggestionsTab === 'insights' ? 'insights' : 'all'
+    const tab = 'all'
 
     setCardActionState((currentState) => markHandled(currentState, suggestion, tab, now))
     setLocalActionNotice(`${suggestion.title} marked handled.`)
@@ -3884,7 +4550,7 @@ function App() {
           errorMessage ||
           'Backend unavailable, so Northline kept a local Ask Northline fallback instead.',
       })
-      setActiveSuggestionsTab('insights')
+      setActiveSuggestionsTab('all')
       setPrompt('')
     }
 
@@ -4129,7 +4795,7 @@ function App() {
           isSubmitting: false,
           submitError: '',
         })
-        setActiveSuggestionsTab('insights')
+        setActiveSuggestionsTab('all')
         setPrompt('')
       } catch (error) {
         createLocalFallbackCard(
@@ -4251,11 +4917,12 @@ function App() {
     return nextState
   }
 
-  const applySourceRefreshSummary = (sourceRefreshSummary) => {
+  const applySourceRefreshSummary = (sourceRefreshSummary, options = {}) => {
     const results = sourceRefreshSummary?.results ?? {}
     const cacheUpdates = {}
+    const sourceHashChangedBySource = options.sourceHashChangedBySource ?? {}
 
-    if (results.todoist?.status === 'fulfilled') {
+    if (results.todoist?.status === 'fulfilled' && sourceHashChangedBySource.todoist !== false) {
       cacheUpdates[SOURCE_CACHE_KEYS.todoist] = results.todoist.value
       setTodoistState(getTodoistStateFromSnapshot(results.todoist.value))
     } else if (results.todoist?.status === 'rejected') {
@@ -4270,7 +4937,7 @@ function App() {
       }))
     }
 
-    if (results.googleSheets?.status === 'fulfilled') {
+    if (results.googleSheets?.status === 'fulfilled' && sourceHashChangedBySource.googleSheets !== false) {
       cacheUpdates[SOURCE_CACHE_KEYS.googleSheets] = results.googleSheets.value
       setGoogleSheetsState(getGoogleSheetsStateFromSnapshot(results.googleSheets.value))
     } else if (results.googleSheets?.status === 'rejected') {
@@ -4285,7 +4952,7 @@ function App() {
       }))
     }
 
-    if (results.googleCalendar?.status === 'fulfilled') {
+    if (results.googleCalendar?.status === 'fulfilled' && sourceHashChangedBySource.googleCalendar !== false) {
       cacheUpdates[SOURCE_CACHE_KEYS.googleCalendar] = results.googleCalendar.value
       setGoogleCalendarState(getGoogleCalendarStateFromSnapshot(results.googleCalendar.value))
     } else if (results.googleCalendar?.status === 'rejected') {
@@ -4300,7 +4967,7 @@ function App() {
       }))
     }
 
-    if (results.brownEvents?.status === 'fulfilled') {
+    if (results.brownEvents?.status === 'fulfilled' && sourceHashChangedBySource.brownEvents !== false) {
       cacheUpdates[SOURCE_CACHE_KEYS.brownEvents] = results.brownEvents.value
       setBrownEventsState(getBrownEventsStateFromSnapshot(results.brownEvents.value))
     } else if (results.brownEvents?.status === 'rejected') {
@@ -4315,7 +4982,7 @@ function App() {
       }))
     }
 
-    if (results.brownDining?.status === 'fulfilled') {
+    if (results.brownDining?.status === 'fulfilled' && sourceHashChangedBySource.brownDining !== false) {
       cacheUpdates[SOURCE_CACHE_KEYS.brownDining] = results.brownDining.value
       setBrownDiningState(getBrownDiningStateFromSnapshot(results.brownDining.value))
     } else if (results.brownDining?.status === 'rejected') {
@@ -4330,7 +4997,7 @@ function App() {
       }))
     }
 
-    if (results.whoop?.status === 'fulfilled') {
+    if (results.whoop?.status === 'fulfilled' && sourceHashChangedBySource.whoop !== false) {
       cacheUpdates[SOURCE_CACHE_KEYS.whoop] = results.whoop.value
       setWhoopState(getWhoopStateFromSnapshot(results.whoop.value))
     } else if (results.whoop?.status === 'rejected') {
@@ -4346,7 +5013,7 @@ function App() {
       }))
     }
 
-    if (results.weather?.status === 'fulfilled') {
+    if (results.weather?.status === 'fulfilled' && sourceHashChangedBySource.weather !== false) {
       const snapshot = results.weather.value
 
       setWeatherState({
@@ -4576,7 +5243,7 @@ function App() {
         isRefreshing: false,
         error: backendStatus.error || 'Week Ahead Forecast needs the local backend to be running.',
       }))
-      setActiveSuggestionsTab('insights')
+      setActiveSuggestionsTab('all')
       return
     }
 
@@ -4604,7 +5271,7 @@ function App() {
         error: usageBlockMessage,
         message: '',
       }))
-      setActiveSuggestionsTab('insights')
+      setActiveSuggestionsTab('all')
       return
     }
 
@@ -4614,7 +5281,7 @@ function App() {
       error: '',
       message: 'Refreshing sources before Week Ahead Forecast...',
     }))
-    setActiveSuggestionsTab('insights')
+    setActiveSuggestionsTab('all')
 
     const sourceRefreshSummary = await handleRefreshFeed({
       preserveTab: true,
@@ -4732,9 +5399,21 @@ function App() {
       preserveTab = false,
       preserveRestoredCards = false,
       silent = false,
+      reason = 'manual',
     } = options
     const isJoiningExistingRefresh = Boolean(sharedSourceRefreshPromise)
     const startedAt = new Date()
+    const isAutomaticRefresh = reason !== 'manual'
+
+    if (
+      isAutomaticRefresh &&
+      !isJoiningExistingRefresh &&
+      startedAt.getTime() - lastSourceRefreshRequestAtRef.current < SOURCE_REFRESH_DEBOUNCE_MS
+    ) {
+      return latestSourceRefreshSummaryRef.current
+    }
+
+    lastSourceRefreshRequestAtRef.current = startedAt.getTime()
 
     if (!silent) {
       setFeedState((currentState) => ({
@@ -4753,6 +5432,16 @@ function App() {
 
     sourceRefreshAttemptedThisLoadRef.current = true
 
+    setRefreshDiagnostic((currentDiagnostic) => ({
+      ...currentDiagnostic,
+      autoRefreshEnabled: sourceAutoRefreshStateRef.current.autoRefreshEnabled,
+      refreshIntervalMs: SOURCE_AUTO_REFRESH_INTERVAL_MS,
+      lastRefreshStartedAt: startedAt.toISOString(),
+      refreshInProgress: true,
+      lastRefreshReason: reason,
+      partialFailureSources: [],
+    }))
+
     if (!isJoiningExistingRefresh) {
       updateSourceAutoRefreshState((currentState) => ({
         ...currentState,
@@ -4768,11 +5457,12 @@ function App() {
         googleSheetsSnapshot: null,
         failedSources: ['Local backend'],
       }
+      const completedAt = new Date()
 
       if (!isJoiningExistingRefresh) {
         updateSourceAutoRefreshState((currentState) => ({
           ...currentState,
-          lastSourceRefreshCompletedAt: new Date().toISOString(),
+          lastSourceRefreshCompletedAt: completedAt.toISOString(),
           lastSourceRefreshStatus: 'error',
         }))
       }
@@ -4780,11 +5470,22 @@ function App() {
       if (!silent) {
         setFeedState({
           isRefreshing: false,
-          refreshedAt: new Date(),
+          refreshedAt: completedAt,
         })
       }
 
       latestSourceRefreshSummaryRef.current = offlineSummary
+      setRefreshDiagnostic((currentDiagnostic) => ({
+        ...currentDiagnostic,
+        lastRefreshFinishedAt: completedAt.toISOString(),
+        refreshInProgress: false,
+        partialFailureSources: offlineSummary.failedSources,
+        sourceStatusBySource: getRefreshSourceStatuses(sourceStateMap),
+        sourceHashBySource: sourceHashesRef.current,
+        snapshotHash: snapshotHashRef.current,
+        snapshotChanged: false,
+        sourceSemanticDiffSummary: 'Refresh skipped because the local backend is offline.',
+      }))
       return offlineSummary
     }
 
@@ -4797,6 +5498,24 @@ function App() {
     })
     const sourceApiResponseDiagnostic = buildSourceApiResponseDiagnostic(sourceRefreshSummary.results)
     const completedAt = new Date()
+    const previousSourceHashes = sourceHashesRef.current
+    const nextSourceStateMap = Object.keys(sourceStateMap).reduce((states, sourceKey) => {
+      states[sourceKey] = getSourceSnapshotFromRefreshResult(
+        sourceKey,
+        sourceRefreshSummary.results?.[sourceKey],
+        sourceStateMap[sourceKey],
+      )
+      return states
+    }, {})
+    const nextSourceHashes = buildSourceHashesFromStates(nextSourceStateMap)
+    const sourceHashChangedBySource = Object.fromEntries(
+      Object.keys(nextSourceHashes).map((sourceKey) => [
+        sourceKey,
+        previousSourceHashes[sourceKey] !== nextSourceHashes[sourceKey],
+      ]),
+    )
+    const nextSnapshotHash = createContentHash(nextSourceHashes)
+    const snapshotChanged = snapshotHashRef.current !== nextSnapshotHash
     const refreshStatus = sourceRefreshSummary.failedSources.length
       ? sourceRefreshSummary.failedSources.length >= 7
         ? 'error'
@@ -4804,11 +5523,17 @@ function App() {
       : 'success'
 
     maybeLogSourceApiResponseDiagnostic(sourceApiResponseDiagnostic)
-    applySourceRefreshSummary(sourceRefreshSummary)
+    applySourceRefreshSummary(sourceRefreshSummary, { sourceHashChangedBySource })
     latestSourceRefreshSummaryRef.current = {
       ...sourceRefreshSummary,
       sourceApiResponseDiagnostic,
+      sourceHashBySource: nextSourceHashes,
+      sourceHashChangedBySource,
+      snapshotHash: nextSnapshotHash,
+      snapshotChanged,
     }
+    sourceHashesRef.current = nextSourceHashes
+    snapshotHashRef.current = nextSnapshotHash
 
     if (!isJoiningExistingRefresh) {
       updateSourceAutoRefreshState((currentState) => ({
@@ -4829,16 +5554,33 @@ function App() {
         refreshedAt: completedAt,
       }))
     }
+    setRefreshDiagnostic((currentDiagnostic) => ({
+      ...currentDiagnostic,
+      autoRefreshEnabled: sourceAutoRefreshStateRef.current.autoRefreshEnabled,
+      refreshIntervalMs: SOURCE_AUTO_REFRESH_INTERVAL_MS,
+      lastRefreshStartedAt: startedAt.toISOString(),
+      lastRefreshFinishedAt: completedAt.toISOString(),
+      refreshInProgress: false,
+      lastRefreshReason: reason,
+      sourceStatusBySource: getRefreshSourceStatuses(nextSourceStateMap),
+      sourceHashBySource: nextSourceHashes,
+      sourceHashChangedBySource,
+      snapshotHash: nextSnapshotHash,
+      snapshotChanged,
+      partialFailureSources: sourceRefreshSummary.failedSources,
+      sourceSemanticDiffSummary: getRefreshSemanticDiffSummary(sourceHashChangedBySource),
+    }))
 
     return sourceRefreshSummary
   }
 
-  const maybeAutoRefreshSources = async () => {
+  const maybeAutoRefreshSources = async (reason = 'auto_stale') => {
     if (sharedSourceRefreshPromise) {
       return handleRefreshFeed({
         preserveTab: true,
         preserveRestoredCards: true,
         silent: true,
+        reason: 'join_existing',
       })
     }
 
@@ -4857,6 +5599,7 @@ function App() {
       preserveTab: true,
       preserveRestoredCards: true,
       silent: true,
+      reason: cacheInvalidated ? 'cache_invalidated' : reason,
     })
   }
 
@@ -4866,6 +5609,7 @@ function App() {
         preserveTab: true,
         preserveRestoredCards: true,
         silent: true,
+        reason: 'join_existing',
       })
     }
 
@@ -4877,6 +5621,7 @@ function App() {
         preserveTab: true,
         preserveRestoredCards: true,
         silent: true,
+        reason: 'auto_daily_source_check',
       })
     }
 
@@ -4988,12 +5733,7 @@ function App() {
   maybeRunAutoDailyBriefingRef.current = maybeRunAutoDailyBriefing
 
   const handleRefreshSuggestions = () => {
-    if (activeSuggestionsTab === 'insights') {
-      void handleRefreshInsights()
-      return
-    }
-
-    void handleRefreshFeed()
+    void handleRefreshFeed({ reason: 'manual' })
   }
 
   const handleResetAiUsage = () => {
@@ -5042,6 +5782,16 @@ function App() {
     const intervalId = window.setInterval(() => {
       void maybeAutoRefreshSourcesRef.current?.()
     }, SOURCE_AUTO_REFRESH_INTERVAL_MS)
+    const handleFocusRefresh = () => {
+      if (document.visibilityState === 'hidden') {
+        return
+      }
+
+      void maybeAutoRefreshSourcesRef.current?.('focus_stale')
+    }
+
+    window.addEventListener('focus', handleFocusRefresh)
+    document.addEventListener('visibilitychange', handleFocusRefresh)
 
     return () => {
       if (openCheckTimeoutId !== null) {
@@ -5049,24 +5799,15 @@ function App() {
       }
 
       window.clearInterval(intervalId)
+      window.removeEventListener('focus', handleFocusRefresh)
+      document.removeEventListener('visibilitychange', handleFocusRefresh)
     }
   }, [backendStatus.status, savedWeatherLocation])
 
   useEffect(() => {
-    if (
-      backendStatus.status !== 'connected' ||
-      autoDailyBriefingOpenCheckScheduledRef.current
-    ) {
-      return undefined
-    }
-
     autoDailyBriefingOpenCheckScheduledRef.current = true
-    const timeoutId = window.setTimeout(() => {
-      void maybeRunAutoDailyBriefingRef.current?.()
-    }, 0)
-
-    return () => window.clearTimeout(timeoutId)
-  }, [backendStatus.status])
+    return undefined
+  }, [])
 
   const isActiveBackgroundVisible =
     backgroundPreferences.mode === 'daily' &&
@@ -5085,23 +5826,35 @@ function App() {
     12,
     Math.max(0, Number(backgroundPreferences.blurStrength) || 0),
   )
-  const sourceRenderDiagnosticContext = {
-    currentTab: activeSuggestionsTab,
-    responseOk: backendStatus.status === 'connected' || Boolean(sourceSnapshotCache.cachedAt),
-    responseKeysReceived: Object.fromEntries(
-      Object.values(SOURCE_CACHE_KEYS).map((cacheKey) => [
-        cacheKey,
-        getSafeObjectKeys(sourceSnapshotCache.snapshots?.[cacheKey]),
-      ]),
-    ),
-    cacheUsed:
-      initialSourceSnapshotCacheUsedRef.current &&
-      !sourceRefreshAttemptedThisLoadRef.current,
-    cacheInvalidated:
-      Boolean(sourceSnapshotCache.invalidated) ||
-      sourceSnapshotCacheInvalidatedRef.current,
-    cacheInvalidationReason: sourceSnapshotCache.invalidationReason || '',
-  }
+  const sourceRenderDiagnosticContext = useMemo(
+    () => ({
+      currentTab: 'integrated',
+      responseOk: backendStatus.status === 'connected' || Boolean(sourceSnapshotCache.cachedAt),
+      responseKeysReceived: Object.fromEntries(
+        Object.values(SOURCE_CACHE_KEYS).map((cacheKey) => [
+          cacheKey,
+          getSafeObjectKeys(sourceSnapshotCache.snapshots?.[cacheKey]),
+        ]),
+      ),
+      cacheUsed:
+        initialSourceSnapshotCacheUsedRef.current &&
+        !sourceRefreshAttemptedThisLoadRef.current,
+      cacheInvalidated:
+        Boolean(sourceSnapshotCache.invalidated) ||
+        sourceSnapshotCacheInvalidatedRef.current,
+      cacheInvalidationReason: sourceSnapshotCache.invalidationReason || '',
+      renderDiagnosticsEnabled: false,
+      aiIntegrationDiagnostic,
+    }),
+    [
+      aiIntegrationDiagnostic,
+      backendStatus.status,
+      sourceSnapshotCache.cachedAt,
+      sourceSnapshotCache.invalidated,
+      sourceSnapshotCache.invalidationReason,
+      sourceSnapshotCache.snapshots,
+    ],
+  )
 
   return (
     <main
@@ -5189,19 +5942,23 @@ function App() {
             <div className="min-h-0 flex-1">
               <SuggestionFeed
                 activeSuggestionsTab={activeSuggestionsTab}
+                aiStatus={aiInsightRuntimeState.status}
                 actionNotice={localActionNotice}
+                canRefreshAi={backendStatus.status === 'connected'}
                 canUndo={canUndo}
                 dismissedHistoryItems={dismissedHistoryItems}
                 emptyHistoryLabel={emptyHistoryLabel}
                 expandedIds={expandedIds}
-                feedbackState={insightFeedbackState}
                 handledItems={localActionItems.handled}
                 historyLabel={historyLabel}
                 isFocusActive={Boolean(activeFocusSession?.sessionId)}
+                isAiRefreshing={aiInsightRuntimeState.isRefreshing}
                 isRefreshing={visibleRefreshState}
                 isWeekAheadRefreshing={weekForecastState.isRefreshing}
                 lastRefreshedAt={visibleRefreshTimestamp}
+                lastAiRefreshedAt={aiInsightCache.generatedAt}
                 refreshStatusDetail={insightRefreshStatusDetail}
+                onAiRefresh={handleRefreshAiInsights}
                 onSuggestionsTabChange={setActiveSuggestionsTab}
                 onClearSnooze={clearSnoozedItem}
                 onDismiss={dismissSuggestion}

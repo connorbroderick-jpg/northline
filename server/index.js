@@ -17,6 +17,7 @@ const [
   dailyBriefing,
   googleCalendar,
   googleSheets,
+  notificationInsights,
   parsingFilteringDiagnostic,
   routingDiagnostic,
   sourceSnapshotDiagnostic,
@@ -33,6 +34,7 @@ const [
   import('./dailyBriefing.js'),
   import('./googleCalendar.js'),
   import('./googleSheets.js'),
+  import('./notificationInsights.js'),
   import('./parsingFilteringDiagnostic.js'),
   import('./routingDiagnostic.js'),
   import('./sourceSnapshotDiagnostic.js'),
@@ -59,6 +61,7 @@ const {
 const { generateDailyBriefing } = dailyBriefing
 const { getGoogleCalendarSnapshot } = googleCalendar
 const { getGoogleSheetsSnapshot } = googleSheets
+const { generateNotificationInsights } = notificationInsights
 const {
   buildParsingFilteringDiagnostic,
   isParsingFilteringDiagnosticEnabled,
@@ -607,6 +610,23 @@ app.post('/api/briefing/daily', async (request, response) => {
   } catch (error) {
     response.status(500).json({
       error: error instanceof Error ? error.message : 'Unable to generate Daily AI Briefing',
+    })
+  }
+})
+
+app.post('/api/ai/notification-insights', async (request, response) => {
+  try {
+    const insights = await generateNotificationInsights({
+      body: request.body ?? {},
+    })
+
+    response.json(insights)
+  } catch (error) {
+    response.status(500).json({
+      error:
+        error instanceof Error
+          ? sanitizeDiagnosticErrorMessage(error.message)
+          : 'Unable to generate notification AI insights',
     })
   }
 })

@@ -1,8 +1,8 @@
-import { createElement, useState } from 'react'
+import { createElement, memo, useState } from 'react'
 import GlassCard from './GlassCard.jsx'
 import { commonIconMap, getWeatherConditionIcon } from '../utils/iconMap.js'
 
-export default function WeatherWidget({ weather, weatherState, onLocationChange, onRefresh }) {
+function WeatherWidget({ weather, weatherState, onLocationChange, onRefresh }) {
   const WeatherIcon = getWeatherConditionIcon(weather.condition)
   const RefreshIcon = commonIconMap.refresh
   const LocationIcon = commonIconMap.location ?? null
@@ -144,3 +144,5 @@ export default function WeatherWidget({ weather, weatherState, onLocationChange,
     </GlassCard>
   )
 }
+
+export default memo(WeatherWidget)

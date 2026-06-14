@@ -5,6 +5,8 @@ const STORAGE_KEYS = {
   aiUsageCounters: 'signal-ai-usage-counters-v1',
   aiUsageSettings: 'signal-ai-usage-settings-v1',
   autoDailyBriefing: 'northline-auto-daily-briefing-v1',
+  aiInsightCache: 'northline-ai-insight-cache-v1',
+  cardHistory: 'northline-card-history-v1',
   dismissedSuggestions: 'signal-dismissed-suggestions-v1',
   activeFocusSession: 'signal-focus-active-session-v1',
   focusGoal: 'signal-focus-goal-v1',
@@ -87,6 +89,23 @@ const DEFAULT_SOURCE_SNAPSHOT_CACHE = {
   snapshots: {},
   invalidated: false,
   invalidationReason: '',
+}
+
+const DEFAULT_AI_INSIGHT_CACHE = {
+  version: 1,
+  status: 'idle',
+  semanticHash: '',
+  previousSemanticHash: '',
+  generatedAt: null,
+  refreshReason: '',
+  output: null,
+  lastError: '',
+}
+
+const DEFAULT_CARD_HISTORY = {
+  version: 1,
+  updatedAt: null,
+  entities: {},
 }
 
 export const DEFAULT_AI_USAGE_SETTINGS = {
@@ -871,6 +890,89 @@ function normalizeSourceSnapshotCache(value) {
   }
 }
 
+function normalizeAiInsightCache(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ...DEFAULT_AI_INSIGHT_CACHE }
+  }
+
+  const status = ['idle', 'loading', 'cached', 'updated', 'error'].includes(value.status)
+    ? value.status
+    : DEFAULT_AI_INSIGHT_CACHE.status
+
+  return {
+    version: 1,
+    status,
+    semanticHash: typeof value.semanticHash === 'string' ? value.semanticHash : '',
+    previousSemanticHash:
+      typeof value.previousSemanticHash === 'string' ? value.previousSemanticHash : '',
+    generatedAt: normalizeIsoTimestamp(value.generatedAt),
+    refreshReason: typeof value.refreshReason === 'string' ? value.refreshReason.slice(0, 160) : '',
+    output:
+      value.output && typeof value.output === 'object' && !Array.isArray(value.output)
+        ? value.output
+        : null,
+    lastError: typeof value.lastError === 'string' ? value.lastError.slice(0, 220) : '',
+  }
+}
+
+function normalizeCardHistory(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ...DEFAULT_CARD_HISTORY }
+  }
+
+  const rawEntities =
+    value.entities && typeof value.entities === 'object' && !Array.isArray(value.entities)
+      ? value.entities
+      : {}
+  const entities = Object.entries(rawEntities).reduce((normalizedEntities, [cardId, entity]) => {
+    if (!entity || typeof entity !== 'object' || Array.isArray(entity)) {
+      return normalizedEntities
+    }
+
+    const normalizedCardId = typeof entity.cardId === 'string' && entity.cardId
+      ? entity.cardId
+      : String(cardId ?? '').trim()
+
+    if (!normalizedCardId) {
+      return normalizedEntities
+    }
+
+    normalizedEntities[normalizedCardId] = {
+      cardId: normalizedCardId,
+      entityType: typeof entity.entityType === 'string' ? entity.entityType.slice(0, 80) : '',
+      title: typeof entity.title === 'string' ? entity.title.slice(0, 160) : '',
+      firstSeenAt: normalizeIsoTimestamp(entity.firstSeenAt) ?? new Date().toISOString(),
+      lastSeenAt: normalizeIsoTimestamp(entity.lastSeenAt) ?? new Date().toISOString(),
+      timesSeen: Math.max(0, Math.round(Number(entity.timesSeen) || 0)),
+      daysActive: Math.max(0, Math.round(Number(entity.daysActive) || 0)),
+      seenDateKeys: Array.isArray(entity.seenDateKeys)
+        ? entity.seenDateKeys.filter((dateKey) => /^\d{4}-\d{2}-\d{2}$/.test(String(dateKey))).slice(-21)
+        : [],
+      lastSection: typeof entity.lastSection === 'string' ? entity.lastSection.slice(0, 40) : '',
+      previousSections: Array.isArray(entity.previousSections)
+        ? entity.previousSections.map((section) => String(section).slice(0, 40)).filter(Boolean).slice(-6)
+        : [],
+      lastStatus: typeof entity.lastStatus === 'string' ? entity.lastStatus.slice(0, 120) : '',
+      statusChanges: Math.max(0, Math.round(Number(entity.statusChanges) || 0)),
+      lastProgress: typeof entity.lastProgress === 'string' ? entity.lastProgress.slice(0, 120) : '',
+      lastProgressChangeAt: normalizeIsoTimestamp(entity.lastProgressChangeAt),
+      lastSnoozedAt: normalizeIsoTimestamp(entity.lastSnoozedAt),
+      timesSnoozed: Math.max(0, Math.round(Number(entity.timesSnoozed) || 0)),
+      lastDismissedAt: normalizeIsoTimestamp(entity.lastDismissedAt),
+      timesDismissed: Math.max(0, Math.round(Number(entity.timesDismissed) || 0)),
+      lastCompletedAt: normalizeIsoTimestamp(entity.lastCompletedAt),
+    }
+
+    return normalizedEntities
+  }, {})
+
+  return {
+    version: 1,
+    updatedAt: normalizeIsoTimestamp(value.updatedAt),
+    entities,
+  }
+}
+
 function isValidSourceSnapshotForCache(key, snapshot) {
   if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
     return false
@@ -1298,6 +1400,30 @@ export function saveSourceSnapshotCache(cache) {
   const normalizedCache = normalizeSourceSnapshotCache(cache)
   saveJson(STORAGE_KEYS.sourceSnapshots, normalizedCache)
   return normalizedCache
+}
+
+export function loadAiInsightCache() {
+  const normalizedCache = normalizeAiInsightCache(loadJson(STORAGE_KEYS.aiInsightCache, null))
+  saveJson(STORAGE_KEYS.aiInsightCache, normalizedCache)
+  return normalizedCache
+}
+
+export function saveAiInsightCache(cache) {
+  const normalizedCache = normalizeAiInsightCache(cache)
+  saveJson(STORAGE_KEYS.aiInsightCache, normalizedCache)
+  return normalizedCache
+}
+
+export function loadCardHistory() {
+  const normalizedHistory = normalizeCardHistory(loadJson(STORAGE_KEYS.cardHistory, null))
+  saveJson(STORAGE_KEYS.cardHistory, normalizedHistory)
+  return normalizedHistory
+}
+
+export function saveCardHistory(history) {
+  const normalizedHistory = normalizeCardHistory(history)
+  saveJson(STORAGE_KEYS.cardHistory, normalizedHistory)
+  return normalizedHistory
 }
 
 export function loadAiUsageSettings() {

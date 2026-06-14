@@ -106,6 +106,31 @@ export async function fetchDailyBriefing(context) {
   return response.json()
 }
 
+export async function fetchNotificationInsights(context) {
+  const response = await fetch(apiUrl('/api/ai/notification-insights'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(context),
+  })
+
+  if (!response.ok) {
+    let errorMessage = `Notification insight request failed with ${response.status}`
+
+    try {
+      const errorBody = await response.json()
+      errorMessage = errorBody.error || errorMessage
+    } catch {
+      // Keep the status-based message if the backend did not return JSON.
+    }
+
+    throw new Error(errorMessage)
+  }
+
+  return response.json()
+}
+
 export async function fetchWeekAheadForecast(context) {
   const response = await fetch(apiUrl('/api/forecast/week'), {
     method: 'POST',
