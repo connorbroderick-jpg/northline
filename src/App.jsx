@@ -250,23 +250,88 @@ function getDeterministicCardInlineKind(card = {}) {
   return cardType
 }
 
-function isAiInlineFixtureEnabled() {
+function resolveAiInlineFixtureState() {
+  const disabledState = {
+    queryValue: null,
+    localStorageValueBefore: null,
+    localStorageValueAfter: null,
+    enabled: false,
+    enabledReason: 'disabled-default',
+  }
+
   if (!import.meta.env?.DEV || typeof window === 'undefined') {
-    return false
+    return disabledState
   }
 
   const queryValue = new URLSearchParams(window.location.search).get('aiInlineFixture')
-
-  if (queryValue !== null) {
-    return /^(1|true|yes|on)$/i.test(queryValue)
-  }
+  let localStorageValueBefore = null
+  let localStorageValueAfter = null
 
   try {
-    return /^(1|true|yes|on)$/i.test(
-      window.localStorage?.getItem(AI_INLINE_FIXTURE_STORAGE_KEY) ?? '',
-    )
+    localStorageValueBefore = window.localStorage?.getItem(AI_INLINE_FIXTURE_STORAGE_KEY) ?? null
+
+    if (queryValue === '1') {
+      window.localStorage?.setItem(AI_INLINE_FIXTURE_STORAGE_KEY, '1')
+      localStorageValueAfter = window.localStorage?.getItem(AI_INLINE_FIXTURE_STORAGE_KEY) ?? null
+
+      console.info('Northline AI inline fixture enabled by ?aiInlineFixture=1.')
+
+      return {
+        queryValue,
+        localStorageValueBefore,
+        localStorageValueAfter,
+        enabled: true,
+        enabledReason: 'query-1',
+      }
+    }
+
+    if (queryValue === '0') {
+      window.localStorage?.removeItem(AI_INLINE_FIXTURE_STORAGE_KEY)
+      localStorageValueAfter = window.localStorage?.getItem(AI_INLINE_FIXTURE_STORAGE_KEY) ?? null
+
+      return {
+        queryValue,
+        localStorageValueBefore,
+        localStorageValueAfter,
+        enabled: false,
+        enabledReason: 'disabled-query-0',
+      }
+    }
+
+    if (localStorageValueBefore === '1') {
+      localStorageValueAfter = localStorageValueBefore
+      console.info('Northline AI inline fixture enabled by localStorage flag.')
+
+      return {
+        queryValue,
+        localStorageValueBefore,
+        localStorageValueAfter,
+        enabled: true,
+        enabledReason: 'localStorage-1',
+      }
+    }
+
+    if (localStorageValueBefore !== null) {
+      window.localStorage?.removeItem(AI_INLINE_FIXTURE_STORAGE_KEY)
+    }
+
+    localStorageValueAfter = window.localStorage?.getItem(AI_INLINE_FIXTURE_STORAGE_KEY) ?? null
+
+    return {
+      queryValue,
+      localStorageValueBefore,
+      localStorageValueAfter,
+      enabled: false,
+      enabledReason: 'disabled-default',
+    }
   } catch {
-    return false
+    return {
+      queryValue,
+      localStorageValueBefore,
+      localStorageValueAfter,
+      enabled: false,
+      enabledReason: queryValue === '0' ? 'disabled-query-0' : 'disabled-default',
+    }
   }
 }
 
@@ -388,6 +453,8 @@ function getDomVerifiedAiInlineDisplayDiagnostic(diagnostic = {}) {
       Number(diagnostic.devFixturePassedToRenderer) || 0,
       fixtureBlocks.length,
     ),
+    fixtureInsightsRendered: fixtureBlocks.length,
+    totalInlineInsightsRendered: mountedInlineBlocks.length,
     devFixtureDomTextFound: domTextFound,
     devFixtureDiamondFound: diamondFound,
     devFixtureRendered: Boolean(diagnostic.devFixtureApplied && domTextFound && diamondFound && fixtureBlocks.length),
@@ -4127,7 +4194,8 @@ function App() {
     ),
     [cardActionState, now, sourceEvidenceSuggestions],
   )
-  const aiInlineFixtureEnabled = useMemo(() => isAiInlineFixtureEnabled(), [])
+  const aiInlineFixtureState = useMemo(() => resolveAiInlineFixtureState(), [])
+  const aiInlineFixtureEnabled = aiInlineFixtureState.enabled
   const aiInlineFixtureResult = useMemo(
     () => buildDevInlineInsightFixture(allTabSuggestions, aiInlineFixtureEnabled),
     [aiInlineFixtureEnabled, allTabSuggestions],
@@ -5103,6 +5171,7 @@ function App() {
     }
   }, [
     aiCreatedCardSuppressionResult.suppressed,
+    aiInlineFixtureState,
     aiEnhancedSourceCards,
     aiGeneratedCards,
     allTabSuggestions,
@@ -5116,6 +5185,7 @@ function App() {
     const receivedTargetIds = normalizedAiOutput.cardInsights
       .map((insight) => String(insight.targetCardId ?? insight.cardId ?? ''))
       .filter(Boolean)
+    const receivedTargetIdSet = new Set(receivedTargetIds)
     const effectiveTargetIds = renderableAiOutput.cardInsights
       .map((insight) => String(insight.targetCardId ?? insight.cardId ?? ''))
       .filter(Boolean)
@@ -5135,6 +5205,12 @@ function App() {
         hasAiInsight: Boolean(card.hasAiInsight || card.aiInsight),
       }))
     const renderedIdSet = new Set(renderedInsightCards.map((card) => String(card.id)))
+    const realAiCardInsightsMatched = receivedTargetIds.filter((id) => deterministicIdSet.has(id)).length
+    const realAiCardInsightsRendered = aiInlineFixtureResult.enabled
+      ? 0
+      : renderedInsightCards.filter((card) => receivedTargetIdSet.has(String(card.id))).length
+    const fixtureInsightsApplied = aiInlineFixtureResult.cardInsights?.length ?? 0
+    const fixtureInsightsRendered = aiInlineFixtureResult.enabled ? devFixturePassedToRenderer : 0
     const unmatchedReceivedTargetIds = receivedTargetIds.filter((id) => !deterministicIdSet.has(id))
     const mandatoryTargets = Array.isArray(aiInsightInput.mandatoryInsightTargets)
       ? aiInsightInput.mandatoryInsightTargets
@@ -5152,6 +5228,7 @@ function App() {
     return {
       deterministicCardsBuilt: allTabSuggestions.length,
       deterministicCardIds,
+      fixtureState: aiInlineFixtureState,
       devFixtureApplied: Boolean(aiInlineFixtureResult.enabled),
       devFixtureTargetIds: aiInlineFixtureResult.targetIds ?? [],
       devFixtureCardsWithFields,
@@ -5161,8 +5238,14 @@ function App() {
       devFixtureRendered: false,
       aiCardInsightsReceived: normalizedAiOutput.cardInsights.length,
       aiCardInsightTargetIds: receivedTargetIds,
-      aiCardInsightsMatched: receivedTargetIds.filter((id) => deterministicIdSet.has(id)).length,
+      aiCardInsightsMatched: realAiCardInsightsMatched,
       aiCardInsightsRendered: renderedInsightCards.length,
+      realAiCardInsightsReceived: normalizedAiOutput.cardInsights.length,
+      realAiCardInsightsMatched,
+      realAiCardInsightsRendered,
+      fixtureInsightsApplied,
+      fixtureInsightsRendered,
+      totalInlineInsightsRendered: renderedInsightCards.length,
       effectiveCardInsightTargetIds: effectiveTargetIds,
       unmatchedAiInsightTargetIds: unmatchedReceivedTargetIds,
       unmatchedAiInsightReasons: [
