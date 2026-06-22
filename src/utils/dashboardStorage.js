@@ -96,6 +96,8 @@ const DEFAULT_AI_INSIGHT_CACHE = {
   status: 'idle',
   semanticHash: '',
   previousSemanticHash: '',
+  localDate: '',
+  inputSummary: null,
   generatedAt: null,
   refreshReason: '',
   output: null,
@@ -905,6 +907,11 @@ function normalizeAiInsightCache(value) {
     semanticHash: typeof value.semanticHash === 'string' ? value.semanticHash : '',
     previousSemanticHash:
       typeof value.previousSemanticHash === 'string' ? value.previousSemanticHash : '',
+    localDate: /^\d{4}-\d{2}-\d{2}$/.test(String(value.localDate ?? '')) ? value.localDate : '',
+    inputSummary:
+      value.inputSummary && typeof value.inputSummary === 'object' && !Array.isArray(value.inputSummary)
+        ? value.inputSummary
+        : null,
     generatedAt: normalizeIsoTimestamp(value.generatedAt),
     refreshReason: typeof value.refreshReason === 'string' ? value.refreshReason.slice(0, 160) : '',
     output:

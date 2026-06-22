@@ -18,6 +18,7 @@ const APP_LOCAL_TIMEZONE = 'America/New_York'
 const defaultCollapsedGroups = new Set(['Context'])
 const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
 const notificationSections = new Set(['Active', 'Needs Review', 'Context', 'Hidden'])
+const AI_REVIEWED_TAG = '\u25C6 AI'
 let lastNotificationRoutingDiagnosticsKey = ''
 let lastRenderedNotificationsDiagnosticKey = ''
 let lastUiCardPolishDiagnosticKey = ''
@@ -287,7 +288,7 @@ function normalizeCardKind(value) {
     .replace(/^_+|_+$/g, '')
 }
 
-function getExplicitCardKind(suggestion) {
+function getExplicitCardKind(suggestion = {}) {
   const cardType = normalizeCardKind(suggestion.cardType)
 
   if (cardType === 'daily_schedule' || cardType === 'today_schedule') {
@@ -339,7 +340,7 @@ function getExplicitCardKind(suggestion) {
   return ''
 }
 
-function getCategoryTag(suggestion) {
+function getCategoryTag(suggestion = {}) {
   const explicitKind = getExplicitCardKind(suggestion)
   const cardType = normalizeCardKind(suggestion.cardType)
   const searchText = getSuggestionSearchText(suggestion)
@@ -1286,6 +1287,27 @@ function joinDisplayParts(parts) {
     .join(' · ')
 }
 
+function dedupeDisplayParts(value) {
+  const parts = cleanDisplayText(value)
+    .split(/\s*(?:Â·|·)\s*/u)
+    .map((part) => cleanDisplayText(part))
+    .filter(Boolean)
+  const seenParts = new Set()
+
+  return parts
+    .filter((part) => {
+      const key = part.toLowerCase()
+
+      if (seenParts.has(key)) {
+        return false
+      }
+
+      seenParts.add(key)
+      return true
+    })
+    .join(' · ')
+}
+
 function getEvidenceValue(suggestion, label) {
   const field = suggestion.evidenceFields?.find(
     (candidate) => String(candidate?.label ?? '').toLowerCase() === String(label).toLowerCase(),
@@ -1838,7 +1860,8 @@ function getScheduleTemplate(suggestion, base) {
   const isMeal = explicitKind === 'meal' || searchText.includes('meal window') || searchText.includes('lunch window') || searchText.includes('dinner window')
   const isLookahead = explicitKind === 'lookahead_schedule' || String(suggestion.title ?? '').toLowerCase().includes('next 7 days')
   const isTravel = explicitKind === 'travel_conflict' || String(suggestion.title ?? '').toLowerCase().includes('tight move between events')
-  const subtitle = liveSubtitle || timeLabel || suggestion.summary || (suggestion.estimatedTime ? `${suggestion.estimatedTime} available today` : 'Open time available today')
+  const rawSubtitle = liveSubtitle || timeLabel || suggestion.summary || (suggestion.estimatedTime ? `${suggestion.estimatedTime} available today` : 'Open time available today')
+  const subtitle = isLookahead ? dedupeDisplayParts(rawSubtitle) : rawSubtitle
   const visibleTags = isTodaySchedule
     ? ['Schedule', 'Today']
     : isLookahead
@@ -2007,7 +2030,17 @@ function getDataTemplate(suggestion, base) {
 
 function getAiNotificationTemplate(suggestion, base) {
   const aiKind = normalizeCardKind(suggestion.sourcePayload?.aiKind || suggestion.cardType)
-  const isDailyBrief = aiKind === 'daily_brief' || aiKind === 'ai_daily_brief'
+  const isDailyBrief = aiKind === 'daily_brief' || aiKind === 'dailybrief' || aiKind === 'ai_daily_brief'
+  const body = cleanDisplayText(
+    suggestion.sourcePayload?.body ||
+      suggestion.detail ||
+      suggestion.summary ||
+      suggestion.short ||
+      '',
+  )
+  const bullets = Array.isArray(suggestion.sourcePayload?.bullets)
+    ? suggestion.sourcePayload.bullets.map((bullet) => cleanDisplayText(bullet)).filter(Boolean).slice(0, 4)
+    : []
   const tag = isDailyBrief
     ? 'AI Brief'
     : aiKind === 'cleanup'
@@ -2022,17 +2055,23 @@ function getAiNotificationTemplate(suggestion, base) {
     : suggestion.sourcePayload?.aiSection === 'Context'
       ? 'Context'
       : 'Active'
+  const expandedSections = [
+    body ? { title: isDailyBrief ? 'Brief' : 'Insight', items: [body] } : null,
+    bullets.length ? { title: 'Notes', items: bullets } : null,
+    suggestion.sourcePayload?.reason ? { title: 'Why it matters', items: [cleanDisplayText(suggestion.sourcePayload.reason)] } : null,
+  ].filter(Boolean)
 
   return {
     ...base,
     visibleTags: [tag, 'AI'],
     title: cleanDisplayTitle(suggestion),
-    subtitle: cleanDisplayText(suggestion.summary || suggestion.short || ''),
-    status: suggestion.summary || suggestion.short || 'AI insight is available.',
-    lastStep: 'Built from compact deterministic notification context.',
-    nextStep: suggestion.recommendedAction || suggestion.actionLabel || 'Review the suggestion before acting.',
-    whyShown: 'AI can enrich the feed, but deterministic cards remain source of truth.',
-    source: suggestion.sourceStatus || 'AI insight over deterministic cards',
+    subtitle: '',
+    status: body,
+    lastStep: '',
+    nextStep: '',
+    whyShown: '',
+    source: suggestion.sourceStatus || 'AI insight',
+    expandedSections,
     section,
   }
 }
@@ -4028,6 +4067,7 @@ function buildSourceNotificationRenderModel(
     lastRenderError = '',
   } = {},
 ) {
+  const safeSuggestions = (Array.isArray(suggestions) ? suggestions : []).filter(Boolean)
   const routedEntriesByKey = {
     active: [],
     needsReview: [],
@@ -4035,9 +4075,9 @@ function buildSourceNotificationRenderModel(
     hidden: [],
   }
   const routeErrors = []
-  const coveredExamKeys = getLookAheadCoveredExamKeys(suggestions)
-  const sourceSuppressedCardIds = getSourceSuppressedCardIds(suggestions)
-  const routedEntries = suggestions.map((suggestion, index) => {
+  const coveredExamKeys = getLookAheadCoveredExamKeys(safeSuggestions)
+  const sourceSuppressedCardIds = getSourceSuppressedCardIds(safeSuggestions)
+  const routedEntries = safeSuggestions.map((suggestion, index) => {
     try {
       return {
         suggestion,
@@ -4060,7 +4100,7 @@ function buildSourceNotificationRenderModel(
     }
   })
 
-  maybeLogNotificationRoutingDiagnostics(suggestions, routedEntries)
+  maybeLogNotificationRoutingDiagnostics(safeSuggestions, routedEntries)
 
   for (const { suggestion, route, index } of routedEntries) {
     routedEntriesByKey[getRoutedCardsSectionKey(route.section)].push({
@@ -5519,6 +5559,58 @@ function isAiInsightCard(suggestion) {
   )
 }
 
+function compactAiInlineText(value, maxLength = 260) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+
+  if (!text) {
+    return ''
+  }
+
+  return text.length <= maxLength ? text : `${text.slice(0, maxLength - 3).trimEnd()}...`
+}
+
+function getInlineAiInsightDisplay(suggestion = {}) {
+  const objectInsight = suggestion.aiInsight && typeof suggestion.aiInsight === 'object'
+    ? suggestion.aiInsight
+    : {}
+  const stringInsight = typeof suggestion.aiInsight === 'string' ? suggestion.aiInsight : ''
+  const insight = compactAiInlineText(objectInsight.insight || stringInsight, 300)
+  const suggestedMove = compactAiInlineText(
+    suggestion.aiSuggestedMove || objectInsight.suggestedMove,
+    220,
+  )
+  const cleanupSuggestion = compactAiInlineText(
+    suggestion.aiCleanupSuggestion || objectInsight.cleanupSuggestion,
+    220,
+  )
+  const reason = compactAiInlineText(suggestion.aiReason || objectInsight.reason, 220)
+  const priorityHint = ['low', 'medium', 'high'].includes(
+    String(suggestion.aiPriorityHint || objectInsight.priorityHint || '').toLowerCase(),
+  )
+    ? String(suggestion.aiPriorityHint || objectInsight.priorityHint).toLowerCase()
+    : ''
+
+  if (!insight && !suggestedMove && !cleanupSuggestion && !reason && !priorityHint) {
+    return null
+  }
+
+  const primaryText =
+    insight ||
+    suggestedMove ||
+    cleanupSuggestion ||
+    reason ||
+    (priorityHint ? `Priority: ${priorityHint}` : '')
+
+  return {
+    insight,
+    suggestedMove,
+    cleanupSuggestion,
+    reason,
+    priorityHint,
+    primaryText,
+  }
+}
+
 const cardToggleIgnoreSelector = [
   'a',
   'button',
@@ -5695,10 +5787,9 @@ function SuggestionCard({
   const SourceIcon = commonIconMap.source
   const AiInsightIcon = commonIconMap.aiInsight ?? commonIconMap.prompt
   const isAiInsight = isAiInsightCard(suggestion)
-  const inlineAiInsight = suggestion.aiInsight && typeof suggestion.aiInsight === 'object'
-    ? suggestion.aiInsight
-    : null
-  const template = isAiInsight ? null : getRoutedNotificationTemplate(suggestion)
+  const inlineAiInsight = getInlineAiInsightDisplay(suggestion)
+  const isNotificationAiCard = Boolean(suggestion.sourcePayload?.aiGenerated)
+  const template = isAiInsight && !isNotificationAiCard ? null : getRoutedNotificationTemplate(suggestion)
   const CategoryIcon = template?.icon || getSuggestionIcon(suggestion) || commonIconMap.panelTitle
   const isBrownEventCard = normalizeCardKind(suggestion.cardType) === 'brown_event'
   const sourceUrl = isBrownEventCard ? null : getCardSourceUrl(suggestion)
@@ -5721,6 +5812,17 @@ function SuggestionCard({
   const tags = Array.isArray(template?.visibleTags)
     ? template.visibleTags.slice(0, 2)
     : getSuggestionTags(suggestion)
+  const hasAiEnrichment = Boolean(
+    !isAiInsight &&
+      (
+        inlineAiInsight ||
+        suggestion.aiSuggestedMove ||
+        suggestion.aiCleanupSuggestion ||
+        suggestion.aiPriorityHint ||
+        suggestion.aiSuppressionSuggestion
+      ),
+  )
+  const displayTags = hasAiEnrichment ? [...tags, AI_REVIEWED_TAG] : tags
   const rawExpandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
   const expandedSections = template ? getPolishedExpandedSections(suggestion, rawExpandedSections) : rawExpandedSections
   const polishPanel = template ? <CardPolishPanel suggestion={suggestion} template={template} /> : null
@@ -5820,11 +5922,14 @@ function SuggestionCard({
           <div className="flex min-w-0 items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5 text-[10px] uppercase tracking-[0.16em]">
-                {tags.map((tag, index) => (
+                {displayTags.map((tag, index) => (
                   <span
                     key={`${suggestion.id}-tag-${tag}`}
+                    title={tag === AI_REVIEWED_TAG ? 'AI insight' : undefined}
                     className={
-                      index === 0
+                      tag === AI_REVIEWED_TAG
+                        ? 'rounded-full border border-emerald-100/16 bg-emerald-100/8 px-1.5 py-0.5 text-[color:var(--text-muted)]'
+                        : index === 0
                         ? `rounded-full px-1.5 py-0.5 font-semibold ${getStatusTagClasses(tag)}`
                         : 'rounded-full border border-white/8 bg-white/4 px-1.5 py-0.5 text-[color:var(--text-muted)]'
                     }
@@ -5918,12 +6023,25 @@ function SuggestionCard({
             })}
             <div className="min-w-0">
               <p className="font-medium text-[color:var(--text-primary)]">
-                {inlineAiInsight.insight}
+                {inlineAiInsight.primaryText}
               </p>
-              <p className="mt-1 text-[11px] text-[color:var(--text-soft)]">
-                {inlineAiInsight.freshnessLabel || 'AI insight'}
-                {inlineAiInsight.confidence ? ` / ${inlineAiInsight.confidence} confidence` : ''}
-              </p>
+              {inlineAiInsight.suggestedMove && inlineAiInsight.suggestedMove !== inlineAiInsight.primaryText ? (
+                <p className="mt-1 text-[11px] text-[color:var(--text-soft)]">
+                  Move: {inlineAiInsight.suggestedMove}
+                </p>
+              ) : null}
+              {inlineAiInsight.cleanupSuggestion && inlineAiInsight.cleanupSuggestion !== inlineAiInsight.primaryText ? (
+                <p className="mt-1 text-[11px] text-[color:var(--text-soft)]">
+                  Cleanup: {inlineAiInsight.cleanupSuggestion}
+                </p>
+              ) : null}
+              {(inlineAiInsight.reason && inlineAiInsight.reason !== inlineAiInsight.primaryText) || inlineAiInsight.priorityHint ? (
+                <p className="mt-1 text-[11px] text-[color:var(--text-soft)]">
+                  {inlineAiInsight.priorityHint ? `Priority: ${inlineAiInsight.priorityHint}` : ''}
+                  {inlineAiInsight.priorityHint && inlineAiInsight.reason && inlineAiInsight.reason !== inlineAiInsight.primaryText ? ' / ' : ''}
+                  {inlineAiInsight.reason && inlineAiInsight.reason !== inlineAiInsight.primaryText ? `Why: ${inlineAiInsight.reason}` : ''}
+                </p>
+              ) : null}
             </div>
           </div>
         </div>
@@ -6018,8 +6136,8 @@ class NotificationTabErrorBoundary extends Component {
     return { errorMessage: sanitizeRenderErrorMessage(error) }
   }
 
-  componentDidCatch(error) {
-    this.props.onRenderError?.(error)
+  componentDidCatch(error, errorInfo) {
+    this.props.onRenderError?.(error, errorInfo)
   }
 
   componentDidUpdate(previousProps) {
@@ -6047,8 +6165,8 @@ class NotificationCardErrorBoundary extends Component {
     return { errorMessage: sanitizeRenderErrorMessage(error) }
   }
 
-  componentDidCatch(error) {
-    this.props.onRenderError?.(error)
+  componentDidCatch(error, errorInfo) {
+    this.props.onRenderError?.(error, errorInfo)
   }
 
   componentDidUpdate(previousProps) {
@@ -6212,8 +6330,16 @@ export default function SuggestionFeed({
     aiStatus ? `Status: ${aiStatus}` : '',
     aiRefreshTimestamp ? `Last AI refresh: ${aiRefreshTimestamp}` : '',
   ].filter(Boolean).join('. ')
-  const recordRenderError = (error) => {
+  const recordRenderError = (error, errorInfo = null) => {
     const message = sanitizeRenderErrorMessage(error)
+
+    if (import.meta.env?.DEV && typeof window !== 'undefined') {
+      window.__NORTHLINE_LAST_NOTIFICATION_RENDER_ERROR__ = {
+        message,
+        stack: error instanceof Error ? error.stack : '',
+        componentStack: errorInfo?.componentStack ?? '',
+      }
+    }
 
     setLastRenderError((currentMessage) => currentMessage === message ? currentMessage : message)
   }

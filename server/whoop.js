@@ -1,9 +1,9 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { getEnvValueSource } from './loadEnv.js'
-import { getRuntimeDataPath } from './runtimePaths.js'
+import { getNorthlineUserDataDirectory, getRuntimeDataPath } from './runtimePaths.js'
 
 const WHOOP_AUTHORIZATION_URL = 'https://api.prod.whoop.com/oauth/oauth2/auth'
 const WHOOP_TOKEN_URL = 'https://api.prod.whoop.com/oauth/oauth2/token'
@@ -12,8 +12,13 @@ const WHOOP_READ_SCOPES = ['read:recovery', 'read:sleep', 'read:cycles', 'read:w
 const EXPECTED_LOCAL_WHOOP_REDIRECT_URI = 'http://localhost:3001/api/whoop/auth/callback'
 const WHOOP_TOKEN_PATH = getRuntimeDataPath('tokens', 'whoop-token.json')
 const WHOOP_STATE_PATH = getRuntimeDataPath('tokens', 'whoop-oauth-state.json')
+const WHOOP_REFRESH_LOCK_PATH = getRuntimeDataPath('tokens', 'whoop-token-refresh.lock')
+const WHOOP_TOKEN_WRITE_LOCK_PATH = getRuntimeDataPath('tokens', 'whoop-token-write.lock')
 const TOKEN_REFRESH_WINDOW_MS = 5 * 60 * 1000
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000
+const WHOOP_LOCK_STALE_MS = 2 * 60 * 1000
+const WHOOP_LOCK_WAIT_MS = 15 * 1000
+const WHOOP_PROCESS_CONFLICT_WINDOW_MS = 15 * 60 * 1000
 const DAY_IN_MS = 24 * 60 * 60 * 1000
 const KILOJOULE_PER_CALORIE = 4.184
 const WHOOP_CODE_TOKEN_FIELDS = ['grant_type', 'code', 'redirect_uri', 'client_id', 'client_secret']
@@ -39,6 +44,12 @@ const whoopRefreshDiagnostics = {
   lastRefreshHttpStatus: null,
   lastRefreshErrorType: null,
   lastRefreshRequestShapeValid: null,
+  lastSuccessfulRefreshAt: null,
+  lastSuccessfulSnapshotAt: null,
+  tokenSavedAfterRefresh: null,
+  refreshTokenUpdatedAfterRefresh: null,
+  tokenWriteAtomic: true,
+  possibleMultipleProcessConflict: false,
   reauthRequired: false,
 }
 
@@ -60,6 +71,140 @@ function pathExistsSafe(filePath) {
   } catch {
     return false
   }
+}
+
+function getPathModifiedAtSafe(filePath) {
+  try {
+    return statSync(filePath).mtime.toISOString()
+  } catch {
+    return null
+  }
+}
+
+function getProcessMode() {
+  if (isEnvFlagEnabled('NORTHLINE_PACKAGED', false)) {
+    return 'packaged'
+  }
+
+  return process.env.NODE_ENV === 'production' ? 'production' : 'development'
+}
+
+function getRuntimeConfigPath() {
+  return getNorthlineUserDataDirectory() || path.resolve(process.cwd(), 'server')
+}
+
+function isRecentIsoTimestamp(value, windowMs = WHOOP_PROCESS_CONFLICT_WINDOW_MS) {
+  const timestamp = new Date(value ?? '').getTime()
+
+  return Number.isFinite(timestamp) && Date.now() - timestamp <= windowMs
+}
+
+function getPossibleMultipleProcessConflict(token = null) {
+  const savedByPid = Number(token?.saved_by_pid ?? token?.last_refresh_pid)
+  const savedAt = token?.saved_at ?? token?.synced_at ?? token?.last_successful_refresh_at
+
+  return Boolean(
+    pathExistsSafe(WHOOP_REFRESH_LOCK_PATH) ||
+      pathExistsSafe(WHOOP_TOKEN_WRITE_LOCK_PATH) ||
+      (Number.isFinite(savedByPid) && savedByPid !== process.pid && isRecentIsoTimestamp(savedAt)),
+  )
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
+async function readJsonFileSafe(filePath) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function isLockStale(lockInfo, now = Date.now()) {
+  const createdAt = new Date(lockInfo?.createdAt ?? '').getTime()
+
+  return !Number.isFinite(createdAt) || now - createdAt > WHOOP_LOCK_STALE_MS
+}
+
+async function tryAcquireWhoopLock(lockPath, purpose) {
+  await fs.mkdir(path.dirname(lockPath), { recursive: true })
+
+  const lockId = `${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`
+  let handle
+
+  try {
+    handle = await fs.open(lockPath, 'wx')
+    await handle.writeFile(JSON.stringify({
+      lockId,
+      purpose,
+      pid: process.pid,
+      processMode: getProcessMode(),
+      runtimeConfigPath: getRuntimeConfigPath(),
+      createdAt: new Date().toISOString(),
+    }, null, 2))
+    await handle.close()
+    handle = null
+
+    return async () => {
+      const lockInfo = await readJsonFileSafe(lockPath)
+
+      if (!lockInfo || lockInfo.lockId === lockId) {
+        await fs.rm(lockPath, { force: true })
+      }
+    }
+  } catch (error) {
+    if (handle) {
+      try {
+        await handle.close()
+      } catch {
+        // Best effort handle cleanup.
+      }
+    }
+
+    if (error?.code === 'EEXIST') {
+      return null
+    }
+
+    throw error
+  }
+}
+
+async function withWhoopLock(lockPath, purpose, operation, { waitMs = WHOOP_LOCK_WAIT_MS } = {}) {
+  const startedAt = Date.now()
+  let observedConflict = false
+
+  while (Date.now() - startedAt <= waitMs) {
+    const releaseLock = await tryAcquireWhoopLock(lockPath, purpose)
+
+    if (releaseLock) {
+      try {
+        return await operation({ observedConflict })
+      } finally {
+        await releaseLock()
+      }
+    }
+
+    observedConflict = true
+    whoopRefreshDiagnostics.possibleMultipleProcessConflict = true
+
+    const lockInfo = await readJsonFileSafe(lockPath)
+
+    if (isLockStale(lockInfo)) {
+      await fs.rm(lockPath, { force: true })
+      continue
+    }
+
+    await sleep(250)
+  }
+
+  const error = new Error(`WHOOP ${purpose} lock timed out.`)
+  error.errorType = 'lock_timeout'
+  error.safeMessage = sanitizeWhoopErrorMessage(error.message)
+  throw error
 }
 
 function isEnvFlagEnabled(name, defaultValue = false) {
@@ -128,11 +273,28 @@ function getWhoopSafeRuntimeDiagnostics(token = null, configuration = getWhoopCo
   return {
     tokenPath: WHOOP_TOKEN_PATH,
     tokenFileExists: pathExistsSafe(WHOOP_TOKEN_PATH),
+    tokenFileModifiedAt: getPathModifiedAtSafe(WHOOP_TOKEN_PATH),
     hasAccessToken,
     hasRefreshToken,
     expiresAt,
     currentTime,
     tokenExpired: isTokenExpired(token, new Date(currentTime)),
+    refreshRequestShapeValid: whoopRefreshDiagnostics.lastRefreshRequestShapeValid,
+    refreshInProgress: Boolean(activeWhoopRefreshPromise),
+    refreshStartedAt: activeWhoopRefreshStartedAt,
+    lastRefreshAttemptAt: whoopRefreshDiagnostics.lastRefreshAttemptAt,
+    lastRefreshHttpStatus: whoopRefreshDiagnostics.lastRefreshHttpStatus,
+    lastRefreshErrorType: whoopRefreshDiagnostics.lastRefreshErrorType,
+    lastSuccessfulRefreshAt: whoopRefreshDiagnostics.lastSuccessfulRefreshAt,
+    lastSuccessfulSnapshotAt: whoopRefreshDiagnostics.lastSuccessfulSnapshotAt,
+    tokenSavedAfterRefresh: Boolean(whoopRefreshDiagnostics.tokenSavedAfterRefresh),
+    refreshTokenUpdatedAfterRefresh: Boolean(whoopRefreshDiagnostics.refreshTokenUpdatedAfterRefresh),
+    tokenWriteAtomic: true,
+    possibleMultipleProcessConflict:
+      Boolean(whoopRefreshDiagnostics.possibleMultipleProcessConflict) ||
+      getPossibleMultipleProcessConflict(token),
+    runtimeConfigPath: getRuntimeConfigPath(),
+    processMode: getProcessMode(),
     lastSyncedAt,
     configured: configuration.configured,
     connected,
@@ -623,9 +785,49 @@ export async function readWhoopToken() {
   }
 }
 
+function annotateWhoopTokenWrite(token, extra = {}) {
+  const now = new Date().toISOString()
+
+  return {
+    ...token,
+    saved_at: token?.saved_at ?? now,
+    saved_by_pid: process.pid,
+    saved_process_mode: getProcessMode(),
+    token_write_atomic: true,
+    ...extra,
+  }
+}
+
 export async function saveWhoopToken(token) {
-  await writeJsonFileAtomically(WHOOP_TOKEN_PATH, token)
-  return token
+  return withWhoopLock(WHOOP_TOKEN_WRITE_LOCK_PATH, 'token-write', async ({ observedConflict }) => {
+    const tokenToSave = annotateWhoopTokenWrite(token)
+
+    whoopRefreshDiagnostics.tokenWriteAtomic = true
+    whoopRefreshDiagnostics.possibleMultipleProcessConflict =
+      Boolean(whoopRefreshDiagnostics.possibleMultipleProcessConflict) || observedConflict
+
+    await writeJsonFileAtomically(WHOOP_TOKEN_PATH, tokenToSave)
+    return tokenToSave
+  }, { waitMs: 5000 })
+}
+
+async function updateStoredWhoopToken(updater) {
+  return withWhoopLock(WHOOP_TOKEN_WRITE_LOCK_PATH, 'token-update', async ({ observedConflict }) => {
+    const currentToken = await readWhoopToken()
+    const nextToken = await updater(currentToken)
+
+    whoopRefreshDiagnostics.possibleMultipleProcessConflict =
+      Boolean(whoopRefreshDiagnostics.possibleMultipleProcessConflict) || observedConflict
+
+    if (!nextToken) {
+      return currentToken
+    }
+
+    const tokenToSave = annotateWhoopTokenWrite(nextToken)
+
+    await writeJsonFileAtomically(WHOOP_TOKEN_PATH, tokenToSave)
+    return tokenToSave
+  }, { waitMs: 5000 })
 }
 
 export async function deleteWhoopToken() {
@@ -813,7 +1015,15 @@ export async function exchangeWhoopCodeForToken(code) {
   }
 
   await saveWhoopToken(token)
-  whoopRefreshDiagnostics.reauthRequired = false
+  updateWhoopRefreshDiagnostics({
+    lastRefreshHttpStatus: null,
+    lastRefreshErrorType: null,
+    lastRefreshRequestShapeValid: null,
+    tokenSavedAfterRefresh: null,
+    refreshTokenUpdatedAfterRefresh: null,
+    possibleMultipleProcessConflict: false,
+    reauthRequired: false,
+  })
 
   return {
     mode: 'live',
@@ -840,26 +1050,28 @@ function isWhoopRefreshReconnectRequired(error) {
 
 async function markWhoopTokenReauthRequired(currentToken, reason) {
   try {
-    const latestToken = await readWhoopToken()
-    const tokenToSave = latestToken ?? currentToken
+    await updateStoredWhoopToken((latestToken) => {
+      const tokenToSave = latestToken ?? currentToken
 
-    if (!tokenToSave) {
-      return
-    }
+      if (!tokenToSave) {
+        return null
+      }
 
-    if (
-      latestToken?.refresh_token &&
-      currentToken?.refresh_token &&
-      latestToken.refresh_token !== currentToken.refresh_token
-    ) {
-      return
-    }
+      if (
+        latestToken?.refresh_token &&
+        currentToken?.refresh_token &&
+        latestToken.refresh_token !== currentToken.refresh_token
+      ) {
+        whoopRefreshDiagnostics.possibleMultipleProcessConflict = true
+        return null
+      }
 
-    await saveWhoopToken({
-      ...tokenToSave,
-      reauth_required: true,
-      reauth_reason: reason,
-      last_refresh_failed_at: new Date().toISOString(),
+      return {
+        ...tokenToSave,
+        reauth_required: true,
+        reauth_reason: reason,
+        last_refresh_failed_at: new Date().toISOString(),
+      }
     })
   } catch {
     // Snapshot/status responses still carry in-memory diagnostics if metadata could not be persisted.
@@ -917,12 +1129,19 @@ async function performWhoopTokenRefresh(currentToken) {
       requiredFields: WHOOP_REFRESH_TOKEN_FIELDS,
       exactFields: true,
     })
+    const refreshTokenUpdatedAfterRefresh = Boolean(
+      payload.refresh_token &&
+        currentToken.refresh_token &&
+        payload.refresh_token !== currentToken.refresh_token,
+    )
     const nextToken = normalizeTokenPayload(payload, currentToken)
 
     if (!nextToken.access_token || !nextToken.refresh_token) {
       updateWhoopRefreshDiagnostics({
         lastRefreshHttpStatus: 200,
         lastRefreshErrorType: 'missing_token_pair',
+        tokenSavedAfterRefresh: false,
+        refreshTokenUpdatedAfterRefresh: false,
         reauthRequired: true,
       })
       await markWhoopTokenReauthRequired(currentToken, 'missing_token_pair')
@@ -935,17 +1154,31 @@ async function performWhoopTokenRefresh(currentToken) {
       }
     }
 
-    await saveWhoopToken(nextToken)
+    const savedToken = await saveWhoopToken({
+      ...nextToken,
+      last_successful_refresh_at: new Date().toISOString(),
+      last_refresh_pid: process.pid,
+    })
+    const persistedToken = await readWhoopToken()
+    const tokenSavedAfterRefresh = Boolean(
+      persistedToken?.access_token === savedToken.access_token &&
+        persistedToken?.refresh_token === savedToken.refresh_token &&
+        persistedToken?.expires_at === savedToken.expires_at,
+    )
+
     updateWhoopRefreshDiagnostics({
       lastRefreshHttpStatus: 200,
       lastRefreshErrorType: null,
       lastRefreshRequestShapeValid: true,
+      lastSuccessfulRefreshAt: savedToken.last_successful_refresh_at,
+      tokenSavedAfterRefresh,
+      refreshTokenUpdatedAfterRefresh,
       reauthRequired: false,
     })
 
     return {
       ok: true,
-      token: nextToken,
+      token: savedToken,
       refreshed: true,
     }
   } catch (error) {
@@ -955,6 +1188,7 @@ async function performWhoopTokenRefresh(currentToken) {
     updateWhoopRefreshDiagnostics({
       lastRefreshHttpStatus: error?.status ?? null,
       lastRefreshErrorType: errorType,
+      tokenSavedAfterRefresh: false,
       reauthRequired,
     })
 
@@ -990,6 +1224,15 @@ export async function refreshWhoopTokenIfNeeded(token = null, options = {}) {
     }
   }
 
+  if (getStoredWhoopReauthRequired(currentToken)) {
+    return {
+      ok: false,
+      mode: 'error',
+      reauthRequired: true,
+      message: 'WHOOP refresh previously failed. Reconnect WHOOP.',
+    }
+  }
+
   if (!options.force && !isTokenExpiringSoon(currentToken)) {
     return {
       ok: true,
@@ -1003,7 +1246,71 @@ export async function refreshWhoopTokenIfNeeded(token = null, options = {}) {
   }
 
   activeWhoopRefreshStartedAt = new Date().toISOString()
-  activeWhoopRefreshPromise = performWhoopTokenRefresh(currentToken)
+  activeWhoopRefreshPromise = withWhoopLock(
+    WHOOP_REFRESH_LOCK_PATH,
+    'token-refresh',
+    async ({ observedConflict }) => {
+      const latestToken = await readWhoopToken()
+      const tokenForRefresh = latestToken ?? currentToken
+
+      whoopRefreshDiagnostics.possibleMultipleProcessConflict =
+        Boolean(whoopRefreshDiagnostics.possibleMultipleProcessConflict) || observedConflict
+
+      if (!tokenForRefresh) {
+        return {
+          ok: false,
+          mode: 'not_connected',
+          reauthRequired: false,
+          message: 'WHOOP is not connected.',
+        }
+      }
+
+      if (getStoredWhoopReauthRequired(tokenForRefresh)) {
+        return {
+          ok: false,
+          mode: 'error',
+          reauthRequired: true,
+          message: 'WHOOP refresh previously failed. Reconnect WHOOP.',
+        }
+      }
+
+      if (
+        latestToken?.refresh_token &&
+        currentToken?.refresh_token &&
+        latestToken.refresh_token !== currentToken.refresh_token
+      ) {
+        whoopRefreshDiagnostics.possibleMultipleProcessConflict = true
+      }
+
+      if (!options.force && !isTokenExpiringSoon(tokenForRefresh)) {
+        return {
+          ok: true,
+          token: tokenForRefresh,
+          refreshed: false,
+        }
+      }
+
+      return performWhoopTokenRefresh(tokenForRefresh)
+    },
+  ).catch((error) => {
+    const errorType = getWhoopRefreshErrorType(error)
+
+    updateWhoopRefreshDiagnostics({
+      lastRefreshErrorType: errorType,
+      tokenSavedAfterRefresh: false,
+      reauthRequired: false,
+    })
+
+    return {
+      ok: false,
+      mode: 'error',
+      reauthRequired: false,
+      errorType,
+      message: error instanceof Error
+        ? sanitizeWhoopErrorMessage(error.safeMessage ?? error.message)
+        : 'WHOOP token refresh failed.',
+    }
+  })
 
   try {
     return await activeWhoopRefreshPromise
@@ -1125,6 +1432,7 @@ export async function getWhoopOAuthDiagnostic() {
       configured: configuration.configured,
       tokenPath: WHOOP_TOKEN_PATH,
       tokenFileExists: pathExistsSafe(WHOOP_TOKEN_PATH),
+      tokenFileModifiedAt: getPathModifiedAtSafe(WHOOP_TOKEN_PATH),
       hasAccessToken: Boolean(token?.access_token),
       hasRefreshToken: Boolean(token?.refresh_token),
       expiresAt: token?.expires_at ?? token?.expiresAt ?? null,
@@ -1139,6 +1447,16 @@ export async function getWhoopOAuthDiagnostic() {
       lastRefreshAttemptAt: whoopRefreshDiagnostics.lastRefreshAttemptAt,
       lastRefreshHttpStatus: whoopRefreshDiagnostics.lastRefreshHttpStatus,
       lastRefreshErrorType: whoopRefreshDiagnostics.lastRefreshErrorType,
+      lastSuccessfulRefreshAt: whoopRefreshDiagnostics.lastSuccessfulRefreshAt,
+      lastSuccessfulSnapshotAt: whoopRefreshDiagnostics.lastSuccessfulSnapshotAt,
+      tokenSavedAfterRefresh: Boolean(whoopRefreshDiagnostics.tokenSavedAfterRefresh),
+      refreshTokenUpdatedAfterRefresh: Boolean(whoopRefreshDiagnostics.refreshTokenUpdatedAfterRefresh),
+      tokenWriteAtomic: true,
+      possibleMultipleProcessConflict:
+        Boolean(whoopRefreshDiagnostics.possibleMultipleProcessConflict) ||
+        getPossibleMultipleProcessConflict(token),
+      runtimeConfigPath: getRuntimeConfigPath(),
+      processMode: getProcessMode(),
       reauthRequired,
       ...(tokenReadError ? { tokenReadError } : {}),
     },
@@ -1636,14 +1954,19 @@ async function fetchWhoopCollectionsWithRefresh(accessToken) {
 
 async function markWhoopSyncedAt(syncedAt) {
   try {
-    const token = await readWhoopToken()
+    await updateStoredWhoopToken((token) => {
+      if (!token) {
+        return null
+      }
 
-    if (token) {
-      await saveWhoopToken({
+      return {
         ...token,
         last_synced_at: syncedAt,
-      })
-    }
+      }
+    })
+    updateWhoopRefreshDiagnostics({
+      lastSuccessfulSnapshotAt: syncedAt,
+    })
   } catch {
     // Snapshot delivery should not fail just because the safe sync timestamp could not be saved.
   }

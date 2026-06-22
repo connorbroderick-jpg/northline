@@ -41,6 +41,9 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Docs
+docs/NORTHLINE_AI_CONTRACT.md
+
 # Local caches and temporary runtime artifacts
 .vite/**
 .cache/**

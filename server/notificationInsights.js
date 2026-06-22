@@ -125,10 +125,26 @@ function getInstructions() {
     'Deterministic cards are source of truth. You may only enrich or suggest. If no useful insight exists, return nothing for that card.',
     'Return strict JSON only. No markdown. No prose outside JSON.',
     'Do not invent due dates, calendar events, workouts, assignments, source data, completions, or hidden/deleted cards.',
+    'Do not suggest marking a task/topic/card complete unless the deterministic card already says completion is supported. Prefer "update the source status" or "decide whether to archive" for stale/passed items.',
     'Do not give medical advice. WHOOP data is only planning context.',
+    'Respect healthContext.status: if WHOOP is stale or reauthRequired, say that it is stale only if relevant and do not treat recovery, strain, sleep, or workout status as current.',
     'Focus on tradeoffs, stuck items, next moves, what to ignore, waiting cleanup, exam-topic strategy, schedule-aware prioritization, and risk/conflict detection.',
     'Avoid repeating facts already obvious from the target card. Prefer no insight over filler.',
-    'Hard limits: max one dailyBrief, max five cardInsights, max two aiCards, one to two concise sentences per insight.',
+    'Primary goal: enrich existing deterministic cards with cardInsights. Use aiCards only when the idea cannot fit a target card.',
+    'Prefer 3-5 useful cardInsights and 0-1 aiCards over creating multiple standalone cards.',
+    'For vague projects, propose the smallest concrete next move and a realistic time box. Example: "Spend 20 minutes defining and completing the smallest Fitness Tracker task, not trying to finish all 4 hours."',
+    'For passed-but-incomplete exams or quizzes, recommend marking complete or updating status so they stop appearing as active study items.',
+    'For stale waiting items, use the waiting age when present and recommend archive, close, or setting a real follow-up date.',
+    'For Look Ahead, summarize week-level tradeoffs, clusters, or conflicts. Do not repeat the event/deadline list.',
+    'Mandatory targets: if AIInsightInput.mandatoryInsightTargets includes today_schedule or lookahead_schedule, cardInsights must include those cardId values. Make them specific and grounded; do not write "Review your schedule" or generic productivity advice.',
+    'Daily brief must be natural prose, 2-4 concise sentences, mention actual tradeoffs/priorities only, and avoid motivational filler.',
+    'Do not write minute-by-minute plans unless the deterministic schedule explicitly calls for that level of detail. Prefer sequencing, tradeoffs, what not to do, and the smallest concrete next move.',
+    'Do not duplicate the same sentence across title, body, insight, and bullets.',
+    'AI-created cards should be flexible prose: title, short body, optional bullets, optional reason. Do not write fake Status, Progress, Last step, or Next step metadata.',
+    'For dailyBrief and createdCards, return empty strings or empty arrays for flexible fields that do not apply.',
+    'AI-created cards should be used only when an inline insight is not enough. Never duplicate a deterministic card.',
+    'Priority order: first cardInsights on deterministic cards, then dailyBrief if useful, then aiCards only if the idea does not fit an existing card.',
+    'Hard limits: max one dailyBrief, max six cardInsights, max two aiCards, one to two concise sentences per insight.',
   ].join('\n')
 }
 
@@ -139,16 +155,28 @@ function getJsonSchema() {
     schema: {
       type: 'object',
       additionalProperties: false,
-      required: ['dailyBrief', 'cardInsights', 'aiCards'],
+      required: ['dailyBrief', 'cardInsights', 'createdCards'],
       properties: {
         dailyBrief: {
           anyOf: [
             {
               type: 'object',
               additionalProperties: false,
-              required: ['text', 'priority'],
+              required: ['title', 'body', 'bullets', 'relatedCardIds', 'confidence', 'priority'],
               properties: {
-                text: { type: 'string', maxLength: 360 },
+                title: { type: 'string', maxLength: 80 },
+                body: { type: 'string', maxLength: 420 },
+                bullets: {
+                  type: 'array',
+                  maxItems: 3,
+                  items: { type: 'string', maxLength: 160 },
+                },
+                relatedCardIds: {
+                  type: 'array',
+                  maxItems: 4,
+                  items: { type: 'string', maxLength: 120 },
+                },
+                confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
                 priority: { type: 'string', enum: ['normal', 'high'] },
               },
             },
@@ -157,38 +185,45 @@ function getJsonSchema() {
         },
         cardInsights: {
           type: 'array',
-          maxItems: 5,
+          maxItems: 6,
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['targetCardId', 'insight', 'suggestedMove', 'reason', 'confidence'],
+            required: ['cardId', 'insight', 'suggestedMove', 'cleanupSuggestion', 'priorityHint', 'reason', 'confidence'],
             properties: {
-              targetCardId: { type: 'string', maxLength: 120 },
+              cardId: { type: 'string', maxLength: 120 },
               insight: { type: 'string', maxLength: 260 },
-              suggestedMove: { type: 'string', maxLength: 140 },
+              suggestedMove: { type: 'string', maxLength: 160 },
+              cleanupSuggestion: { type: 'string', maxLength: 180 },
+              priorityHint: { type: 'string', enum: ['low', 'medium', 'high'] },
               reason: { type: 'string', maxLength: 180 },
               confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
             },
           },
         },
-        aiCards: {
+        createdCards: {
           type: 'array',
           maxItems: 2,
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['id', 'type', 'title', 'subtitle', 'body', 'relatedCardIds', 'confidence'],
+            required: ['id', 'type', 'title', 'body', 'bullets', 'relatedCardIds', 'reason', 'confidence'],
             properties: {
               id: { type: 'string', maxLength: 80 },
-              type: { type: 'string', enum: ['plan', 'pattern', 'tradeoff', 'cleanup', 'ignore'] },
+              type: { type: 'string', enum: ['daily_brief', 'plan', 'pattern', 'tradeoff', 'cleanup', 'ignore', 'warning'] },
               title: { type: 'string', maxLength: 90 },
-              subtitle: { type: 'string', maxLength: 140 },
               body: { type: 'string', maxLength: 420 },
+              bullets: {
+                type: 'array',
+                maxItems: 4,
+                items: { type: 'string', maxLength: 180 },
+              },
               relatedCardIds: {
                 type: 'array',
                 maxItems: 4,
                 items: { type: 'string', maxLength: 120 },
               },
+              reason: { type: 'string', maxLength: 180 },
               confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
             },
           },
@@ -312,7 +347,7 @@ export async function generateNotificationInsights({ body = {} } = {}) {
       output: {
         dailyBrief: null,
         cardInsights: [],
-        aiCards: [],
+        createdCards: [],
       },
       message: process.env.OPENAI_API_KEY
         ? 'Notification AI insights are disabled by settings.'
@@ -337,4 +372,3 @@ export async function generateNotificationInsights({ body = {} } = {}) {
     message: 'Notification AI insights generated from compact deterministic context.',
   }
 }
-
