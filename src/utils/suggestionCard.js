@@ -165,5 +165,11 @@ export function normalizeSuggestionCard(card) {
     reason: card.reason ?? null,
     nextStep: card.nextStep ?? null,
     confidence: card.confidence ?? null,
+    aiInsight: card.aiInsight ?? null,
+    aiSuggestedMove: card.aiSuggestedMove ?? '',
+    aiCleanupSuggestion: card.aiCleanupSuggestion ?? '',
+    aiPriorityHint: card.aiPriorityHint ?? '',
+    aiReason: card.aiReason ?? '',
+    hasAiInsight: Boolean(card.hasAiInsight || card.aiInsight),
   }
 }

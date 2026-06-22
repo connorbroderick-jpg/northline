@@ -948,10 +948,34 @@ function formatBusyInterval(block) {
   }
 }
 
+function formatStableBlockBoundaryForId(value) {
+  const date = parseDate(value)
+
+  if (!date) {
+    return 'unknown'
+  }
+
+  return [
+    getDateKey(date),
+    String(date.getHours()).padStart(2, '0'),
+    String(date.getMinutes()).padStart(2, '0'),
+  ].join('-')
+}
+
+function getStableScheduleBlockId(prefix, index, start, end) {
+  return [
+    prefix,
+    index + 1,
+    formatStableBlockBoundaryForId(start),
+    formatStableBlockBoundaryForId(end),
+  ].join('-')
+}
+
 function computeOpenBlocks({ dayStart, dayEnd, busyBlocks, now, minMinutes }) {
   const openBlocks = []
   const mergedBusy = mergeBusyBlocks(busyBlocks)
   let cursor = new Date(Math.max(dayStart.getTime(), now.getTime()))
+  let cursorBoundary = new Date(dayStart)
 
   for (const busy of mergedBusy) {
     if (busy.start >= dayEnd) {
@@ -959,6 +983,7 @@ function computeOpenBlocks({ dayStart, dayEnd, busyBlocks, now, minMinutes }) {
     }
 
     if (busy.end <= cursor) {
+      cursorBoundary = new Date(Math.max(cursorBoundary.getTime(), busy.end.getTime()))
       continue
     }
 
@@ -966,11 +991,15 @@ function computeOpenBlocks({ dayStart, dayEnd, busyBlocks, now, minMinutes }) {
       const gapEnd = new Date(Math.min(busy.start.getTime(), dayEnd.getTime()))
       const durationMinutes = Math.floor((gapEnd.getTime() - cursor.getTime()) / 60000)
       if (durationMinutes >= minMinutes) {
-        openBlocks.push(normalizeBlock(cursor, gapEnd, openBlocks.length))
+        openBlocks.push(normalizeBlock(cursor, gapEnd, openBlocks.length, {
+          stableStart: cursorBoundary,
+          stableEnd: gapEnd,
+        }))
       }
     }
 
     cursor = new Date(Math.max(cursor.getTime(), busy.end.getTime()))
+    cursorBoundary = new Date(Math.max(cursorBoundary.getTime(), busy.end.getTime()))
 
     if (cursor >= dayEnd) {
       break
@@ -980,7 +1009,10 @@ function computeOpenBlocks({ dayStart, dayEnd, busyBlocks, now, minMinutes }) {
   if (dayEnd > cursor) {
     const durationMinutes = Math.floor((dayEnd.getTime() - cursor.getTime()) / 60000)
     if (durationMinutes >= minMinutes) {
-      openBlocks.push(normalizeBlock(cursor, dayEnd, openBlocks.length))
+      openBlocks.push(normalizeBlock(cursor, dayEnd, openBlocks.length, {
+        stableStart: cursorBoundary,
+        stableEnd: dayEnd,
+      }))
     }
   }
 
@@ -1020,11 +1052,16 @@ function rejectOverlappingBlocks(blocks, busyBlocks) {
   }
 }
 
-function normalizeBlock(start, end, index) {
+function normalizeBlock(start, end, index, options = {}) {
+  const stableStart = options.stableStart ?? start
+  const stableEnd = options.stableEnd ?? end
+
   return {
-    id: `schedule-block-${index + 1}-${start.getTime()}`,
+    id: getStableScheduleBlockId('schedule-block', index, stableStart, stableEnd),
     start: start.toISOString(),
     end: end.toISOString(),
+    stableStart: stableStart.toISOString(),
+    stableEnd: stableEnd.toISOString(),
     startLocal: formatScheduleTime(start),
     endLocal: formatScheduleTime(end),
     localRange: formatScheduleRange(start, end),
@@ -1199,10 +1236,24 @@ function splitBlocksAroundMeals(openBlocks, mealWindows, minMinutes) {
       now: start,
       minMinutes,
     })
-    split.push(...(pieces.length ? pieces : [block]))
+    split.push(...(pieces.length
+      ? pieces.map((piece) => ({
+          ...piece,
+          stableStart: piece.start === block.start ? block.stableStart ?? block.start : piece.stableStart ?? piece.start,
+          stableEnd: piece.stableEnd ?? piece.end,
+        }))
+      : [block]))
   }
 
-  return split.map((block, index) => ({ ...block, id: `meal-protected-${index + 1}-${block.start}` }))
+  return split.map((block, index) => ({
+    ...block,
+    id: getStableScheduleBlockId(
+      'meal-protected',
+      index,
+      block.stableStart ?? block.start,
+      block.stableEnd ?? block.end,
+    ),
+  }))
 }
 
 function itemTimingLabel(days) {

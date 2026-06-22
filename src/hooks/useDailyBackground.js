@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   fetchDailyBackground,
   fetchDailyBackgroundRefresh,
 } from '../utils/backendClient.js'
 
 const BACKGROUND_CACHE_STORAGE_KEY = 'northline-daily-background-cache-v1'
+const BACKGROUND_MANUAL_REFRESH_THROTTLE_MS = 1500
+const BACKGROUND_SUPPRESSED_REASON_LIMIT = 20
 
 export function getDailyBackgroundDateKey(date = new Date()) {
   const year = date.getFullYear()
@@ -134,6 +136,41 @@ function saveCachedBackground(background) {
   }
 }
 
+function hasValidDailyBackground(background, date = new Date()) {
+  const normalizedBackground = normalizeBackgroundResponse(background)
+
+  return Boolean(
+    normalizedBackground?.imageUrl &&
+      normalizedBackground.dateKey === getDailyBackgroundDateKey(date),
+  )
+}
+
+function getNextDailyBackgroundRefreshAt(date = new Date()) {
+  const nextRefreshDate = new Date(date)
+
+  nextRefreshDate.setHours(24, 0, 0, 0)
+
+  return nextRefreshDate.toISOString()
+}
+
+function writeBackgroundDiagnosticDom(diagnostic) {
+  if (typeof document === 'undefined' || !document.body) {
+    return
+  }
+
+  let output = document.querySelector('[data-background-diagnostic]')
+
+  if (!output) {
+    output = document.createElement('output')
+    output.hidden = true
+    output.setAttribute('aria-hidden', 'true')
+    output.setAttribute('data-background-diagnostic', '')
+    document.body.appendChild(output)
+  }
+
+  output.textContent = JSON.stringify(diagnostic)
+}
+
 export function useDailyBackground(options = {}) {
   const {
     enabled = true,
@@ -152,22 +189,149 @@ export function useDailyBackground(options = {}) {
     message: '',
   })
   const [requestError, setRequestError] = useState('')
+  const backgroundRef = useRef(background)
+  const enabledRef = useRef(enabled)
+  const onBackgroundChangeRef = useRef(onBackgroundChange)
+  const requestInFlightRef = useRef(false)
+  const pendingStartupRequestRef = useRef(null)
+  const lastManualRefreshAtRef = useRef(0)
+  const refreshCooldownUntilRef = useRef(refreshCooldownUntil)
+  const activeIntervalsRef = useRef(0)
+  const diagnosticRef = useRef({
+    requestCountSinceLoad: 0,
+    lastRequestAt: null,
+    lastRequestReason: null,
+    inFlight: false,
+    pinnedWallpaperActive: !enabled,
+    dailyRefreshEnabled: enabled,
+    nextAllowedRefreshAt: enabled ? getNextDailyBackgroundRefreshAt() : null,
+    suppressedRequestCount: 0,
+    suppressedReasons: [],
+    activeIntervals: 0,
+  })
   const refreshCooldownUntilDate = new Date(refreshCooldownUntil)
   const refreshCooldownSeconds =
     refreshCooldownUntil && !Number.isNaN(refreshCooldownUntilDate.getTime())
       ? Math.max(0, Math.ceil((refreshCooldownUntilDate.getTime() - cooldownTick) / 1000))
       : 0
 
+  const publishDiagnostic = useCallback((updates = {}) => {
+    const nextDiagnostic = {
+      ...diagnosticRef.current,
+      ...updates,
+      inFlight: requestInFlightRef.current,
+      pinnedWallpaperActive: !enabledRef.current,
+      dailyRefreshEnabled: enabledRef.current,
+      nextAllowedRefreshAt:
+        refreshCooldownUntilRef.current ||
+        (enabledRef.current ? getNextDailyBackgroundRefreshAt() : null),
+      activeIntervals: activeIntervalsRef.current,
+    }
+
+    diagnosticRef.current = nextDiagnostic
+
+    if (typeof window !== 'undefined') {
+      const backgroundDiagnostic = {
+        ...nextDiagnostic,
+        suppressedReasons: [...nextDiagnostic.suppressedReasons],
+      }
+
+      window.__NORTHLINE_BACKGROUND_DIAGNOSTIC__ = backgroundDiagnostic
+      writeBackgroundDiagnosticDom(backgroundDiagnostic)
+    }
+  }, [])
+
+  const suppressRequest = useCallback((reason) => {
+    const reasons = [
+      ...diagnosticRef.current.suppressedReasons,
+      String(reason || 'suppressed'),
+    ].slice(-BACKGROUND_SUPPRESSED_REASON_LIMIT)
+
+    publishDiagnostic({
+      suppressedRequestCount: diagnosticRef.current.suppressedRequestCount + 1,
+      suppressedReasons: reasons,
+    })
+  }, [publishDiagnostic])
+
+  const beginBackgroundRequest = useCallback((reason) => {
+    if (requestInFlightRef.current) {
+      suppressRequest(`${reason}: request already in flight`)
+      return false
+    }
+
+    requestInFlightRef.current = true
+    publishDiagnostic({
+      requestCountSinceLoad: diagnosticRef.current.requestCountSinceLoad + 1,
+      lastRequestAt: new Date().toISOString(),
+      lastRequestReason: reason,
+    })
+
+    return true
+  }, [publishDiagnostic, suppressRequest])
+
+  const finishBackgroundRequest = useCallback(() => {
+    requestInFlightRef.current = false
+    publishDiagnostic()
+  }, [publishDiagnostic])
+
+  useEffect(() => {
+    backgroundRef.current = background
+    publishDiagnostic()
+  }, [background, publishDiagnostic])
+
+  useEffect(() => {
+    enabledRef.current = enabled
+    publishDiagnostic()
+  }, [enabled, publishDiagnostic])
+
+  useEffect(() => {
+    onBackgroundChangeRef.current = onBackgroundChange
+  }, [onBackgroundChange])
+
+  useEffect(() => {
+    refreshCooldownUntilRef.current = refreshCooldownUntil
+    publishDiagnostic()
+  }, [publishDiagnostic, refreshCooldownUntil])
+
   useEffect(() => {
     if (!enabled) {
+      setIsLoading(false)
+      suppressRequest('startup skipped: pinned wallpaper active')
+      return undefined
+    }
+
+    if (hasValidDailyBackground(backgroundRef.current)) {
+      setIsLoading(false)
+      suppressRequest('startup skipped: valid current background loaded')
       return undefined
     }
 
     let isCancelled = false
 
     const loadBackground = async () => {
+      let requestPromise = pendingStartupRequestRef.current
+      let ownsRequest = false
+
+      if (!requestPromise) {
+        if (!beginBackgroundRequest('startup missing or invalid background')) {
+          setIsLoading(false)
+          return
+        }
+
+        requestPromise = fetchDailyBackground()
+        pendingStartupRequestRef.current = requestPromise
+        ownsRequest = true
+      } else {
+        suppressRequest('startup reused: request already in flight')
+      }
+
+      if (!requestPromise) {
+        setIsLoading(false)
+        return
+      }
+
       try {
-        const nextBackground = normalizeBackgroundResponse(await fetchDailyBackground())
+        const nextBackground = normalizeBackgroundResponse(await requestPromise)
 
         if (isCancelled) {
           return
@@ -177,7 +341,7 @@ export function useDailyBackground(options = {}) {
           setBackground(nextBackground)
           saveCachedBackground(nextBackground)
           setRequestError('')
-          onBackgroundChange?.(nextBackground)
+          onBackgroundChangeRef.current?.(nextBackground)
         } else {
           setRequestError('Daily background response was malformed.')
         }
@@ -193,6 +357,10 @@ export function useDailyBackground(options = {}) {
         if (!isCancelled) {
           setIsLoading(false)
         }
+        if (ownsRequest && pendingStartupRequestRef.current === requestPromise) {
+          pendingStartupRequestRef.current = null
+          finishBackgroundRequest()
+        }
       }
     }
 
@@ -201,19 +369,27 @@ export function useDailyBackground(options = {}) {
     return () => {
       isCancelled = true
     }
-  }, [enabled, onBackgroundChange])
+  }, [beginBackgroundRequest, enabled, finishBackgroundRequest, suppressRequest])
 
   useEffect(() => {
-    if (!refreshCooldownUntil || refreshCooldownSeconds <= 0) {
+    if (!refreshCooldownUntil) {
       return undefined
     }
+
+    setCooldownTick(Date.now())
+    activeIntervalsRef.current += 1
+    publishDiagnostic()
 
     const intervalId = window.setInterval(() => {
       setCooldownTick(Date.now())
     }, 1000)
 
-    return () => window.clearInterval(intervalId)
-  }, [refreshCooldownSeconds, refreshCooldownUntil])
+    return () => {
+      window.clearInterval(intervalId)
+      activeIntervalsRef.current = Math.max(0, activeIntervalsRef.current - 1)
+      publishDiagnostic()
+    }
+  }, [publishDiagnostic, refreshCooldownUntil])
 
   useEffect(() => {
     if (!background?.imageUrl || background.provider !== 'pexels') {
@@ -248,19 +424,42 @@ export function useDailyBackground(options = {}) {
       image.onload = null
       image.onerror = null
     }
-  }, [background])
+  }, [background?.imageUrl, background?.provider])
 
   const refreshBackground = async () => {
     if (!enabled) {
       setRefreshMessage('')
       setRefreshError('Pinned wallpaper is active. Unpin to resume daily refresh.')
+      suppressRequest('manual refresh skipped: pinned wallpaper active')
+      return null
+    }
+
+    if (requestInFlightRef.current) {
+      suppressRequest('manual refresh skipped: request already in flight')
+      return null
+    }
+
+    const manualRefreshRequestedAt = Date.now()
+
+    if (
+      lastManualRefreshAtRef.current &&
+      manualRefreshRequestedAt - lastManualRefreshAtRef.current <
+        BACKGROUND_MANUAL_REFRESH_THROTTLE_MS
+    ) {
+      suppressRequest('manual refresh skipped: throttled')
       return null
     }
 
     if (isRefreshing || refreshCooldownSeconds > 0) {
-      return
+      suppressRequest('manual refresh skipped: cooldown active')
+      return null
     }
 
+    if (!beginBackgroundRequest('manual refresh')) {
+      return null
+    }
+
+    lastManualRefreshAtRef.current = manualRefreshRequestedAt
     setIsRefreshing(true)
     setRefreshMessage('')
     setRefreshError('')
@@ -283,7 +482,7 @@ export function useDailyBackground(options = {}) {
         saveCachedBackground(nextBackground)
         setRefreshMessage('Background refreshed.')
         setRequestError('')
-        onBackgroundChange?.(nextBackground)
+        onBackgroundChangeRef.current?.(nextBackground)
         return nextBackground
       }
 
@@ -303,6 +502,7 @@ export function useDailyBackground(options = {}) {
       return null
     } finally {
       setIsRefreshing(false)
+      finishBackgroundRequest()
     }
   }
 

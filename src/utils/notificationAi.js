@@ -869,6 +869,7 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
       aiCleanupSuggestion: insight.cleanupSuggestion || '',
       aiPriorityHint: insight.priorityHint || '',
       aiReason: insight.reason || '',
+      hasAiInsight: true,
       aiInsight: {
         ...insight,
         freshnessLabel,

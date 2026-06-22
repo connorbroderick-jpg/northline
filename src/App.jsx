@@ -332,6 +332,98 @@ function buildDevInlineInsightFixture(cards = [], enabled = false) {
   }
 }
 
+function getInlineAiInsightTextForDiagnostic(card = {}) {
+  const objectInsight = card.aiInsight && typeof card.aiInsight === 'object'
+    ? card.aiInsight
+    : {}
+  const values = [
+    typeof card.aiInsight === 'string' ? card.aiInsight : '',
+    objectInsight.insight,
+    card.aiSuggestedMove || objectInsight.suggestedMove,
+    card.aiCleanupSuggestion || objectInsight.cleanupSuggestion,
+    card.aiReason || objectInsight.reason,
+    card.aiPriorityHint || objectInsight.priorityHint,
+  ]
+
+  return values
+    .map((value) => String(value ?? '').replace(/\s+/g, ' ').trim())
+    .find(Boolean) ?? ''
+}
+
+function hasInlineAiInsightFields(card = {}) {
+  return Boolean(
+    card.hasAiInsight ||
+      card.aiInsight ||
+      card.aiSuggestedMove ||
+      card.aiCleanupSuggestion ||
+      card.aiPriorityHint ||
+      card.aiReason
+  )
+}
+
+function getDomVerifiedAiInlineDisplayDiagnostic(diagnostic = {}) {
+  if (typeof document === 'undefined' || !document.body) {
+    return {
+      ...diagnostic,
+      devFixtureDomTextFound: false,
+      devFixtureDiamondFound: false,
+      devFixtureRendered: false,
+    }
+  }
+
+  const bodyText = document.body.innerText || ''
+  const targetIds = new Set((diagnostic.devFixtureTargetIds ?? []).map((id) => String(id)))
+  const mountedInlineBlocks = Array.from(document.querySelectorAll('[data-ai-inline-insight-card-id]'))
+  const fixtureBlocks = mountedInlineBlocks.filter((element) => {
+    const cardId = String(element.getAttribute('data-ai-inline-insight-card-id') ?? '')
+    const insightText = String(element.getAttribute('data-ai-inline-insight-text') ?? '')
+    return targetIds.has(cardId) || insightText.includes('DEV TEST') || element.textContent?.includes('DEV TEST')
+  })
+  const domTextFound = bodyText.includes('DEV TEST')
+  const diamondFound = bodyText.includes('\u25C6')
+
+  return {
+    ...diagnostic,
+    devFixturePassedToRenderer: Math.max(
+      Number(diagnostic.devFixturePassedToRenderer) || 0,
+      fixtureBlocks.length,
+    ),
+    devFixtureDomTextFound: domTextFound,
+    devFixtureDiamondFound: diamondFound,
+    devFixtureRendered: Boolean(diagnostic.devFixtureApplied && domTextFound && diamondFound && fixtureBlocks.length),
+    todayScheduleInsightRendered: Boolean(
+      diagnostic.todayScheduleCardId &&
+        mountedInlineBlocks.some((element) =>
+          String(element.getAttribute('data-ai-inline-insight-card-id') ?? '') === String(diagnostic.todayScheduleCardId),
+        ),
+    ),
+    lookAheadInsightRendered: Boolean(
+      diagnostic.lookAheadCardId &&
+        mountedInlineBlocks.some((element) =>
+          String(element.getAttribute('data-ai-inline-insight-card-id') ?? '') === String(diagnostic.lookAheadCardId),
+        ),
+    ),
+  }
+}
+
+function writeHiddenDiagnosticDom(attributeName, diagnostic = {}) {
+  if (!import.meta.env?.DEV || typeof document === 'undefined' || !document.body) {
+    return
+  }
+
+  let output = document.querySelector(`[${attributeName}]`)
+
+  if (!output) {
+    output = document.createElement('output')
+    output.hidden = true
+    output.setAttribute('aria-hidden', 'true')
+    output.setAttribute(attributeName, '')
+    document.body.appendChild(output)
+  }
+
+  output.textContent = JSON.stringify(diagnostic)
+}
+
 function getAiCreatedCardSuppressionResult(output, deterministicCards = []) {
   const aiCards = Array.isArray(output?.aiCards) ? output.aiCards : []
   const inlineTargetIds = new Set(
@@ -361,6 +453,15 @@ function getAiCreatedCardSuppressionResult(output, deterministicCards = []) {
   )
   const kept = []
   const suppressed = []
+
+  if (output?.dailyBrief && deterministicContext.hasTodaySchedule) {
+    suppressed.push({
+      id: 'dailyBrief',
+      title: output.dailyBrief.title || 'Daily brief',
+      type: 'daily_brief',
+      reason: 'Daily guidance belongs on Today Schedule when a Today Schedule card exists.',
+    })
+  }
 
   for (const card of aiCards) {
     const type = normalizeCardKindForAiInline(card.type)
@@ -423,7 +524,13 @@ function getAiCreatedCardSuppressionResult(output, deterministicCards = []) {
   }
 
   return {
-    output: output ? { ...output, aiCards: kept } : output,
+    output: output
+      ? {
+          ...output,
+          dailyBrief: deterministicContext.hasTodaySchedule ? null : output.dailyBrief,
+          aiCards: kept,
+        }
+      : output,
     suppressed,
   }
 }
@@ -2644,16 +2751,17 @@ function App() {
   )
   const isPinnedWallpaperActive =
     backgroundPreferences.wallpaperMode === 'pinned' && Boolean(pinnedWallpaper)
+  const handleDailyBackgroundChange = useCallback((nextBackground) => {
+    setBackgroundPreferences((currentPreferences) =>
+      normalizeBackgroundPreferences({
+        ...currentPreferences,
+        lastDailyRefreshDate: nextBackground?.dateKey || getDailyBackgroundDateKey(),
+      }),
+    )
+  }, [])
   const dailyBackgroundState = useDailyBackground({
     enabled: !isPinnedWallpaperActive,
-    onBackgroundChange: (nextBackground) => {
-      setBackgroundPreferences((currentPreferences) =>
-        normalizeBackgroundPreferences({
-          ...currentPreferences,
-          lastDailyRefreshDate: nextBackground?.dateKey || getDailyBackgroundDateKey(),
-        }),
-      )
-    },
+    onBackgroundChange: handleDailyBackgroundChange,
   })
   const dailyBackground = dailyBackgroundState.background
   const currentBackground =
@@ -5004,23 +5112,27 @@ function App() {
   const aiInlineDisplayDiagnostic = useMemo(() => {
     const deterministicCardIds = allTabSuggestions.map((card) => String(card.id ?? '')).filter(Boolean)
     const deterministicIdSet = new Set(deterministicCardIds)
+    const devFixtureTargetIdSet = new Set((aiInlineFixtureResult.targetIds ?? []).map((id) => String(id)))
     const receivedTargetIds = normalizedAiOutput.cardInsights
       .map((insight) => String(insight.targetCardId ?? insight.cardId ?? ''))
       .filter(Boolean)
     const effectiveTargetIds = renderableAiOutput.cardInsights
       .map((insight) => String(insight.targetCardId ?? insight.cardId ?? ''))
       .filter(Boolean)
-    const renderedInsightCards = aiEnhancedSourceCards
-      .filter((card) =>
-        card.aiInsight ||
-        card.aiSuggestedMove ||
-        card.aiCleanupSuggestion ||
-        card.aiPriorityHint ||
-        card.aiReason,
-      )
+    const cardsWithInlineAiFields = aiEnhancedSourceCards.filter(hasInlineAiInsightFields)
+    const cardsPassedToRendererWithInlineAiFields = visibleSuggestions.filter(hasInlineAiInsightFields)
+    const devFixtureCardsWithFields = cardsWithInlineAiFields
+      .filter((card) => devFixtureTargetIdSet.has(String(card.id ?? '')))
+      .length
+    const devFixturePassedToRenderer = cardsPassedToRendererWithInlineAiFields
+      .filter((card) => devFixtureTargetIdSet.has(String(card.id ?? '')))
+      .length
+    const renderedInsightCards = cardsPassedToRendererWithInlineAiFields
       .map((card) => ({
         id: card.id,
         title: card.title,
+        aiInsight: getInlineAiInsightTextForDiagnostic(card),
+        hasAiInsight: Boolean(card.hasAiInsight || card.aiInsight),
       }))
     const renderedIdSet = new Set(renderedInsightCards.map((card) => String(card.id)))
     const unmatchedReceivedTargetIds = receivedTargetIds.filter((id) => !deterministicIdSet.has(id))
@@ -5042,11 +5154,11 @@ function App() {
       deterministicCardIds,
       devFixtureApplied: Boolean(aiInlineFixtureResult.enabled),
       devFixtureTargetIds: aiInlineFixtureResult.targetIds ?? [],
-      devFixtureRendered: Boolean(
-        aiInlineFixtureResult.enabled &&
-          aiInlineFixtureResult.targetIds?.length &&
-          aiInlineFixtureResult.targetIds.every((id) => renderedIdSet.has(String(id))),
-      ),
+      devFixtureCardsWithFields,
+      devFixturePassedToRenderer,
+      devFixtureDomTextFound: false,
+      devFixtureDiamondFound: false,
+      devFixtureRendered: false,
       aiCardInsightsReceived: normalizedAiOutput.cardInsights.length,
       aiCardInsightTargetIds: receivedTargetIds,
       aiCardInsightsMatched: receivedTargetIds.filter((id) => deterministicIdSet.has(id)).length,
@@ -5080,6 +5192,7 @@ function App() {
     allTabSuggestions,
     normalizedAiOutput,
     renderableAiOutput.cardInsights,
+    visibleSuggestions,
   ])
   const whoopTrustDiagnostic = useMemo(() => {
     const renderedWhoopCards = whoopSuggestions.map((card) => ({
@@ -5362,6 +5475,34 @@ function App() {
       return
     }
 
+    const domVerifiedAiInlineDisplayDiagnostic =
+      getDomVerifiedAiInlineDisplayDiagnostic(aiInlineDisplayDiagnostic)
+    const domVerifiedAiIntegrationDiagnostic = {
+      ...aiIntegrationDiagnostic,
+      rendering: {
+        ...aiIntegrationDiagnostic.rendering,
+        inlineDisplay: domVerifiedAiInlineDisplayDiagnostic,
+      },
+    }
+    const aiRefreshDiagnostic = {
+      aiModelCalled: Boolean(aiRefreshTraceDiagnostic.aiModelCalled),
+      aiOutputReused: Boolean(aiLifecycleTraceDiagnostic.aiOutputReused),
+      previousSemanticHash: aiSemanticRefreshDiagnostic.previousSemanticHash || null,
+      currentSemanticHash: aiSemanticRefreshDiagnostic.currentSemanticHash || semanticHash,
+      semanticHashChanged: Boolean(aiSemanticRefreshDiagnostic.hashChanged),
+      aiRefreshTriggered: Boolean(aiSemanticRefreshDiagnostic.aiRefreshTriggered),
+      aiRefreshReason: aiSemanticRefreshDiagnostic.aiRefreshReason || null,
+      whyAiDidNotRefresh: aiSemanticRefreshDiagnostic.whyAiDidNotRefresh || null,
+      lastModelCallAt: aiRefreshTraceDiagnostic.aiModelCalled
+        ? aiRefreshTraceDiagnostic.lastAiRefreshAt || aiLifecycleTraceDiagnostic.aiGeneratedAt || null
+        : null,
+      lastUiMergeAt:
+        aiRenderDiagnostic.cardInsightsRendered ||
+        aiRenderDiagnostic.aiCardsRendered ||
+        aiRenderDiagnostic.dailyBriefRendered
+          ? aiLifecycleTraceDiagnostic.storedAt || aiLifecycleTraceDiagnostic.aiGeneratedAt || null
+          : null,
+    }
     const diagnosticKey = stableStringify({
       semanticHash: aiIntegrationDiagnostic.aiInput.semanticHash,
       totalCards: aiIntegrationDiagnostic.performance.totalCardsRendered,
@@ -5369,7 +5510,7 @@ function App() {
       output: aiIntegrationDiagnostic.aiOutput,
       render: aiIntegrationDiagnostic.aiRender,
       refinement: aiRefinementDiagnostic,
-      inlineDisplay: aiInlineDisplayDiagnostic,
+      inlineDisplay: domVerifiedAiInlineDisplayDiagnostic,
       debug: aiIntegrationDebugDiagnostic,
       whoop: aiIntegrationDiagnostic.whoop,
       refreshReason: aiIntegrationDiagnostic.refresh.lastRefreshReason,
@@ -5384,21 +5525,24 @@ function App() {
     window.__NORTHLINE_AI_REFRESH_TRACE_DIAGNOSTIC__ = aiRefreshTraceDiagnostic
     window.__NORTHLINE_AI_LIFECYCLE_TRACE_DIAGNOSTIC__ = aiLifecycleTraceDiagnostic
     window.__NORTHLINE_AI_SEMANTIC_REFRESH_DIAGNOSTIC__ = aiSemanticRefreshDiagnostic
+    window.__NORTHLINE_AI_REFRESH_DIAGNOSTIC__ = aiRefreshDiagnostic
     window.__NORTHLINE_MANDATORY_AI_TARGET_DIAGNOSTIC__ = mandatoryAiTargetDiagnostic
     window.__NORTHLINE_AI_ENRICHMENT_DIAGNOSTIC__ = aiEnrichmentDiagnostic
     window.__NORTHLINE_AI_ENRICHMENT_MARKER_DIAGNOSTIC__ = aiEnrichmentMarkerDiagnostic
     window.__NORTHLINE_AI_DIAMOND_MARKER_DIAGNOSTIC__ = aiEnrichmentMarkerDiagnostic
-    window.__NORTHLINE_AI_INLINE_DISPLAY_DIAGNOSTIC__ = aiInlineDisplayDiagnostic
+    window.__NORTHLINE_AI_INLINE_DISPLAY_DIAGNOSTIC__ = domVerifiedAiInlineDisplayDiagnostic
+    writeHiddenDiagnosticDom('data-ai-inline-display-diagnostic', domVerifiedAiInlineDisplayDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-refresh-diagnostic', aiRefreshDiagnostic)
     window.__NORTHLINE_AI_REFINEMENT_DIAGNOSTIC__ = aiRefinementDiagnostic
     window.__NORTHLINE_AI_INTEGRATION_DEBUG_DIAGNOSTIC__ = aiIntegrationDebugDiagnostic
     window.__NORTHLINE_CARD_HISTORY_DIAGNOSTIC__ = cardHistoryDiagnostic
     window.__NORTHLINE_WHOOP_TRUST_DIAGNOSTIC__ = whoopTrustDiagnostic
-    window.__NORTHLINE_AI_INTEGRATION_DIAGNOSTIC__ = aiIntegrationDiagnostic
+    window.__NORTHLINE_AI_INTEGRATION_DIAGNOSTIC__ = domVerifiedAiIntegrationDiagnostic
     window.__NORTHLINE_FINAL_AI_WHOOP_DIAGNOSTIC__ = {
       whoop: whoopTrustDiagnostic,
-      ai: aiIntegrationDiagnostic,
+      ai: domVerifiedAiIntegrationDiagnostic,
       aiRefinement: aiRefinementDiagnostic,
-      aiInlineDisplay: aiInlineDisplayDiagnostic,
+      aiInlineDisplay: domVerifiedAiInlineDisplayDiagnostic,
       aiDebug: aiIntegrationDebugDiagnostic,
     }
 
@@ -5407,7 +5551,7 @@ function App() {
     }
 
     lastAiIntegrationDiagnosticKey = diagnosticKey
-    console.debug('Northline AI Integration Diagnostic', aiIntegrationDiagnostic)
+    console.debug('Northline AI Integration Diagnostic', domVerifiedAiIntegrationDiagnostic)
   }, [
     aiCacheDiagnostic,
     aiInputDiagnostic,
@@ -5426,6 +5570,7 @@ function App() {
     cardHistoryDiagnostic,
     refreshDiagnostic,
     renderPerformanceDiagnostic,
+    semanticHash,
     whoopTrustDiagnostic,
   ])
 

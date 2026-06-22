@@ -6014,6 +6014,8 @@ function SuggestionCard({
       {inlineAiInsight ? (
         <div
           className="mt-2.5 ml-14 rounded-[16px] border border-emerald-100/12 bg-emerald-100/7 px-3 py-2 text-[12px] leading-5 text-[color:var(--text-muted)]"
+          data-ai-inline-insight-card-id={suggestion.id}
+          data-ai-inline-insight-text={inlineAiInsight.insight || inlineAiInsight.primaryText}
           data-no-card-toggle
         >
           <div className="flex items-start gap-2">
@@ -6022,6 +6024,9 @@ function SuggestionCard({
               strokeWidth: 1.8,
             })}
             <div className="min-w-0">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-emerald-100/80">
+                {AI_REVIEWED_TAG}
+              </p>
               <p className="font-medium text-[color:var(--text-primary)]">
                 {inlineAiInsight.primaryText}
               </p>
