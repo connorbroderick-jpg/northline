@@ -3780,6 +3780,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       }, now),
       sourcePayload: {
         scheduleKind: 'today',
+        scheduleContext,
         todayScheduleSummary: {
           eventCount: timedEventsToday.length,
           usableBlockCount: todaySchedule.openBlocks.length,

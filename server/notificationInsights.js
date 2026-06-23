@@ -1,7 +1,7 @@
 const DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_MODEL = 'gpt-5-mini'
 const DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_REASONING_LEVEL = 'low'
-const NOTIFICATION_INSIGHTS_PROMPT_VERSION = 'notification-insights-v1'
-const MAX_OUTPUT_TOKENS = 1800
+const NOTIFICATION_INSIGHTS_PROMPT_VERSION = 'notification-insights-v3-native-enhancements'
+const MAX_OUTPUT_TOKENS = 1500
 const MAX_OPENAI_ERROR_MESSAGE_LENGTH = 220
 
 function truncateText(value, maxLength = 240) {
@@ -130,22 +130,38 @@ function getInstructions() {
     'Respect healthContext.status: if WHOOP is stale or reauthRequired, say that it is stale only if relevant and do not treat recovery, strain, sleep, or workout status as current.',
     'Focus on tradeoffs, stuck items, next moves, what to ignore, waiting cleanup, exam-topic strategy, schedule-aware prioritization, and risk/conflict detection.',
     'Avoid repeating facts already obvious from the target card. Prefer no insight over filler.',
-    'Primary goal: enrich existing deterministic cards with cardInsights. Use aiCards only when the idea cannot fit a target card.',
-    'Prefer 3-5 useful cardInsights and 0-1 aiCards over creating multiple standalone cards.',
-    'For vague projects, propose the smallest concrete next move and a realistic time box. Example: "Spend 20 minutes defining and completing the smallest Fitness Tracker task, not trying to finish all 4 hours."',
-    'For passed-but-incomplete exams or quizzes, recommend marking complete or updating status so they stop appearing as active study items.',
+    'Every inline insight must answer at least one practical question: what should happen first, what should be deferred, whether it is urgent or noise, or the next concrete decision.',
+    'Primary goal: enrich native deterministic card fields and rows. Do not create a separate AI annotation area when a native card field can hold the value.',
+    'Use nativeSlot and nativeText to identify the native card part being improved. Use scheduleBlockPlans for Today Schedule workBlocks and lookAheadDayPlans for Look Ahead day rows.',
+    'Allowed nativeSlot values: subtitleAddOn, nativeNextAction, nativeTimingHint, nativeCleanupHint, scheduleBlockPlan, lookAheadDayPlan, eventFitLabel, weatherImpactLabel, whoopPlanningLabel, fallbackSuggestion.',
+    'Use fallbackSuggestion only when the target card has no suitable native field. If the card is Today Schedule, Focus Block, Look Ahead, Topic, Exam, Project, Assignment/Admin/Task, Waiting, Brown Event, WHOOP, or Weather, it has a native slot.',
+    'Primary goal is not a visible AI paragraph. The UI shows a small header marker; the useful text must live in native rows/subtitles/next-action/timing/cleanup labels.',
+    'Use createdCards only for rare pattern, cleanup, warning, or tradeoff insights that no card owns.',
+    'Usually return 2-4 useful cardInsights. Return 5 only when inlineInsightPolicy.maxInlineInsights is 5 and the day is unusually busy or high-pressure.',
+    'Do not enrich every possible card. If Today Schedule already captures the plan, do not repeat it on Focus Block, Project, or Topic.',
+    'insight must summarize why the native enhancement exists. nativeText is the user-visible replacement/add-on text, normally under 120 characters. suggestedMove is optional and must be one short distinct action, normally under 100 characters.',
+    'cleanupSuggestion is only for stale/noisy cards. reason is internal/debug context only, so keep it short and do not rely on it for user value.',
+    'For vague projects, propose the smallest concrete next move. Example: "The long block fits numpy work; pick one concrete exercise before starting."',
+    'For passed-but-incomplete exams or quizzes, use softer status language such as "update the status if it is actually done."',
     'For stale waiting items, use the waiting age when present and recommend archive, close, or setting a real follow-up date.',
     'For Look Ahead, summarize week-level tradeoffs, clusters, or conflicts. Do not repeat the event/deadline list.',
     'Mandatory targets: if AIInsightInput.mandatoryInsightTargets includes today_schedule or lookahead_schedule, cardInsights must include those cardId values. Make them specific and grounded; do not write "Review your schedule" or generic productivity advice.',
+    'Today Schedule: prefer scheduleBlockPlans. parentBlockId must be one of AIInsightInput.todaySchedule.workBlocks[].id. label must name actual source-backed work, for example "Topic 1 review -> Continue numpy", not a generic block type.',
+    'Focus Block: use nativeSlot nativeNextAction and nativeText with the concrete selected item, for example "Topic 1 review -> Continue numpy" or "Continue numpy".',
+    'Look Ahead: prefer lookAheadDayPlans. date must match AIInsightInput.lookAhead.days[].date. label should improve that day row using known items, for example "Python + Topic 1 cleanup" or "BB shift - only small admin".',
+    'Topic and waiting insights must be concrete: for topics set nativeNextAction; for waiting items set nativeCleanupHint with archive, date the follow-up, or stop tracking casually.',
+    'Exam cards should improve topic readiness guidance or nativeNextAction. Project cards should improve nativeNextAction. Assignment/Admin/Task cards should improve nativeTimingHint or nativeNextAction.',
+    'Brown Event cards should use eventFitLabel. Weather cards should use weatherImpactLabel with practical impact only. WHOOP cards should use whoopPlanningLabel and must not claim a workout happened unless healthContext says workoutToday is true and WHOOP is live.',
+    'Avoid generic labels: "deep work block", "focused progress", "choose one focused task", "use your time efficiently", "protect the block", "review your schedule", "review suggestion", "waiting on reply", "stay productive", and motivational filler.',
+    'Use actual source-backed items: named topics, projects, assignments, Todoist tasks, waiting cleanup, admin items, Brown events, known day labels, and known weather/WHOOP facts.',
     'If Today Schedule exists or mandatoryInsightTargets includes today_schedule, set dailyBrief to null; attach daily guidance to the Today Schedule cardInsight instead.',
     'Daily brief is only allowed when there is no Today Schedule card to own day-level guidance.',
     'Do not write minute-by-minute plans unless the deterministic schedule explicitly calls for that level of detail. Prefer sequencing, tradeoffs, what not to do, and the smallest concrete next move.',
     'Do not duplicate the same sentence across title, body, insight, and bullets.',
-    'AI-created cards should be flexible prose: title, short body, optional bullets, optional reason. Do not write fake Status, Progress, Last step, or Next step metadata.',
-    'For dailyBrief and createdCards, return empty strings or empty arrays for flexible fields that do not apply.',
-    'AI-created cards should be used only when an inline insight is not enough. Never duplicate a deterministic card.',
-    'Priority order: first cardInsights on deterministic cards, then dailyBrief if useful, then aiCards only if the idea does not fit an existing card.',
-    'Hard limits: max one dailyBrief, max six cardInsights, max two aiCards, one to two concise sentences per insight.',
+    'Created cards must be rare. Never create daily brief, study plan, topic review, schedule plan, task reminder, or workout suggestion cards when deterministic cards own those ideas.',
+    'For dailyBrief and createdCards, return empty strings or empty arrays for flexible fields that do not apply. createdCards may be type pattern, cleanup, warning, or tradeoff only when no deterministic card owns the insight.',
+    'Priority order: Today Schedule if useful, Look Ahead if useful, one stale/overdue item, one exam/topic/project priority shift, then at most one standalone pattern/cleanup/warning/tradeoff.',
+    'Hard limits: max one dailyBrief, max five cardInsights, max one createdCard. Use fewer when fewer are useful.',
   ].join('\n')
 }
 
@@ -186,45 +202,109 @@ function getJsonSchema() {
         },
         cardInsights: {
           type: 'array',
-          maxItems: 6,
+          maxItems: 5,
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['cardId', 'insight', 'suggestedMove', 'cleanupSuggestion', 'priorityHint', 'reason', 'confidence'],
+            required: [
+              'cardId',
+              'insight',
+              'suggestedMove',
+              'cleanupSuggestion',
+              'nativeSlot',
+              'nativeText',
+              'scheduleBlockPlans',
+              'lookAheadDayPlans',
+              'priorityHint',
+              'reason',
+              'confidence',
+            ],
             properties: {
               cardId: { type: 'string', maxLength: 120 },
-              insight: { type: 'string', maxLength: 260 },
-              suggestedMove: { type: 'string', maxLength: 160 },
-              cleanupSuggestion: { type: 'string', maxLength: 180 },
+              insight: { type: 'string', maxLength: 160 },
+              suggestedMove: { type: 'string', maxLength: 85 },
+              cleanupSuggestion: { type: 'string', maxLength: 85 },
+              nativeSlot: {
+                type: 'string',
+                enum: [
+                  'subtitleAddOn',
+                  'nativeNextAction',
+                  'nativeTimingHint',
+                  'nativeCleanupHint',
+                  'scheduleBlockPlan',
+                  'lookAheadDayPlan',
+                  'eventFitLabel',
+                  'weatherImpactLabel',
+                  'whoopPlanningLabel',
+                  'fallbackSuggestion',
+                ],
+              },
+              nativeText: { type: 'string', maxLength: 120 },
+              scheduleBlockPlans: {
+                type: 'array',
+                maxItems: 4,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['parentBlockId', 'label', 'sourceCardIds'],
+                  properties: {
+                    parentBlockId: { type: 'string', maxLength: 140 },
+                    label: { type: 'string', maxLength: 95 },
+                    sourceCardIds: {
+                      type: 'array',
+                      maxItems: 4,
+                      items: { type: 'string', maxLength: 120 },
+                    },
+                  },
+                },
+              },
+              lookAheadDayPlans: {
+                type: 'array',
+                maxItems: 7,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['date', 'label', 'sourceCardIds'],
+                  properties: {
+                    date: { type: 'string', maxLength: 20 },
+                    label: { type: 'string', maxLength: 95 },
+                    sourceCardIds: {
+                      type: 'array',
+                      maxItems: 4,
+                      items: { type: 'string', maxLength: 120 },
+                    },
+                  },
+                },
+              },
               priorityHint: { type: 'string', enum: ['low', 'medium', 'high'] },
-              reason: { type: 'string', maxLength: 180 },
+              reason: { type: 'string', maxLength: 140 },
               confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
             },
           },
         },
         createdCards: {
           type: 'array',
-          maxItems: 2,
+          maxItems: 1,
           items: {
             type: 'object',
             additionalProperties: false,
             required: ['id', 'type', 'title', 'body', 'bullets', 'relatedCardIds', 'reason', 'confidence'],
             properties: {
               id: { type: 'string', maxLength: 80 },
-              type: { type: 'string', enum: ['daily_brief', 'plan', 'pattern', 'tradeoff', 'cleanup', 'ignore', 'warning'] },
+              type: { type: 'string', enum: ['pattern', 'tradeoff', 'cleanup', 'ignore', 'warning'] },
               title: { type: 'string', maxLength: 90 },
-              body: { type: 'string', maxLength: 420 },
+              body: { type: 'string', maxLength: 240 },
               bullets: {
                 type: 'array',
-                maxItems: 4,
-                items: { type: 'string', maxLength: 180 },
+                maxItems: 2,
+                items: { type: 'string', maxLength: 140 },
               },
               relatedCardIds: {
                 type: 'array',
                 maxItems: 4,
                 items: { type: 'string', maxLength: 120 },
               },
-              reason: { type: 'string', maxLength: 180 },
+              reason: { type: 'string', maxLength: 140 },
               confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
             },
           },
@@ -350,6 +430,11 @@ export async function generateNotificationInsights({ body = {} } = {}) {
         cardInsights: [],
         createdCards: [],
       },
+      diagnostic: {
+        endpointHandled: true,
+        modelCalled: false,
+        cacheReused: false,
+      },
       message: process.env.OPENAI_API_KEY
         ? 'Notification AI insights are disabled by settings.'
         : 'OPENAI_API_KEY is not configured, so no AI notification insights were generated.',
@@ -370,6 +455,11 @@ export async function generateNotificationInsights({ body = {} } = {}) {
     promptVersion: NOTIFICATION_INSIGHTS_PROMPT_VERSION,
     semanticHash: body.semanticHash ?? '',
     output,
+    diagnostic: {
+      endpointHandled: true,
+      modelCalled: true,
+      cacheReused: false,
+    },
     message: 'Notification AI insights generated from compact deterministic context.',
   }
 }

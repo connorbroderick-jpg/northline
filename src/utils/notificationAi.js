@@ -1,8 +1,9 @@
 const AI_INSIGHT_HISTORY_MAX_PATTERNS = 5
 const AI_INSIGHT_EXAM_TOPIC_LIMIT = 5
 const AI_INSIGHT_WEATHER_LIMIT = 3
-const AI_INSIGHT_CARD_LIMIT = 2
-const AI_INSIGHT_INLINE_LIMIT = 6
+const AI_INSIGHT_CARD_LIMIT = 1
+const AI_INSIGHT_INLINE_NORMAL_LIMIT = 4
+const AI_INSIGHT_INLINE_MAX_LIMIT = 5
 export const AI_AUTO_REFRESH_COOLDOWN_MS = 30 * 60 * 1000
 const VOLATILE_HASH_KEYS = new Set([
   'updatedAt',
@@ -23,6 +24,7 @@ const VOLATILE_HASH_KEYS = new Set([
   'aiCleanupSuggestion',
   'aiPriorityHint',
   'aiSuppressionSuggestion',
+  'aiEnhancements',
   'aiProcessed',
   'aiGenerated',
   'aiKind',
@@ -48,6 +50,39 @@ const VOLATILE_HASH_KEYS = new Set([
   'localTime',
   'inputPreview',
 ])
+const ACTIONABLE_AI_TEXT_PATTERN =
+  /\b(first|next|then|before|after|defer|ignore|archive|date|protect|pick|start|clear|finish|update|pause|choose|move|wait|follow|cleanup|tradeoff|risk|risky|old enough|best use|weak link|real block|not deep|noisy|noise)\b/i
+
+const AI_NATIVE_ENHANCEMENT_TYPES = [
+  'subtitleAddOn',
+  'nativeNextAction',
+  'nativeTimingHint',
+  'nativeCleanupHint',
+  'scheduleBlockPlan',
+  'lookAheadDayPlan',
+  'eventFitLabel',
+  'weatherImpactLabel',
+  'whoopPlanningLabel',
+  'fallbackSuggestion',
+]
+
+const GENERIC_AI_LABEL_PHRASES = [
+  'best use: focused progress',
+  'best use: deep work block',
+  'choose one focused task',
+  'deep work block',
+  'focused progress',
+  'focus on your tasks',
+  'protect the block',
+  'review suggestion',
+  'review the suggestion',
+  'review your schedule',
+  'small task or status update',
+  'stay productive',
+  'structured plan',
+  'use your time efficiently',
+  'waiting on reply',
+]
 
 const AI_CARD_TYPE_LABELS = {
   daily_brief: 'AI Brief',
@@ -71,6 +106,46 @@ function compactText(value, maxLength = 180) {
   }
 
   return `${text.slice(0, maxLength - 3).trimEnd()}...`
+}
+
+function compactPlanningText(value, maxLength = 180) {
+  const text = String(value ?? '')
+    .replace(/\b\d+\s*h(?:ours?)?\s+\d+\s*m(?:in(?:ute)?s?)?\s+left\b/gi, 'time remains')
+    .replace(/\b\d+\s*(?:min|mins|minute|minutes)\s+left\b/gi, 'time remains')
+    .replace(/\b\d+\s*(?:min|mins|minute|minutes)\s+usable\b/gi, 'usable block')
+    .replace(/\b\d+\s*(?:sec|secs|second|seconds)\s+left\b/gi, 'time remains')
+    .replace(/\b(?:updated|refreshed)\s+(?:just now|\d+\s+\w+\s+ago|at\s+\d{1,2}:\d{2}\s*(?:am|pm)?)\b/gi, '')
+    .replace(/\b(?:source|sources)\s+refreshed\s+[^.;|]+/gi, '')
+    .replace(/\s*[\u00b7|]\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  return compactText(text, maxLength)
+}
+
+function compactAiSentence(value, maxLength = 120) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+
+  if (!text || text.length <= maxLength) {
+    return text
+  }
+
+  const sentenceMatches = [...text.matchAll(/[.!?](?=\s|$)/g)]
+    .map((match) => match.index)
+    .filter((index) => index >= 70 && index < maxLength)
+  const sentenceEnd = sentenceMatches.length ? sentenceMatches[sentenceMatches.length - 1] : -1
+
+  if (sentenceEnd >= 0) {
+    return text.slice(0, sentenceEnd + 1).trim()
+  }
+
+  const cutAt = Math.max(60, text.lastIndexOf(' ', maxLength - 1))
+  const clipped = text
+    .slice(0, cutAt)
+    .replace(/[\s,;:\u2013\u2014-]+$/g, '')
+    .trim()
+
+  return clipped ? `${clipped}.` : text.slice(0, maxLength).trim()
 }
 
 function normalizeKey(value) {
@@ -144,6 +219,23 @@ export function stripVolatileFields(value) {
 
 export function createSemanticHash(input) {
   return createStableHash(stripVolatileFields(input))
+}
+
+export function collectVolatileFieldPaths(value, path = '') {
+  if (Array.isArray(value)) {
+    return value.flatMap((item, index) => collectVolatileFieldPaths(item, `${path}[${index}]`))
+  }
+
+  if (!isPlainObject(value)) {
+    return []
+  }
+
+  return Object.entries(value).flatMap(([key, nestedValue]) => {
+    const nextPath = path ? `${path}.${key}` : key
+    const ownPath = VOLATILE_HASH_KEYS.has(key) ? [nextPath] : []
+
+    return [...ownPath, ...collectVolatileFieldPaths(nestedValue, nextPath)]
+  })
 }
 
 export function createContentHash(value) {
@@ -279,25 +371,31 @@ function summarizeCard(card, section = getCardSection(card)) {
   const whyItems = getDetailItems(card, /^(why shown|why flagged|why)$/i)
   const estimateItems = getDetailItems(card, /^(estimate|estimated time|time)$/i)
   const priorityItems = getDetailItems(card, /^(priority|urgency)$/i)
+  const cardType = getCardType(card)
+  const scheduleLikeCard =
+    cardType === 'today_schedule' ||
+    cardType === 'focus_block' ||
+    cardType === 'lookahead_schedule' ||
+    Boolean(card?.sourcePayload?.scheduleCandidateBlock)
 
   return {
     id: String(card?.id ?? ''),
-    title: compactText(card?.title, 100),
-    type: getCardType(card) || compactText(card?.category, 40),
+    title: compactPlanningText(card?.title, 100),
+    type: cardType || compactPlanningText(card?.category, 40),
     section,
-    source: compactText(card?.source, 60),
-    sourceSummary: compactText(card?.summary || card?.short || card?.detail, 180),
-    status: compactText(statusItems[0] || card?.decisionLabel || card?.summary || card?.short, 140),
-    dueDate: card?.dueDate ?? null,
+    source: compactPlanningText(card?.source, 60),
+    sourceSummary: compactPlanningText(card?.summary || card?.short || card?.detail, 180),
+    status: compactPlanningText(statusItems[0] || card?.decisionLabel || card?.summary || card?.short, 140),
+    dueDate: scheduleLikeCard ? null : card?.dueDate ?? null,
     practicalDueDate: card?.sourcePayload?.practicalDueDate ?? card?.practicalDueDate ?? null,
     exactDueDateTime: card?.sourcePayload?.exactDueDateTime ?? card?.sourcePayload?.dueDateTime ?? null,
-    priority: compactText(priorityItems[0] || card?.priority || card?.sourcePayload?.priority, 60),
-    estimate: compactText(estimateItems[0] || card?.estimatedTime || card?.sourcePayload?.estimate, 80),
+    priority: compactPlanningText(priorityItems[0] || card?.priority || card?.sourcePayload?.priority, 60),
+    estimate: compactPlanningText(estimateItems[0] || card?.estimatedTime || card?.sourcePayload?.estimate, 80),
     urgency: Number.isFinite(Number(card?.urgency)) ? Number(card.urgency) : null,
-    nextAction: compactText(nextItems[0] || card?.recommendedAction || card?.actionLabel, 140),
-    reasonShown: compactText(whyItems[0] || card?.inclusionReason, 140),
+    nextAction: compactPlanningText(nextItems[0] || card?.recommendedAction || card?.actionLabel, 140),
+    reasonShown: compactPlanningText(whyItems[0] || card?.inclusionReason, 140),
     availableActions: Array.isArray(card?.actions)
-      ? card.actions.map((action) => compactText(action?.label || action?.title || action, 80)).filter(Boolean).slice(0, 4)
+      ? card.actions.map((action) => compactPlanningText(action?.label || action?.title || action, 80)).filter(Boolean).slice(0, 4)
       : [],
   }
 }
@@ -305,6 +403,7 @@ function summarizeCard(card, section = getCardSection(card)) {
 function isAiGeneratedOrEnrichedCard(card) {
   return Boolean(
     card?.sourcePayload?.aiGenerated ||
+      card?.aiEnhancements ||
       card?.aiInsight ||
       card?.aiSuggestedMove ||
       card?.aiCleanupSuggestion ||
@@ -315,6 +414,16 @@ function isAiGeneratedOrEnrichedCard(card) {
   )
 }
 
+function getScheduleContextFromCards(cards, preferredCard = null) {
+  if (preferredCard?.sourcePayload?.scheduleContext) {
+    return preferredCard.sourcePayload.scheduleContext
+  }
+
+  return (Array.isArray(cards) ? cards : [])
+    .map((card) => card?.sourcePayload?.scheduleContext)
+    .find((context) => context?.today || context?.lookahead) ?? {}
+}
+
 function getLookAheadSummary(cards) {
   const card = cards.find((candidate) => getCardType(candidate) === 'lookahead_schedule')
 
@@ -322,21 +431,45 @@ function getLookAheadSummary(cards) {
     return null
   }
 
-  const scheduleContext = card.sourcePayload?.scheduleContext ?? {}
+  const scheduleContext = getScheduleContextFromCards(cards, card)
   const days = Array.isArray(scheduleContext.lookahead?.days)
     ? scheduleContext.lookahead.days.slice(0, 7).map((day) => ({
         date: day.date ?? null,
         label: compactText(day.label || day.date, 40),
         workload: compactText(day.workloadLevel, 40),
         events: Array.isArray(day.calendarEvents) ? day.calendarEvents.length : 0,
-        assignments: Array.isArray(day.assignments) ? day.assignments.length : 0,
+        assignments: Array.isArray(day.assignmentsDue) ? day.assignmentsDue.length : Array.isArray(day.assignments) ? day.assignments.length : 0,
         exams: Array.isArray(day.exams) ? day.exams.length : 0,
+        items: [
+          ...(Array.isArray(day.calendarEvents) ? day.calendarEvents.map((event) => compactPlanningText(event.title, 70)) : []),
+          ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue.map((item) => compactPlanningText(item.title, 70)) : []),
+          ...(Array.isArray(day.assignments) ? day.assignments.map((item) => compactPlanningText(item.title, 70)) : []),
+          ...(Array.isArray(day.exams) ? day.exams.map((item) => compactPlanningText(item.title, 70)) : []),
+          ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines.map((item) => compactPlanningText(item.title, 70)) : []),
+          ...(Array.isArray(day.todoistTasks) ? day.todoistTasks.map((item) => compactPlanningText(item.title, 70)) : []),
+        ].filter(Boolean).slice(0, 5),
       }))
     : []
+  const today = scheduleContext.today
+    ? {
+        date: scheduleContext.today.date ?? null,
+        label: 'Today',
+        workload: compactText(scheduleContext.today.workloadLevel, 40),
+        events: Array.isArray(scheduleContext.today.fixedEvents) ? scheduleContext.today.fixedEvents.length : 0,
+        assignments: Array.isArray(scheduleContext.today.deadlines) ? scheduleContext.today.deadlines.length : 0,
+        exams: Array.isArray(scheduleContext.today.exams) ? scheduleContext.today.exams.length : 0,
+        items: [
+          ...(Array.isArray(scheduleContext.today.fixedEvents) ? scheduleContext.today.fixedEvents.map((event) => compactPlanningText(event.title, 70)) : []),
+          ...(Array.isArray(scheduleContext.today.deadlines) ? scheduleContext.today.deadlines.map((item) => compactPlanningText(item.title, 70)) : []),
+          ...(Array.isArray(scheduleContext.today.exams) ? scheduleContext.today.exams.map((item) => compactPlanningText(item.title, 70)) : []),
+          ...(Array.isArray(scheduleContext.today.todoistDueToday) ? scheduleContext.today.todoistDueToday.map((item) => compactPlanningText(item.title, 70)) : []),
+        ].filter(Boolean).slice(0, 5),
+      }
+    : null
 
   return {
     ...summarizeCard(card, 'Needs Review'),
-    days,
+    days: [today, ...days].filter(Boolean).slice(0, 7),
   }
 }
 
@@ -348,12 +481,36 @@ function getTodayScheduleSummary(cards) {
   }
 
   const scheduleSummary = card.sourcePayload?.todayScheduleSummary ?? {}
+  const scheduleContext = getScheduleContextFromCards(cards, card)
+  const today = scheduleContext.today ?? {}
+  const openBlocks = Array.isArray(today.openBlocks) ? today.openBlocks : []
 
   return {
     ...summarizeCard(card, 'Active'),
     eventCount: scheduleSummary.eventCount ?? null,
     usableBlockCount: scheduleSummary.usableBlockCount ?? null,
     workloadLevel: scheduleSummary.workloadLevel ?? null,
+    workBlocks: openBlocks.slice(0, 4).map((block) => ({
+      id: String(block.id ?? ''),
+      localRange: compactPlanningText(block.localRange, 80),
+      durationMinutes: Number.isFinite(Number(block.durationMinutes)) ? Number(block.durationMinutes) : null,
+      status: compactPlanningText(block.status, 30),
+      deterministicUse: compactPlanningText(block.recommendedUse, 80),
+      isBeforeSleepCutoff: block.isBeforeSleepCutoff !== false,
+      overlapsMeal: Boolean(block.overlapsMeal),
+    })).filter((block) => block.id || block.localRange),
+    events: Array.isArray(today.fixedEvents)
+      ? today.fixedEvents.slice(0, 4).map((event) => ({
+          title: compactPlanningText(event.title, 80),
+          localRange: compactPlanningText(event.localRange || [event.startLocal, event.endLocal].filter(Boolean).join('-'), 60),
+        }))
+      : [],
+    alsoToday: [
+      ...(Array.isArray(today.deadlines) ? today.deadlines.map((item) => compactPlanningText(`${item.title} ${item.timing ?? ''}`, 90)) : []),
+      ...(Array.isArray(today.exams) ? today.exams.map((item) => compactPlanningText(`${item.title} ${item.timing ?? ''}`, 90)) : []),
+      ...(Array.isArray(today.todoistDueToday) ? today.todoistDueToday.map((item) => compactPlanningText(`${item.title} ${item.timing ?? ''}`, 90)) : []),
+      ...(Array.isArray(today.mealWindows) ? today.mealWindows.map((meal) => compactPlanningText(`${meal.label}: ${meal.localRange}`, 90)) : []),
+    ].filter(Boolean).slice(0, 8),
   }
 }
 
@@ -366,12 +523,13 @@ function getFocusBlocks(cards) {
 
       return {
         id: String(card.id ?? ''),
-        title: compactText(card.title, 90),
-        start: block.start ?? card.dueDate ?? null,
+        title: compactPlanningText(card.title, 90),
+        parentBlockId: String(block.id ?? ''),
+        start: block.start ?? null,
         end: block.end ?? null,
-        durationMinutes: block.durationMinutes ?? null,
-        localRange: compactText(block.localRange, 80),
-        suggestedUse: compactText(card.sourcePayload?.scheduleFocusUse || block.suggestedUse || card.summary, 120),
+        durationMinutes: Number.isFinite(Number(block.durationMinutes)) ? Number(block.durationMinutes) : null,
+        localRange: compactPlanningText(block.localRange, 80),
+        suggestedUse: compactPlanningText(card.sourcePayload?.scheduleFocusUse || block.suggestedUse || card.summary, 120),
       }
     })
 }
@@ -389,7 +547,7 @@ function getWeatherImpacts(cards, weather) {
         ...(Array.isArray(card.sourcePayload?.impacts?.today) ? card.sourcePayload.impacts.today : []),
       ]),
   ]
-    .map((impact) => compactText(impact, 120))
+    .map((impact) => compactPlanningText(impact, 120))
     .filter(Boolean)
 
   return [...new Set(impacts)].slice(0, AI_INSIGHT_WEATHER_LIMIT)
@@ -588,7 +746,7 @@ export function buildAIInsightInput({
           id: todaySchedule.id,
           title: todaySchedule.title,
           type: 'today_schedule',
-          requirement: 'Produce a grounded schedule insight or concise useful no-major-issue note.',
+          requirement: 'Include only if it changes how today should be used; keep it one short sentence.',
         }
       : null,
     lookAhead
@@ -596,7 +754,7 @@ export function buildAIInsightInput({
           id: lookAhead.id,
           title: lookAhead.title,
           type: 'lookahead_schedule',
-          requirement: 'Produce a grounded week-level tradeoff, conflict, cleanup, or priority insight.',
+          requirement: "Include only if the upcoming schedule changes today's decision; keep it one short sentence.",
         }
       : null,
   ].filter(Boolean)
@@ -608,6 +766,17 @@ export function buildAIInsightInput({
   const staleWaitingItems = getStaleWaitingItems(waitingSummary)
   const overdueItems = getOverdueItems(safeCards, now)
   const passedButIncompleteExams = getPassedButIncompleteExams(safeCards, now)
+  const highPressureSignalCount = [
+    activeCards.length >= 6,
+    needsReviewCards.length >= 5,
+    overdueItems.length >= 2,
+    staleWaitingItems.length >= 2,
+    passedButIncompleteExams.length >= 1,
+    lookAhead?.days?.some((day) => Number(day.events) + Number(day.assignments) + Number(day.exams) >= 4),
+  ].filter(Boolean).length
+  const maxInlineInsights = highPressureSignalCount >= 2
+    ? AI_INSIGHT_INLINE_MAX_LIMIT
+    : AI_INSIGHT_INLINE_NORMAL_LIMIT
   for (const card of [...staleWaitingItems, ...overdueItems, ...passedButIncompleteExams]) {
     if (card.id) {
       usedCardIds.add(card.id)
@@ -632,6 +801,28 @@ export function buildAIInsightInput({
     passedButIncompleteExams,
     cardHistory,
     userPreferences: compactText(userPreferences, 700),
+    inlineInsightPolicy: {
+      normalTargetCount: '2-4',
+      maxInlineInsights,
+      display: 'Normal UI renders AI inside native card fields and rows. Header marker shows AI involvement; separate fallback text is only for cards without a native slot.',
+      nativeEnhancementSlots: [
+        'Today Schedule: scheduleBlockPlans for workBlocks only',
+        'Focus Block/Project/Topic/Exam: nativeNextAction',
+        'Assignment/Admin/Task: nativeTimingHint or nativeNextAction',
+        'Waiting: nativeCleanupHint',
+        'Look Ahead: lookAheadDayPlans by date',
+        'Brown Event: eventFitLabel',
+        'Weather: weatherImpactLabel',
+        'WHOOP: whoopPlanningLabel',
+      ],
+      selectionPriority: [
+        'Today Schedule workBlocks if it changes how open work time should be used',
+        "Look Ahead day rows if upcoming schedule changes today's decision",
+        'one highest-value overdue or stale item',
+        'one exam/topic/project only if it changes prioritization',
+        'one pattern/cleanup standalone card only if no deterministic card owns it',
+      ],
+    },
   }
   const estimatedTokenCount = Math.ceil(stableStringify(input).length / 4)
 
@@ -658,6 +849,7 @@ export function buildAIInsightInput({
       hasWHOOP: Boolean(healthContext),
       hasWeatherImpacts: weatherImpacts.length > 0,
       hasCardHistory: cardHistory.length > 0,
+      maxInlineInsights,
       inputPreview: {
         localDate: input.localDate,
         todaySchedule: todaySchedule?.title ?? null,
@@ -694,24 +886,380 @@ function isGenericAiText(value) {
   const text = String(value ?? '').trim().toLowerCase()
 
   return !text ||
-    [
-      'review suggestion',
-      'review the suggestion',
-      'review your schedule',
-      'stay productive',
-      'focus on your tasks',
-      'use your time efficiently',
-      'structured plan',
-    ].some((phrase) => text === phrase || text.includes(`${phrase}.`))
+    GENERIC_AI_LABEL_PHRASES.some((phrase) => text === phrase || text.includes(`${phrase}.`))
 }
 
-export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandatoryTargetIds = [] } = {}) {
+function getGenericAiLabelMatch(value) {
+  const text = String(value ?? '').trim().toLowerCase()
+
+  if (!text) {
+    return ''
+  }
+
+  return GENERIC_AI_LABEL_PHRASES.find((phrase) =>
+    text === phrase ||
+      text.includes(`${phrase}.`) ||
+      text.includes(`: ${phrase}`) ||
+      text.includes(`- ${phrase}`),
+  ) ?? ''
+}
+
+function normalizeNativeEnhancementSlot(value, card) {
+  const slot = String(value ?? '').trim()
+
+  if (AI_NATIVE_ENHANCEMENT_TYPES.includes(slot)) {
+    return slot
+  }
+
+  const type = getCardType(card)
+  const searchText = getCardSearchText(card)
+
+  if (type === 'today_schedule') {
+    return 'scheduleBlockPlan'
+  }
+
+  if (type === 'focus_block' || card?.sourcePayload?.scheduleCandidateBlock) {
+    return 'nativeNextAction'
+  }
+
+  if (type === 'lookahead_schedule') {
+    return 'lookAheadDayPlan'
+  }
+
+  if (type === 'topic' || type === 'project' || type === 'exam') {
+    return 'nativeNextAction'
+  }
+
+  if (type === 'weather') {
+    return 'weatherImpactLabel'
+  }
+
+  if (type === 'health') {
+    return 'whoopPlanningLabel'
+  }
+
+  if (type === 'brown_event' || type === 'event') {
+    return 'eventFitLabel'
+  }
+
+  if (/\b(waiting|blocked|follow up|follow-up)\b/i.test(searchText)) {
+    return 'nativeCleanupHint'
+  }
+
+  if (/\b(assignment|admin|application|task|todoist)\b/i.test(`${type} ${searchText}`)) {
+    return 'nativeTimingHint'
+  }
+
+  return 'fallbackSuggestion'
+}
+
+function cardHasNativeEnhancementSlot(card) {
+  return normalizeNativeEnhancementSlot('', card) !== 'fallbackSuggestion'
+}
+
+function getScheduleBlocksForCard(card, targetCards = []) {
+  const type = getCardType(card)
+  const directBlock = card?.sourcePayload?.scheduleCandidateBlock
+
+  if (directBlock?.id) {
+    return [directBlock]
+  }
+
+  const contexts = [
+    card?.sourcePayload?.scheduleContext,
+    ...(Array.isArray(targetCards)
+      ? targetCards.map((candidate) => candidate?.sourcePayload?.scheduleContext)
+      : []),
+  ].filter(Boolean)
+  const context = contexts.find((candidate) => Array.isArray(candidate?.today?.openBlocks))
+
+  if (!context || (type !== 'today_schedule' && type !== 'focus_block')) {
+    return []
+  }
+
+  return context.today.openBlocks.filter((block) => block?.id).slice(0, 4)
+}
+
+function getLookAheadDatesForCard(card) {
+  const scheduleContext = card?.sourcePayload?.scheduleContext ?? {}
+  const todayDate = scheduleContext.today?.date
+  const futureDates = Array.isArray(scheduleContext.lookahead?.days)
+    ? scheduleContext.lookahead.days.map((day) => day?.date).filter(Boolean)
+    : []
+
+  return [todayDate, ...futureDates].filter(Boolean)
+}
+
+function normalizeSourceCardIds(value, targetSet) {
+  return (Array.isArray(value) ? value : [])
+    .map((id) => String(id).trim())
+    .filter((id) => id && targetSet.has(id))
+    .slice(0, 4)
+}
+
+function compactNativeLabel(value, maxLength = 95) {
+  return compactAiSentence(value, maxLength)
+    .replace(/^next:\s*/i, '')
+    .replace(/^best use:\s*/i, '')
+    .trim()
+}
+
+function normalizeScheduleBlockPlans({
+  insight,
+  card,
+  nativeSlot,
+  nativeText,
+  targetCards,
+  targetSet,
+  genericLabelsRemoved,
+}) {
+  const blocks = getScheduleBlocksForCard(card, targetCards)
+  const validBlockIds = new Set(blocks.map((block) => String(block.id)))
+  const rawPlans = Array.isArray(insight?.scheduleBlockPlans) ? insight.scheduleBlockPlans : []
+  const plans = rawPlans
+    .slice(0, 4)
+    .map((plan, index) => {
+      const fallbackBlock = blocks[index] ?? blocks[0] ?? {}
+      const parentBlockId = String(plan?.parentBlockId ?? fallbackBlock.id ?? '').trim()
+      const label = compactNativeLabel(plan?.label, 95)
+      const genericMatch = getGenericAiLabelMatch(label)
+
+      if (genericMatch) {
+        genericLabelsRemoved.push(genericMatch)
+        return null
+      }
+
+      if (!label || (validBlockIds.size && !validBlockIds.has(parentBlockId))) {
+        return null
+      }
+
+      return {
+        parentBlockId,
+        label,
+        sourceCardIds: normalizeSourceCardIds(plan?.sourceCardIds, targetSet),
+      }
+    })
+    .filter(Boolean)
+
+  if (!plans.length && nativeSlot === 'scheduleBlockPlan' && nativeText && blocks.length) {
+    const genericMatch = getGenericAiLabelMatch(nativeText)
+
+    if (genericMatch) {
+      genericLabelsRemoved.push(genericMatch)
+      return []
+    }
+
+    return [{
+      parentBlockId: String(blocks[0].id),
+      label: nativeText,
+      sourceCardIds: [],
+    }]
+  }
+
+  return plans
+}
+
+function normalizeLookAheadDayPlans({ insight, card, nativeSlot, nativeText, targetSet, genericLabelsRemoved }) {
+  const validDates = new Set(getLookAheadDatesForCard(card))
+  const rawPlans = Array.isArray(insight?.lookAheadDayPlans) ? insight.lookAheadDayPlans : []
+  const plans = rawPlans
+    .slice(0, 8)
+    .map((plan) => {
+      const date = String(plan?.date ?? '').trim()
+      const label = compactNativeLabel(plan?.label, 95)
+      const genericMatch = getGenericAiLabelMatch(label)
+
+      if (genericMatch) {
+        genericLabelsRemoved.push(genericMatch)
+        return null
+      }
+
+      if (!date || !label || (validDates.size && !validDates.has(date))) {
+        return null
+      }
+
+      return {
+        date,
+        label,
+        sourceCardIds: normalizeSourceCardIds(plan?.sourceCardIds, targetSet),
+      }
+    })
+    .filter(Boolean)
+
+  if (!plans.length && nativeSlot === 'lookAheadDayPlan' && nativeText) {
+    const firstDate = [...validDates][0] ?? ''
+
+    if (!firstDate) {
+      return []
+    }
+
+    const genericMatch = getGenericAiLabelMatch(nativeText)
+
+    if (genericMatch) {
+      genericLabelsRemoved.push(genericMatch)
+      return []
+    }
+
+    return [{
+      date: firstDate,
+      label: nativeText,
+      sourceCardIds: [],
+    }]
+  }
+
+  return plans
+}
+
+function normalizeAIEnhancements({
+  insight,
+  card,
+  text,
+  suggestedMove,
+  cleanupSuggestion,
+  targetCards,
+  targetSet,
+  genericLabelsRemoved,
+}) {
+  const explicitNativeText = compactNativeLabel(insight?.nativeText, 120)
+  const slot = normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, card)
+  const fallbackNativeText =
+    slot === 'nativeCleanupHint'
+      ? cleanupSuggestion || suggestedMove || text
+      : slot === 'nativeTimingHint'
+        ? suggestedMove || text
+        : suggestedMove || cleanupSuggestion || text
+  const nativeText = explicitNativeText || compactNativeLabel(fallbackNativeText, 120)
+  const genericMatch = getGenericAiLabelMatch(nativeText)
+  const safeNativeText = genericMatch ? '' : nativeText
+  const safeSlot = slot === 'fallbackSuggestion' && cardHasNativeEnhancementSlot(card)
+    ? normalizeNativeEnhancementSlot('', card)
+    : slot
+  const enhancements = {
+    headerMarker: true,
+  }
+
+  if (genericMatch) {
+    genericLabelsRemoved.push(genericMatch)
+  }
+
+  const scheduleBlockPlans = normalizeScheduleBlockPlans({
+    insight,
+    card,
+    nativeSlot: safeSlot,
+    nativeText: safeNativeText,
+    targetCards,
+    targetSet,
+    genericLabelsRemoved,
+  })
+  const lookAheadDayPlans = normalizeLookAheadDayPlans({
+    insight,
+    card,
+    nativeSlot: safeSlot,
+    nativeText: safeNativeText,
+    targetSet,
+    genericLabelsRemoved,
+  })
+
+  if (safeSlot === 'subtitleAddOn' && safeNativeText) {
+    enhancements.subtitleAddOn = safeNativeText
+  } else if (safeSlot === 'nativeNextAction' && safeNativeText) {
+    enhancements.nativeNextAction = safeNativeText
+  } else if (safeSlot === 'nativeTimingHint' && safeNativeText) {
+    enhancements.nativeTimingHint = safeNativeText
+  } else if (safeSlot === 'nativeCleanupHint' && safeNativeText) {
+    enhancements.nativeCleanupHint = safeNativeText
+  } else if (safeSlot === 'eventFitLabel' && safeNativeText) {
+    enhancements.eventFitLabel = safeNativeText
+  } else if (safeSlot === 'weatherImpactLabel' && safeNativeText) {
+    enhancements.weatherImpactLabel = safeNativeText
+  } else if (safeSlot === 'whoopPlanningLabel' && safeNativeText) {
+    enhancements.whoopPlanningLabel = safeNativeText
+  } else if (safeSlot === 'fallbackSuggestion' && safeNativeText) {
+    enhancements.fallbackSuggestion = safeNativeText
+  }
+
+  if (scheduleBlockPlans.length) {
+    enhancements.scheduleBlockPlans = scheduleBlockPlans
+  }
+
+  if (lookAheadDayPlans.length) {
+    enhancements.lookAheadDayPlans = lookAheadDayPlans
+  }
+
+  return enhancements
+}
+
+function hasUsefulAIEnhancement(enhancements) {
+  return Boolean(
+    enhancements?.subtitleAddOn ||
+      enhancements?.nativeNextAction ||
+      enhancements?.nativeTimingHint ||
+      enhancements?.nativeCleanupHint ||
+      enhancements?.eventFitLabel ||
+      enhancements?.weatherImpactLabel ||
+      enhancements?.whoopPlanningLabel ||
+      enhancements?.fallbackSuggestion ||
+      enhancements?.scheduleBlockPlans?.length ||
+      enhancements?.lookAheadDayPlans?.length,
+  )
+}
+
+function normalizeVisibleFactText(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function isMostlyRestatingVisibleCardFact(text, card) {
+  const normalizedText = normalizeVisibleFactText(text)
+
+  if (!normalizedText || !card) {
+    return false
+  }
+
+  if (ACTIONABLE_AI_TEXT_PATTERN.test(text)) {
+    return false
+  }
+
+  const visibleFacts = [
+    card.title,
+    card.summary,
+    card.short,
+    card.detail,
+    card.decisionLabel,
+    card.sourcePayload?.status,
+    card.sourcePayload?.state,
+    card.sourcePayload?.topic,
+    card.sourcePayload?.topicName,
+    card.sourcePayload?.projectTitle,
+    card.sourcePayload?.assignmentTitle,
+  ]
+    .map(normalizeVisibleFactText)
+    .filter((value) => value.length >= 12)
+
+  return visibleFacts.some((fact) => fact === normalizedText || fact.includes(normalizedText))
+}
+
+export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], targetCards = [], mandatoryTargetIds = [], maxInlineInsights = AI_INSIGHT_INLINE_NORMAL_LIMIT } = {}) {
   const output = isPlainObject(rawOutput) ? rawOutput : {}
   const targetSet = new Set(targetCardIds.map(String))
+  const targetCardMap = new Map(
+    (Array.isArray(targetCards) ? targetCards : [])
+      .map((card) => [String(card?.id ?? ''), card])
+      .filter(([id]) => id),
+  )
   const mandatorySet = new Set(mandatoryTargetIds.map(String).filter(Boolean))
+  const inlineLimit = Math.min(
+    AI_INSIGHT_INLINE_MAX_LIMIT,
+    Math.max(1, Number(maxInlineInsights) || AI_INSIGHT_INLINE_NORMAL_LIMIT),
+  )
   const invalidOutputs = []
   const duplicateKeys = new Set()
+  const duplicateTextKeys = new Set()
   const duplicateInsightsDropped = []
+  const genericLabelsRemoved = []
   const dailyBriefBody = compactText(output.dailyBrief?.body ?? output.dailyBrief?.text, 420)
   const dailyBriefBullets = Array.isArray(output.dailyBrief?.bullets)
     ? output.dailyBrief.bullets.map((bullet) => compactText(bullet, 160)).filter(Boolean).slice(0, 3)
@@ -734,13 +1282,14 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandat
     .slice(0, 12)
     .map((insight, index) => {
       const targetCardId = String(insight?.cardId ?? insight?.targetCardId ?? '').trim()
-      const text = compactText(insight?.insight, 260)
-      const suggestedMove = compactText(insight?.suggestedMove, 160)
-      const cleanupSuggestion = compactText(insight?.cleanupSuggestion, 180)
-      const reason = compactText(insight?.reason, 180)
+      const text = compactAiSentence(insight?.insight, 160)
+      const suggestedMove = compactAiSentence(insight?.suggestedMove, 85)
+      const cleanupSuggestion = compactAiSentence(insight?.cleanupSuggestion, 85)
+      const reason = compactText(insight?.reason, 140)
       const priorityHint = ['low', 'medium', 'high'].includes(String(insight?.priorityHint ?? '').toLowerCase())
         ? String(insight.priorityHint).toLowerCase()
         : ''
+      const targetCard = targetCardMap.get(targetCardId)
 
       if (!targetCardId || !targetSet.has(targetCardId) || !text) {
         invalidOutputs.push({ type: 'cardInsight', index, reason: 'missing target or insight' })
@@ -752,6 +1301,31 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandat
         return null
       }
 
+      if (
+        isMostlyRestatingVisibleCardFact(text, targetCardMap.get(targetCardId)) &&
+        !suggestedMove &&
+        !cleanupSuggestion
+      ) {
+        invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason: 'restates visible card fact without a next decision' })
+        return null
+      }
+
+      const aiEnhancements = normalizeAIEnhancements({
+        insight,
+        card: targetCard,
+        text,
+        suggestedMove,
+        cleanupSuggestion,
+        targetCards,
+        targetSet,
+        genericLabelsRemoved,
+      })
+
+      if (!hasUsefulAIEnhancement(aiEnhancements)) {
+        invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason: 'no useful native enhancement survived validation' })
+        return null
+      }
+
       const duplicateKey = `${targetCardId}:${text.toLowerCase()}`
 
       if (duplicateKeys.has(duplicateKey)) {
@@ -759,7 +1333,15 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandat
         return null
       }
 
+      const duplicateTextKey = text.toLowerCase()
+
+      if (duplicateTextKeys.has(duplicateTextKey)) {
+        duplicateInsightsDropped.push({ targetCardId, reason: 'duplicate insight text across cards' })
+        return null
+      }
+
       duplicateKeys.add(duplicateKey)
+      duplicateTextKeys.add(duplicateTextKey)
 
       return {
         cardId: targetCardId,
@@ -770,10 +1352,13 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandat
         priorityHint,
         reason,
         confidence: normalizeConfidence(insight?.confidence),
+        nativeSlot: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+        nativeText: compactNativeLabel(insight?.nativeText || suggestedMove || cleanupSuggestion || text, 120),
+        aiEnhancements,
       }
     })
     .filter(Boolean)
-    .slice(0, AI_INSIGHT_INLINE_LIMIT)
+    .slice(0, inlineLimit)
   const rawCreatedCards = Array.isArray(output.createdCards)
     ? output.createdCards
     : Array.isArray(output.aiCards)
@@ -784,9 +1369,9 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandat
     .map((card, index) => {
       const type = normalizeAiCardType(card?.type)
       const title = compactText(card?.title, 90)
-      const body = compactText(card?.body, 420)
+      const body = compactAiSentence(card?.body, 240)
       const bullets = Array.isArray(card?.bullets)
-        ? card.bullets.map((bullet) => compactText(bullet, 180)).filter(Boolean).slice(0, 4)
+        ? card.bullets.map((bullet) => compactText(bullet, 140)).filter(Boolean).slice(0, 2)
         : []
       const relatedCardIds = Array.isArray(card?.relatedCardIds)
         ? card.relatedCardIds.map((id) => String(id)).filter((id) => targetSet.has(id)).slice(0, 4)
@@ -810,7 +1395,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandat
         body,
         bullets,
         relatedCardIds,
-        reason: compactText(card?.reason, 180),
+        reason: compactText(card?.reason, 140),
         tone: compactText(card?.tone, 40) || 'direct',
         confidence: normalizeConfidence(card?.confidence),
       }
@@ -824,6 +1409,10 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandat
     ...missingMandatoryTargetIds.map((id) => `missing mandatory insight for ${id}`),
   ].filter(Boolean)
   const isValid = outputIncompleteReasons.length === 0
+
+  for (const id of missingMandatoryTargetIds) {
+    invalidOutputs.push({ type: 'output', reason: `preferred target did not receive useful insight: ${id}` })
+  }
 
   if (!isValid) {
     for (const reason of outputIncompleteReasons) {
@@ -841,6 +1430,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], mandat
     invalidOutputsDropped: invalidOutputs.length,
     invalidOutputReasons: invalidOutputs.slice(0, 10),
     duplicateInsightsDropped: duplicateInsightsDropped.length,
+    genericLabelsRemoved: [...new Set(genericLabelsRemoved)].slice(0, 12),
   }
 }
 
@@ -865,6 +1455,7 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
 
     return {
       ...card,
+      aiEnhancements: insight.aiEnhancements || { headerMarker: true, fallbackSuggestion: insight.suggestedMove || insight.insight || '' },
       aiSuggestedMove: insight.suggestedMove || '',
       aiCleanupSuggestion: insight.cleanupSuggestion || '',
       aiPriorityHint: insight.priorityHint || '',
@@ -872,6 +1463,7 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
       hasAiInsight: true,
       aiInsight: {
         ...insight,
+        aiEnhancements: insight.aiEnhancements || { headerMarker: true, fallbackSuggestion: insight.suggestedMove || insight.insight || '' },
         freshnessLabel,
         generatedAt: aiState.generatedAt ?? null,
         cacheHit: Boolean(aiState.cacheHit),
@@ -932,7 +1524,6 @@ export function buildAIInsightCardsFromOutput(output, semanticHash, aiState = {}
     const detailSections = [
       card.body ? { title: 'Insight', items: [card.body] } : null,
       card.bullets?.length ? { title: 'Notes', items: card.bullets } : null,
-      card.reason ? { title: 'Why it matters', items: [card.reason] } : null,
     ].filter(Boolean)
 
     cards.push({
@@ -982,6 +1573,7 @@ export function buildAIOutputDiagnostic(output, { renderedAiCards = [], usedFrom
     outputIncompleteReasons: output?.outputIncompleteReasons ?? [],
     missingMandatoryTargetIds: output?.missingMandatoryTargetIds ?? [],
     aiOutputUsedFromCache: Boolean(usedFromCache),
+    genericLabelsRemoved: output?.genericLabelsRemoved ?? [],
   }
 }
 

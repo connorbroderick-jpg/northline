@@ -19,6 +19,18 @@ const defaultCollapsedGroups = new Set(['Context'])
 const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
 const notificationSections = new Set(['Active', 'Needs Review', 'Context', 'Hidden'])
 const AI_REVIEWED_TAG = '\u25C6 AI'
+const AI_NATIVE_ENHANCEMENT_TYPES = [
+  'subtitleAddOn',
+  'nativeNextAction',
+  'nativeTimingHint',
+  'nativeCleanupHint',
+  'scheduleBlockPlan',
+  'lookAheadDayPlan',
+  'eventFitLabel',
+  'weatherImpactLabel',
+  'whoopPlanningLabel',
+  'fallbackSuggestion',
+]
 let lastNotificationRoutingDiagnosticsKey = ''
 let lastRenderedNotificationsDiagnosticKey = ''
 let lastUiCardPolishDiagnosticKey = ''
@@ -977,13 +989,17 @@ function getAiScheduleSubtitle(suggestion, now = new Date()) {
 
   const startsInMinutes = Math.ceil((block.start.getTime() - now.getTime()) / 60000)
   const minutesLeft = Math.ceil((block.end.getTime() - now.getTime()) / 60000)
+  const aiPlanLabel =
+    getAiSchedulePlanLabel(suggestion, block) ||
+    getAiEnhancementText(suggestion, 'nativeNextAction') ||
+    getAiEnhancementText(suggestion, 'nativeTimingHint')
 
   if (startsInMinutes > 0) {
-    return `Starts in ${formatBlockMinutes(startsInMinutes)} \u00b7 ${getAiScheduleWorkLabel(block.durationMinutes, block)}`
+    return `Starts in ${formatBlockMinutes(startsInMinutes)} \u00b7 ${aiPlanLabel || getAiScheduleWorkLabel(block.durationMinutes, block)}`
   }
 
   if (minutesLeft > 0) {
-    return `${formatBlockMinutes(minutesLeft)} left \u00b7 ${getAiScheduleWorkLabel(minutesLeft, block)}`
+    return `${formatBlockMinutes(minutesLeft)} left \u00b7 ${aiPlanLabel || getAiScheduleWorkLabel(minutesLeft, block)}`
   }
 
   return 'Block passed \u00b7 reschedule or mark progress'
@@ -998,7 +1014,12 @@ function getScheduleCandidateSubtitle(suggestion, now = new Date()) {
 
   const startsInMinutes = Math.ceil((block.start.getTime() - now.getTime()) / 60000)
   const minutesLeft = Math.ceil((block.end.getTime() - now.getTime()) / 60000)
+  const aiPlanLabel =
+    getAiSchedulePlanLabel(suggestion, block) ||
+    getAiEnhancementText(suggestion, 'nativeNextAction') ||
+    getAiEnhancementText(suggestion, 'nativeTimingHint')
   const suggestedUse = cleanDisplayText(
+    aiPlanLabel ||
     suggestion.sourcePayload?.scheduleFocusUse ||
       block.suggestedUse ||
       block.recommendedUse ||
@@ -1006,7 +1027,9 @@ function getScheduleCandidateSubtitle(suggestion, now = new Date()) {
   )
 
   if (startsInMinutes > 0) {
-    return `${block.localRange || ''}${block.localRange ? ' \u00b7 ' : ''}${formatBlockMinutes(block.durationMinutes)} usable`
+    return aiPlanLabel
+      ? `${block.localRange || ''}${block.localRange ? ' \u00b7 ' : ''}${aiPlanLabel}`
+      : `${block.localRange || ''}${block.localRange ? ' \u00b7 ' : ''}${formatBlockMinutes(block.durationMinutes)} usable`
   }
 
   if (minutesLeft > 0) {
@@ -1280,6 +1303,89 @@ function cleanDisplayText(value) {
     .trim()
 }
 
+function getAiEnhancements(suggestion = {}) {
+  const direct = suggestion.aiEnhancements && typeof suggestion.aiEnhancements === 'object'
+    ? suggestion.aiEnhancements
+    : null
+  const nested = suggestion.aiInsight?.aiEnhancements && typeof suggestion.aiInsight.aiEnhancements === 'object'
+    ? suggestion.aiInsight.aiEnhancements
+    : null
+
+  return direct || nested || {}
+}
+
+function getAiEnhancementText(suggestion, type) {
+  return cleanDisplayText(getAiEnhancements(suggestion)?.[type])
+}
+
+function getAiEnhancementTypes(suggestion) {
+  const enhancements = getAiEnhancements(suggestion)
+  return AI_NATIVE_ENHANCEMENT_TYPES.filter((type) => {
+    if (type === 'scheduleBlockPlan') {
+      return Array.isArray(enhancements.scheduleBlockPlans) && enhancements.scheduleBlockPlans.length > 0
+    }
+
+    if (type === 'lookAheadDayPlan') {
+      return Array.isArray(enhancements.lookAheadDayPlans) && enhancements.lookAheadDayPlans.length > 0
+    }
+
+    return Boolean(cleanDisplayText(enhancements[type]))
+  })
+}
+
+function hasNativeAiEnhancement(suggestion) {
+  return getAiEnhancementTypes(suggestion).some((type) => type !== 'fallbackSuggestion')
+}
+
+function hasAnyAiEnhancement(suggestion) {
+  return getAiEnhancementTypes(suggestion).length > 0
+}
+
+function getAiScheduleBlockPlans(suggestion) {
+  const plans = getAiEnhancements(suggestion).scheduleBlockPlans
+
+  return Array.isArray(plans)
+    ? plans
+        .map((plan) => ({
+          parentBlockId: cleanDisplayText(plan?.parentBlockId),
+          label: cleanDisplayText(plan?.label),
+        }))
+        .filter((plan) => plan.label)
+    : []
+}
+
+function getAiSchedulePlanLabel(suggestion, block = null, index = 0) {
+  const plans = getAiScheduleBlockPlans(suggestion)
+  const blockId = cleanDisplayText(block?.id)
+  const matchedPlan = blockId
+    ? plans.find((plan) => plan.parentBlockId === blockId)
+    : null
+
+  return matchedPlan?.label || plans[index]?.label || ''
+}
+
+function getAiLookAheadDayPlans(suggestion) {
+  const plans = getAiEnhancements(suggestion).lookAheadDayPlans
+
+  return Array.isArray(plans)
+    ? plans
+        .map((plan) => ({
+          date: cleanDisplayText(plan?.date),
+          label: cleanDisplayText(plan?.label),
+        }))
+        .filter((plan) => plan.date && plan.label)
+    : []
+}
+
+function getNativeNextActionText(suggestion, fallback = '') {
+  return cleanDisplayText(
+    getAiEnhancementText(suggestion, 'nativeNextAction') ||
+      getAiEnhancementText(suggestion, 'nativeTimingHint') ||
+      getAiEnhancementText(suggestion, 'nativeCleanupHint') ||
+      fallback,
+  )
+}
+
 function joinDisplayParts(parts) {
   return parts
     .map((part) => cleanDisplayText(part))
@@ -1346,6 +1452,130 @@ function makeExpandedSections(template) {
     { title: 'Why shown', items: [template.whyShown] },
     { title: 'Source', items: [template.source] },
   ].filter((section) => section.items.some(Boolean))
+}
+
+function stripGenericWorkTimeTail(row) {
+  return cleanDisplayText(row)
+    .replace(/\s*\/\s*Best use:\s*[^/]+$/i, '')
+    .replace(/\s+Best use:\s*[^/]+$/i, '')
+    .replace(/\s*·\s*\d+\s*min(?:ute)?s?\s+usable$/i, '')
+    .trim()
+}
+
+function getScheduleContextDayLabelByDate(suggestion) {
+  const scheduleContext = suggestion.sourcePayload?.scheduleContext ?? {}
+  const labels = new Map()
+
+  if (scheduleContext.today?.date) {
+    labels.set(String(scheduleContext.today.date), 'Today')
+  }
+
+  for (const day of scheduleContext.lookahead?.days ?? []) {
+    if (day?.date) {
+      labels.set(String(day.date), cleanDisplayText(day.label || day.date))
+    }
+  }
+
+  return labels
+}
+
+function applyTodayScheduleWorkTimeEnhancements(suggestion, section) {
+  const plans = getAiScheduleBlockPlans(suggestion)
+
+  if (!plans.length || !/^work time$/i.test(String(section.title ?? '').trim())) {
+    return section
+  }
+
+  const blocks = suggestion.sourcePayload?.scheduleContext?.today?.openBlocks ?? []
+  const planByBlockId = new Map(plans.map((plan) => [plan.parentBlockId, plan.label]))
+
+  return {
+    ...section,
+    items: (section.items ?? []).map((item, index) => {
+      const block = blocks[index] ?? {}
+      const label = planByBlockId.get(String(block.id ?? '')) || plans[index]?.label || ''
+
+      return label ? `${stripGenericWorkTimeTail(item)} · ${label}` : item
+    }),
+  }
+}
+
+function applyLookAheadDayEnhancements(suggestion, section) {
+  const plans = getAiLookAheadDayPlans(suggestion)
+
+  if (!plans.length || !/^next 7 days$/i.test(String(section.title ?? '').trim())) {
+    return section
+  }
+
+  const labelByDate = getScheduleContextDayLabelByDate(suggestion)
+  const planEntries = plans.map((plan) => ({
+    ...plan,
+    dayLabel: labelByDate.get(plan.date) || plan.date,
+  }))
+  const replacedDates = new Set()
+  const items = (section.items ?? []).map((item) => {
+    const itemText = cleanDisplayText(item)
+    const entry = planEntries.find((plan) =>
+      itemText.toLowerCase().startsWith(`${plan.dayLabel.toLowerCase()}:`),
+    )
+
+    if (!entry) {
+      return item
+    }
+
+    replacedDates.add(entry.date)
+    return `${entry.dayLabel}: ${entry.label}`
+  })
+  const appendedItems = planEntries
+    .filter((plan) => !replacedDates.has(plan.date))
+    .map((plan) => `${plan.dayLabel}: ${plan.label}`)
+
+  return {
+    ...section,
+    items: [...items, ...appendedItems],
+  }
+}
+
+function applyFocusBlockActionEnhancements(suggestion, section) {
+  const nativeNextAction = getNativeNextActionText(suggestion)
+
+  if (!nativeNextAction || !/^(suggested action|next step|next move|action)$/i.test(String(section.title ?? '').trim())) {
+    return section
+  }
+
+  const otherItems = (section.items ?? [])
+    .slice(1)
+    .filter((item) => !/choose one focused task|focused progress|deep work block/i.test(String(item ?? '')))
+
+  return {
+    ...section,
+    items: [nativeNextAction, ...otherItems],
+  }
+}
+
+function applyNativeEnhancementsToExpandedSections(suggestion, sections) {
+  if (!hasNativeAiEnhancement(suggestion)) {
+    return sections
+  }
+
+  return sections.map((section) => {
+    let nextSection = section
+    const explicitKind = getExplicitCardKind(suggestion)
+
+    if (explicitKind === 'today_schedule') {
+      nextSection = applyTodayScheduleWorkTimeEnhancements(suggestion, nextSection)
+    }
+
+    if (explicitKind === 'lookahead_schedule') {
+      nextSection = applyLookAheadDayEnhancements(suggestion, nextSection)
+    }
+
+    if (explicitKind === 'focus_block') {
+      nextSection = applyFocusBlockActionEnhancements(suggestion, nextSection)
+    }
+
+    return nextSection
+  })
 }
 
 function getTemplateExpandedSections(suggestion) {
@@ -1632,9 +1862,10 @@ function getProjectTemplate(suggestion, base) {
     ? weeklyMinimum.replace(/\s+weekly minimum$/i, ' weekly goal').replace(/\s+weekly min$/i, ' weekly goal')
     : ''
   const priority = Number(payload.priority ?? getEvidenceValue(suggestion, 'Priority'))
-  const nextStep =
+  const sourceNextStep =
     cleanDisplayText(payload.nextStep || getEvidenceValue(suggestion, 'Next step') || getEvidenceValue(suggestion, 'Next move')) ||
     getDetailItemsByTitle(suggestion, /^(next step|next move|suggested action|action)$/i)[0]
+  const nextStep = getNativeNextActionText(suggestion, sourceNextStep)
   const daysUntilDeadline =
     typeof payload.daysUntilDeadline === 'number' ? payload.daysUntilDeadline : getDaysFromToday(suggestion.dueDate)
   const isOverdue = daysUntilDeadline !== null && daysUntilDeadline < 0
@@ -1695,6 +1926,7 @@ function getTopicTemplate(suggestion, base) {
   const reviewLabel = reviewDate ? `Review ${formatDueDate(reviewDate)}` : ''
   const isActionable = Boolean(payload.actionableTopic) || getDueDaysFromToday(reviewDate) !== null
   const tag = isActionable ? 'Review' : 'Info'
+  const nextStep = getNativeNextActionText(suggestion, 'Do one active-recall pass.')
 
   return {
     ...base,
@@ -1703,7 +1935,7 @@ function getTopicTemplate(suggestion, base) {
     subtitle: joinDisplayParts([reviewLabel, level]),
     status: status || 'Studying',
     lastStep: level ? `Understanding: ${level}` : base.lastStep,
-    nextStep: 'Do one active-recall pass.',
+    nextStep,
     whyShown: payload.linkedToUpcomingExam
       ? 'Topic is linked to an upcoming exam.'
       : 'Topic review timing or priority makes this actionable.',
@@ -1746,16 +1978,17 @@ function getWhoopTemplate(suggestion, base) {
     recoveryText ? `Recovery ${recoveryText.toLowerCase()}` : '',
     strainText ? `strain ${strainText.toLowerCase()}` : '',
   ])
+  const aiPlanningLabel = getAiEnhancementText(suggestion, 'whoopPlanningLabel')
 
   if (loggedToday) {
     return {
       ...base,
       visibleTags: ['Workout Logged', 'Health'],
       title: 'Good workout today',
-      subtitle: contextLine || 'Training is covered today',
+      subtitle: aiPlanningLabel || contextLine || 'Training is covered today',
       status: 'Workout already logged today.',
       lastStep: workoutType ? `${workoutType} was logged today.` : 'Workout was logged today.',
-      nextStep: 'Training is covered. Keep later activity light: walking, mobility, or stretching.',
+      nextStep: aiPlanningLabel || 'Training is covered. Keep later activity light: walking, mobility, or stretching.',
       whyShown: "Workout status changes today's schedule.",
       section: 'Context',
     }
@@ -1765,12 +1998,12 @@ function getWhoopTemplate(suggestion, base) {
     ...base,
     visibleTags: [enoughTimeForWorkout ? 'Workout' : 'Recovery', 'Health'],
     title: enoughTimeForWorkout ? 'Time to get a workout in today' : 'No workout logged today',
-    subtitle: contextLine || 'No workout logged today',
+    subtitle: aiPlanningLabel || contextLine || 'No workout logged today',
     status: 'No workout logged today.',
     lastStep: contextLine || 'WHOOP snapshot updated.',
-    nextStep: enoughTimeForWorkout
+    nextStep: aiPlanningLabel || (enoughTimeForWorkout
       ? 'Choose a normal workout, climb, lift, walk, or mobility block based on time available.'
-      : 'Too late for a normal workout. Mobility, stretching, or a short walk only if useful.',
+      : 'Too late for a normal workout. Mobility, stretching, or a short walk only if useful.'),
     whyShown: "Health context may affect today's schedule.",
     section: 'Context',
   }
@@ -1803,9 +2036,10 @@ function getWeatherTemplate(suggestion, base) {
       impacts[key].some((flag) => !['outdoor_good'].includes(flag)),
     )
   const high = Number(currentSnapshot.high ?? weather.high)
-  const impact = Number.isFinite(high) && high >= 90
+  const aiWeatherImpact = getAiEnhancementText(suggestion, 'weatherImpactLabel')
+  const impact = aiWeatherImpact || (Number.isFinite(high) && high >= 90
     ? 'hot today'
-    : nearTermSummary || (hasWeatherImpact ? 'keep plans flexible' : 'no weather issue tonight')
+    : nearTermSummary || (hasWeatherImpact ? 'keep plans flexible' : 'no weather issue tonight'))
   const expandedSections = Array.isArray(suggestion.detailSections)
     ? suggestion.detailSections.filter((section) => !isSourceDetailSection(section))
     : []
@@ -1817,7 +2051,7 @@ function getWeatherTemplate(suggestion, base) {
     subtitle: [collapsedCurrent, feelsLike, impact].filter(Boolean).join(' · ') || impact,
     status: hasWeatherImpact ? 'Weather may affect outdoor timing.' : 'Weather has no clear schedule impact.',
     lastStep: 'Weather snapshot updated.',
-    nextStep: hasWeatherImpact ? 'Keep outdoor plans flexible.' : 'Use as background context.',
+    nextStep: aiWeatherImpact || (hasWeatherImpact ? 'Keep outdoor plans flexible.' : 'Use as background context.'),
     whyShown: 'Weather can affect travel or outdoor timing.',
     expandedSections,
     section: 'Context',
@@ -1830,7 +2064,8 @@ function getEventTemplate(suggestion, base) {
   const dateLabel = formatEventDate(start)
   const timeLabel = formatEventTime(start)
   const stateTag = isSameDay(start, new Date()) ? 'Today' : 'Upcoming'
-  const subtitle = joinDisplayParts([stateTag === 'Upcoming' ? dateLabel : timeLabel, stateTag === 'Upcoming' ? timeLabel : '', location])
+  const eventFitLabel = getAiEnhancementText(suggestion, 'eventFitLabel')
+  const subtitle = joinDisplayParts([stateTag === 'Upcoming' ? dateLabel : timeLabel, stateTag === 'Upcoming' ? timeLabel : '', location, eventFitLabel])
 
   return {
     ...base,
@@ -1839,7 +2074,7 @@ function getEventTemplate(suggestion, base) {
     subtitle,
     status: `Upcoming event${dateLabel ? ` ${dateLabel.toLowerCase()}` : ''}${location ? ` at ${location}` : ''}.`,
     lastStep: 'Found from Brown Events.',
-    nextStep: 'Open event if interested.',
+    nextStep: eventFitLabel || 'Open event if interested.',
     whyShown: 'Matches selected interests or source relevance.',
     section: stateTag === 'Today' ? 'Active' : 'Context',
   }
@@ -1861,7 +2096,11 @@ function getScheduleTemplate(suggestion, base) {
   const isLookahead = explicitKind === 'lookahead_schedule' || String(suggestion.title ?? '').toLowerCase().includes('next 7 days')
   const isTravel = explicitKind === 'travel_conflict' || String(suggestion.title ?? '').toLowerCase().includes('tight move between events')
   const rawSubtitle = liveSubtitle || timeLabel || suggestion.summary || (suggestion.estimatedTime ? `${suggestion.estimatedTime} available today` : 'Open time available today')
-  const subtitle = isLookahead ? dedupeDisplayParts(rawSubtitle) : rawSubtitle
+  const subtitleAddOn = getAiEnhancementText(suggestion, 'subtitleAddOn')
+  const subtitle = isLookahead
+    ? dedupeDisplayParts(joinDisplayParts([rawSubtitle, subtitleAddOn]))
+    : joinDisplayParts([rawSubtitle, subtitleAddOn]) || rawSubtitle
+  const nativeNextAction = getNativeNextActionText(suggestion)
   const visibleTags = isTodaySchedule
     ? ['Schedule', 'Today']
     : isLookahead
@@ -1891,7 +2130,7 @@ function getScheduleTemplate(suggestion, base) {
       : isLookahead
         ? 'Look Ahead uses actual events, deadlines, and tasks.'
         : 'Schedule uses actual calendar events and open blocks.',
-    nextStep: isTodaySchedule
+    nextStep: nativeNextAction || (isTodaySchedule
       ? 'Use the next usable block for the highest real priority.'
       : isMeal
       ? 'Keep this flexible.'
@@ -1899,7 +2138,7 @@ function getScheduleTemplate(suggestion, base) {
         ? 'Check whether the locations are actually the same.'
         : isLookahead
           ? 'Use named days to protect review and lighter days for optional items.'
-          : 'Use this block for one concrete priority.',
+          : 'Use this block for one concrete priority.'),
     whyShown: isTodaySchedule
       ? "Calendar events and open blocks determine today's plan."
       : isMeal
@@ -1920,15 +2159,17 @@ function getAssignmentTemplate(suggestion, base) {
   const dueLabel = getAssignmentTimingPayload(suggestion)?.dueLabel || formatRelativeDue(suggestion.dueDate, suggestion.source)
   const workload = formatAssignmentEstimateTextForDisplay(suggestion)
   const usefulWorkload = workload && !['Today', 'Tomorrow', 'Readiness', 'Weather'].includes(workload) ? workload : ''
+  const nativeTimingHint = getAiEnhancementText(suggestion, 'nativeTimingHint')
+  const nativeNextAction = getNativeNextActionText(suggestion, base.nextStep || 'Clarify next action')
 
   return {
     ...base,
     visibleTags: [stateTag, 'Assignment'],
     title: cleanDisplayTitle(suggestion),
-    subtitle: joinDisplayParts([dueLabel, usefulWorkload]) || base.subtitle,
+    subtitle: joinDisplayParts([dueLabel, usefulWorkload, nativeTimingHint]) || base.subtitle,
     status: dueLabel ? `${dueLabel}.` : 'Assignment has a deadline.',
     lastStep: getEvidenceValue(suggestion, 'Last moved') || base.lastStep || 'No recent update',
-    nextStep: base.nextStep || 'Clarify next action',
+    nextStep: nativeNextAction,
     whyShown: 'Due date, overdue status, or priority.',
     section: ['Overdue', 'Today', 'Tomorrow'].includes(stateTag) ? 'Active' : 'Context',
   }
@@ -1941,15 +2182,24 @@ function getAdminTemplate(suggestion, base) {
   const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
   const waitingText = searchText.includes('email') ? 'waiting on email' : searchText.includes('waiting') ? 'waiting on reply' : ''
   const submittedText = stateTag === 'Submitted' ? 'Submitted' : ''
+  const nativeCleanupHint = getAiEnhancementText(suggestion, 'nativeCleanupHint')
+  const nativeTimingHint = getAiEnhancementText(suggestion, 'nativeTimingHint')
+  const nativeNextAction = getNativeNextActionText(
+    suggestion,
+    stateTag === 'Waiting' ? 'Follow up only when the waiting window has passed.' : base.nextStep,
+  )
 
   return {
     ...base,
     visibleTags: [stateTag, isApplication ? 'Application' : 'Admin'],
     title: cleanDisplayTitle(suggestion),
-    subtitle: joinDisplayParts([submittedText || dueLabel, waitingText || (stateTag === 'Submitted' && searchText.includes('overdue') ? 'deadline passed' : '')]) || dueLabel,
+    subtitle: joinDisplayParts([
+      submittedText || dueLabel,
+      nativeCleanupHint || nativeTimingHint || waitingText || (stateTag === 'Submitted' && searchText.includes('overdue') ? 'deadline passed' : ''),
+    ]) || dueLabel,
     status: stateTag === 'Waiting' ? 'Waiting on a response before this can move forward.' : base.status,
     lastStep: getEvidenceValue(suggestion, 'Status') || base.lastStep || 'No recent update',
-    nextStep: stateTag === 'Waiting' ? 'Follow up only when the waiting window has passed.' : base.nextStep,
+    nextStep: nativeNextAction,
     whyShown: stateTag === 'Waiting' ? 'Waiting admin item is being tracked.' : base.whyShown,
     section: stateTag === 'Upcoming' ? 'Active' : 'Needs Review',
   }
@@ -1960,13 +2210,16 @@ function getTodoistTemplate(suggestion, base) {
   const isWaiting = searchText.includes('waiting') || searchText.includes('blocked') || /^Waiting/i.test(String(suggestion.title ?? ''))
   const countMatch = String(suggestion.title ?? '').match(/(\d+)/) || String(suggestion.summary ?? '').match(/(\d+)/)
   const waitingSubtitle = cleanDisplayText(suggestion.sourcePayload?.waitingSubtitle || suggestion.summary)
+  const nativeTimingHint = getAiEnhancementText(suggestion, 'nativeTimingHint')
+  const nativeCleanupHint = getAiEnhancementText(suggestion, 'nativeCleanupHint')
 
   if (!isWaiting) {
     return {
       ...base,
       visibleTags: [getStatusTag(suggestion), 'Task'],
       title: cleanDisplayTitle(suggestion),
-      subtitle: base.subtitle,
+      subtitle: joinDisplayParts([base.subtitle, nativeTimingHint]) || base.subtitle,
+      nextStep: getNativeNextActionText(suggestion, base.nextStep),
       section: ['Waiting', 'Blocked', 'Stale', 'Submitted'].includes(getStatusTag(suggestion)) ? 'Needs Review' : 'Active',
     }
   }
@@ -1975,10 +2228,10 @@ function getTodoistTemplate(suggestion, base) {
     ...base,
     visibleTags: ['Waiting', 'Task'],
     title: 'Waiting items',
-    subtitle: waitingSubtitle || `${countMatch?.[1] || '0'} waiting`,
+    subtitle: joinDisplayParts([waitingSubtitle || `${countMatch?.[1] || '0'} waiting`, nativeCleanupHint]),
     status: 'Waiting items are blocked.',
     lastStep: getEvidenceValue(suggestion, 'Labels') || base.lastStep || 'Tracked in Todoist.',
-    nextStep: searchText.includes('follow up') ? 'Follow up now.' : 'Follow up only if the threshold has passed.',
+    nextStep: nativeCleanupHint || (searchText.includes('follow up') ? 'Follow up now.' : 'Follow up only if the threshold has passed.'),
     whyShown: 'Waiting or blocked tasks are being tracked.',
     section: 'Needs Review',
   }
@@ -2004,7 +2257,7 @@ function getExamTemplate(suggestion, base) {
     subtitle: joinDisplayParts([stateTag === 'Upcoming' ? dateLabel : '', course, location]),
     status: statusItem || base.status,
     lastStep: lastStepItem || 'No study detail recorded.',
-    nextStep: nextStepItem || base.nextStep,
+    nextStep: getNativeNextActionText(suggestion, nextStepItem || base.nextStep),
     whyShown: whyShownItem || 'Exam timing, priority, or missing data.',
     section: stateTag === 'Needs Review' || stateTag === 'Conflict'
       ? 'Needs Review'
@@ -2049,7 +2302,9 @@ function getAiNotificationTemplate(suggestion, base) {
         ? 'AI Pattern'
         : aiKind === 'tradeoff'
           ? 'AI Tradeoff'
-          : 'AI Plan'
+          : aiKind === 'warning'
+            ? 'AI Warning'
+            : 'AI Plan'
   const section = suggestion.sourcePayload?.aiSection === 'Needs Review'
     ? 'Needs Review'
     : suggestion.sourcePayload?.aiSection === 'Context'
@@ -2058,7 +2313,6 @@ function getAiNotificationTemplate(suggestion, base) {
   const expandedSections = [
     body ? { title: isDailyBrief ? 'Brief' : 'Insight', items: [body] } : null,
     bullets.length ? { title: 'Notes', items: bullets } : null,
-    suggestion.sourcePayload?.reason ? { title: 'Why it matters', items: [cleanDisplayText(suggestion.sourcePayload.reason)] } : null,
   ].filter(Boolean)
 
   return {
@@ -4891,6 +5145,7 @@ function ExamTopicPolishPanel({ suggestion }) {
     ? suggestion.sourcePayload.topicMatches
     : []
   const topics = topicMatches.slice(0, 4)
+  const nativeNextAction = getAiEnhancementText(suggestion, 'nativeNextAction')
 
   if (!topics.length) {
     return null
@@ -4933,6 +5188,11 @@ function ExamTopicPolishPanel({ suggestion }) {
           )
         })}
       </div>
+      {nativeNextAction ? (
+        <p className="mt-2 border-t border-white/8 pt-2 text-xs leading-5 text-[color:var(--text-muted)]">
+          <span className="text-[color:var(--text-soft)]">Next:</span> {nativeNextAction}
+        </p>
+      ) : null}
     </div>
   )
 }
@@ -5279,9 +5539,9 @@ function WeatherPolishPanelV2({ suggestion }) {
   const location = cleanDisplayText(suggestion.sourcePayload?.weather?.location || suggestion.sourcePayload?.weatherDiagnostic?.location)
   const hourlyPoints = fullDayPoints
   const daily = notableDays
-  const impact = Number(current.high) >= 90
+  const impact = getAiEnhancementText(suggestion, 'weatherImpactLabel') || (Number(current.high) >= 90
     ? 'Hot today; keep outdoor blocks short.'
-    : cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact')) || 'No major weather issues coming up.'
+    : cleanDisplayText(suggestion.sourcePayload?.scheduleImpactSummary || getEvidenceValue(suggestion, 'Schedule impact')) || 'No major weather issues coming up.')
   const currentCondition = cleanDisplayText(current.condition || suggestion.sourcePayload?.weather?.condition || suggestion.title)
   const currentTemp = Number.isFinite(Number(current.temperature)) ? `${Math.round(Number(current.temperature))}°` : ''
   const feelsLike = Number.isFinite(Number(current.feelsLike)) ? `feels ${Math.round(Number(current.feelsLike))}°` : ''
@@ -5383,11 +5643,11 @@ function HealthPolishPanel({ suggestion }) {
     cleanDisplayText(latestWorkout.sportName || latestWorkout.type || latestWorkout.name),
     latestWorkout.durationMinutes ? `${latestWorkout.durationMinutes} min` : '',
   ].filter(Boolean).join(' · ')
-  const todayUse = workoutToday
+  const todayUse = getAiEnhancementText(suggestion, 'whoopPlanningLabel') || (workoutToday
     ? 'Training is covered. Keep later activity light: walking, mobility, or stretching.'
     : enoughTimeForWorkout
       ? 'Choose a normal workout, climb, lift, walk, or mobility block based on time available.'
-      : 'Too late for a normal workout. Mobility, stretching, or a short walk only if useful.'
+      : 'Too late for a normal workout. Mobility, stretching, or a short walk only if useful.')
 
   return (
     <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3">
@@ -5456,6 +5716,7 @@ function BrownEventPolishPanel({ suggestion }) {
   const why = getDetailItemsByTitle(suggestion, /^Why/i)[0] || getEvidenceValue(suggestion, 'Matches')
   const summary = getDetailItemsByTitle(suggestion, /^Summary$/i)[0]
   const eventUrl = getCardSourceUrl(suggestion)
+  const eventFitLabel = getAiEnhancementText(suggestion, 'eventFitLabel')
 
   return (
     <div className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3 text-sm leading-5">
@@ -5463,6 +5724,7 @@ function BrownEventPolishPanel({ suggestion }) {
       {location ? <p><span className="text-[color:var(--text-soft)]">Location:</span> {location}</p> : null}
       {why ? <p className="mt-1 text-[color:var(--text-muted)]">{why}</p> : null}
       {summary ? <p className="mt-1 line-clamp-2 text-[color:var(--text-muted)]">{summary}</p> : null}
+      {eventFitLabel ? <p className="mt-2 text-xs text-[color:var(--text-primary)]">{eventFitLabel}</p> : null}
       {eventUrl ? (
         <a
           href={eventUrl}
@@ -5559,51 +5821,81 @@ function isAiInsightCard(suggestion) {
   )
 }
 
-function compactAiInlineText(value, maxLength = 260) {
+function compactAiInlineText(value, maxLength = 140) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
 
   if (!text) {
     return ''
   }
 
-  return text.length <= maxLength ? text : `${text.slice(0, maxLength - 3).trimEnd()}...`
+  if (text.length <= maxLength) {
+    return text.replace(/\.\.\.$/, '.')
+  }
+
+  const sentenceMatches = [...text.matchAll(/[.!?](?=\s|$)/g)]
+    .map((match) => match.index)
+    .filter((index) => index >= 70 && index < maxLength)
+  const sentenceEnd = sentenceMatches.length ? sentenceMatches[sentenceMatches.length - 1] : -1
+
+  if (sentenceEnd >= 0) {
+    return text.slice(0, sentenceEnd + 1).trim()
+  }
+
+  const cutAt = Math.max(60, text.lastIndexOf(' ', maxLength - 1))
+  const clipped = text
+    .slice(0, cutAt)
+    .replace(/[\s,;:\u2013\u2014-]+$/g, '')
+    .trim()
+
+  return clipped ? `${clipped}.` : text.slice(0, maxLength).trim()
+}
+
+function normalizeAiInlineText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim()
 }
 
 function getInlineAiInsightDisplay(suggestion = {}) {
+  if (hasNativeAiEnhancement(suggestion)) {
+    return null
+  }
+
   const objectInsight = suggestion.aiInsight && typeof suggestion.aiInsight === 'object'
     ? suggestion.aiInsight
     : {}
   const stringInsight = typeof suggestion.aiInsight === 'string' ? suggestion.aiInsight : ''
-  const insight = compactAiInlineText(objectInsight.insight || stringInsight, 300)
+  const fallbackSuggestion = getAiEnhancementText(suggestion, 'fallbackSuggestion')
+  const insight = normalizeAiInlineText(fallbackSuggestion || objectInsight.insight || stringInsight)
   const suggestedMove = compactAiInlineText(
     suggestion.aiSuggestedMove || objectInsight.suggestedMove,
-    220,
+    85,
   )
   const cleanupSuggestion = compactAiInlineText(
     suggestion.aiCleanupSuggestion || objectInsight.cleanupSuggestion,
-    220,
+    85,
   )
-  const reason = compactAiInlineText(suggestion.aiReason || objectInsight.reason, 220)
+  const reason = compactAiInlineText(
+    suggestion.aiReason || objectInsight.reason,
+    120,
+  )
   const priorityHint = ['low', 'medium', 'high'].includes(
     String(suggestion.aiPriorityHint || objectInsight.priorityHint || '').toLowerCase(),
   )
     ? String(suggestion.aiPriorityHint || objectInsight.priorityHint).toLowerCase()
     : ''
 
-  if (!insight && !suggestedMove && !cleanupSuggestion && !reason && !priorityHint) {
+  if (!insight && !suggestedMove && !cleanupSuggestion) {
     return null
   }
 
   const primaryText =
     insight ||
     suggestedMove ||
-    cleanupSuggestion ||
-    reason ||
-    (priorityHint ? `Priority: ${priorityHint}` : '')
+    cleanupSuggestion
+  const nextText = ''
 
   return {
     insight,
-    suggestedMove,
+    suggestedMove: nextText,
     cleanupSuggestion,
     reason,
     priorityHint,
@@ -5785,7 +6077,6 @@ function SuggestionCard({
   const HandledIcon = commonIconMap.handled
   const MoreIcon = commonIconMap.more
   const SourceIcon = commonIconMap.source
-  const AiInsightIcon = commonIconMap.aiInsight ?? commonIconMap.prompt
   const isAiInsight = isAiInsightCard(suggestion)
   const inlineAiInsight = getInlineAiInsightDisplay(suggestion)
   const isNotificationAiCard = Boolean(suggestion.sourcePayload?.aiGenerated)
@@ -5815,16 +6106,17 @@ function SuggestionCard({
   const hasAiEnrichment = Boolean(
     !isAiInsight &&
       (
+        hasAnyAiEnhancement(suggestion) ||
         inlineAiInsight ||
         suggestion.aiSuggestedMove ||
         suggestion.aiCleanupSuggestion ||
-        suggestion.aiPriorityHint ||
         suggestion.aiSuppressionSuggestion
       ),
   )
   const displayTags = hasAiEnrichment ? [...tags, AI_REVIEWED_TAG] : tags
   const rawExpandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
-  const expandedSections = template ? getPolishedExpandedSections(suggestion, rawExpandedSections) : rawExpandedSections
+  const nativeExpandedSections = applyNativeEnhancementsToExpandedSections(suggestion, rawExpandedSections)
+  const expandedSections = template ? getPolishedExpandedSections(suggestion, nativeExpandedSections) : nativeExpandedSections
   const polishPanel = template ? <CardPolishPanel suggestion={suggestion} template={template} /> : null
 
   const handleDismiss = () => {
@@ -5907,6 +6199,7 @@ function SuggestionCard({
       data-notification-card-type={normalizeCardKind(suggestion.cardType) || getCategoryTag(suggestion)}
       data-notification-render-index={renderIndex ?? undefined}
       data-notification-section={renderSection || undefined}
+      data-ai-native-enhancement-types={hasAnyAiEnhancement(suggestion) ? getAiEnhancementTypes(suggestion).join(',') : undefined}
       onClick={handleCardToggle}
       onKeyDown={handleCardKeyDown}
       role="button"
@@ -6013,38 +6306,22 @@ function SuggestionCard({
 
       {inlineAiInsight ? (
         <div
-          className="mt-2.5 ml-14 rounded-[16px] border border-emerald-100/12 bg-emerald-100/7 px-3 py-2 text-[12px] leading-5 text-[color:var(--text-muted)]"
+          className="mt-2 ml-14 rounded-[12px] border border-emerald-100/10 bg-emerald-100/6 px-2.5 py-1.5 text-[12px] leading-5 text-[color:var(--text-muted)]"
           data-ai-inline-insight-card-id={suggestion.id}
           data-ai-inline-insight-text={inlineAiInsight.insight || inlineAiInsight.primaryText}
           data-no-card-toggle
         >
-          <div className="flex items-start gap-2">
-            {createElement(AiInsightIcon, {
-              className: 'mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-100/80',
-              strokeWidth: 1.8,
-            })}
-            <div className="min-w-0">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-emerald-100/80">
+          <div className="flex items-start gap-1.5">
+            <div className="min-w-0 whitespace-normal break-words">
+              <p className="inline text-[11px] font-semibold text-emerald-100/82">
                 {AI_REVIEWED_TAG}
               </p>
-              <p className="font-medium text-[color:var(--text-primary)]">
+              <p className="ml-1.5 inline font-medium text-[color:var(--text-primary)]">
                 {inlineAiInsight.primaryText}
               </p>
               {inlineAiInsight.suggestedMove && inlineAiInsight.suggestedMove !== inlineAiInsight.primaryText ? (
-                <p className="mt-1 text-[11px] text-[color:var(--text-soft)]">
-                  Move: {inlineAiInsight.suggestedMove}
-                </p>
-              ) : null}
-              {inlineAiInsight.cleanupSuggestion && inlineAiInsight.cleanupSuggestion !== inlineAiInsight.primaryText ? (
-                <p className="mt-1 text-[11px] text-[color:var(--text-soft)]">
-                  Cleanup: {inlineAiInsight.cleanupSuggestion}
-                </p>
-              ) : null}
-              {(inlineAiInsight.reason && inlineAiInsight.reason !== inlineAiInsight.primaryText) || inlineAiInsight.priorityHint ? (
-                <p className="mt-1 text-[11px] text-[color:var(--text-soft)]">
-                  {inlineAiInsight.priorityHint ? `Priority: ${inlineAiInsight.priorityHint}` : ''}
-                  {inlineAiInsight.priorityHint && inlineAiInsight.reason && inlineAiInsight.reason !== inlineAiInsight.primaryText ? ' / ' : ''}
-                  {inlineAiInsight.reason && inlineAiInsight.reason !== inlineAiInsight.primaryText ? `Why: ${inlineAiInsight.reason}` : ''}
+                <p className="mt-0.5 text-[11px] text-[color:var(--text-soft)]">
+                  Next: {inlineAiInsight.suggestedMove}
                 </p>
               ) : null}
             </div>
@@ -6259,7 +6536,6 @@ function SourceNotificationGroups({
 
 export default function SuggestionFeed({
   activeSuggestionsTab,
-  aiStatus = 'idle',
   actionNotice,
   canRefreshAi = false,
   canUndo,
@@ -6332,7 +6608,6 @@ export default function SuggestionFeed({
     : 'Refresh AI insights'
   const aiRefreshTitle = [
     aiRefreshLabel,
-    aiStatus ? `Status: ${aiStatus}` : '',
     aiRefreshTimestamp ? `Last AI refresh: ${aiRefreshTimestamp}` : '',
   ].filter(Boolean).join('. ')
   const recordRenderError = (error, errorInfo = null) => {

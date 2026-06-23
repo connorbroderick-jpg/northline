@@ -134,6 +134,7 @@ import {
   buildAIInsightCardsFromOutput,
   buildAIInsightInput,
   buildAIOutputDiagnostic,
+  collectVolatileFieldPaths,
   createContentHash,
   createSemanticHash,
   normalizeAIInsightOutput,
@@ -147,6 +148,7 @@ const DAY_IN_MS = 24 * 60 * 60 * 1000
 const SOURCE_AUTO_REFRESH_INTERVAL_MS = 10 * 60 * 1000
 const SOURCE_REFRESH_DEBOUNCE_MS = 30 * 1000
 const AI_AUTO_REFRESH_COOLDOWN_MINUTES = Math.round(AI_AUTO_REFRESH_COOLDOWN_MS / 60000)
+const AI_AUTO_REFRESH_ENABLED = false
 const DEFAULT_FOCUS_GOAL_MINUTES = 240
 const DEFAULT_PROMPT_TEXT = 'Ask Northline what to do next...'
 const WORDMARK_SRC = '/brand/northline-wordmark.svg'
@@ -401,7 +403,20 @@ function getInlineAiInsightTextForDiagnostic(card = {}) {
   const objectInsight = card.aiInsight && typeof card.aiInsight === 'object'
     ? card.aiInsight
     : {}
+  const aiEnhancements = card.aiEnhancements && typeof card.aiEnhancements === 'object'
+    ? card.aiEnhancements
+    : objectInsight.aiEnhancements && typeof objectInsight.aiEnhancements === 'object'
+      ? objectInsight.aiEnhancements
+      : {}
   const values = [
+    aiEnhancements.subtitleAddOn,
+    aiEnhancements.nativeNextAction,
+    aiEnhancements.nativeTimingHint,
+    aiEnhancements.nativeCleanupHint,
+    aiEnhancements.eventFitLabel,
+    aiEnhancements.weatherImpactLabel,
+    aiEnhancements.whoopPlanningLabel,
+    aiEnhancements.fallbackSuggestion,
     typeof card.aiInsight === 'string' ? card.aiInsight : '',
     objectInsight.insight,
     card.aiSuggestedMove || objectInsight.suggestedMove,
@@ -418,12 +433,56 @@ function getInlineAiInsightTextForDiagnostic(card = {}) {
 function hasInlineAiInsightFields(card = {}) {
   return Boolean(
     card.hasAiInsight ||
+      card.aiEnhancements ||
       card.aiInsight ||
       card.aiSuggestedMove ||
       card.aiCleanupSuggestion ||
       card.aiPriorityHint ||
       card.aiReason
   )
+}
+
+function getNativeAIEnhancementEntriesForDiagnostic(card = {}) {
+  const objectInsight = card.aiInsight && typeof card.aiInsight === 'object'
+    ? card.aiInsight
+    : {}
+  const enhancements = card.aiEnhancements && typeof card.aiEnhancements === 'object'
+    ? card.aiEnhancements
+    : objectInsight.aiEnhancements && typeof objectInsight.aiEnhancements === 'object'
+      ? objectInsight.aiEnhancements
+      : {}
+  const entries = []
+  const pushText = (enhancementType, text) => {
+    const value = String(text ?? '').replace(/\s+/g, ' ').trim()
+
+    if (value) {
+      entries.push({
+        cardId: String(card.id ?? ''),
+        cardTitle: String(card.title ?? ''),
+        enhancementType,
+        text: value,
+      })
+    }
+  }
+
+  pushText('subtitleAddOn', enhancements.subtitleAddOn)
+  pushText('nativeNextAction', enhancements.nativeNextAction)
+  pushText('nativeTimingHint', enhancements.nativeTimingHint)
+  pushText('nativeCleanupHint', enhancements.nativeCleanupHint)
+  pushText('eventFitLabel', enhancements.eventFitLabel)
+  pushText('weatherImpactLabel', enhancements.weatherImpactLabel)
+  pushText('whoopPlanningLabel', enhancements.whoopPlanningLabel)
+  pushText('fallbackSuggestion', enhancements.fallbackSuggestion)
+
+  for (const plan of Array.isArray(enhancements.scheduleBlockPlans) ? enhancements.scheduleBlockPlans : []) {
+    pushText('scheduleBlockPlan', plan?.label)
+  }
+
+  for (const plan of Array.isArray(enhancements.lookAheadDayPlans) ? enhancements.lookAheadDayPlans : []) {
+    pushText('lookAheadDayPlan', plan?.label)
+  }
+
+  return entries
 }
 
 function getDomVerifiedAiInlineDisplayDiagnostic(diagnostic = {}) {
@@ -470,6 +529,60 @@ function getDomVerifiedAiInlineDisplayDiagnostic(diagnostic = {}) {
           String(element.getAttribute('data-ai-inline-insight-card-id') ?? '') === String(diagnostic.lookAheadCardId),
         ),
     ),
+  }
+}
+
+function getAiInsightRenderDiagnostic() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {
+      aiInsightLineClamp: 'unknown',
+      aiInsightWraps: true,
+      overflowHiddenApplied: false,
+      expandedShowsFullInsight: false,
+      clippedInsightDetected: false,
+    }
+  }
+
+  const blocks = Array.from(document.querySelectorAll('[data-ai-inline-insight-card-id]'))
+  const details = blocks.map((block) => {
+    const style = window.getComputedStyle(block)
+    const text = String(block.getAttribute('data-ai-inline-insight-text') || block.textContent || '').trim()
+    const lineClamp = style.webkitLineClamp || style.lineClamp || 'none'
+    const overflowHidden = style.overflow === 'hidden' || style.overflowY === 'hidden'
+    const nowrap = style.whiteSpace === 'nowrap'
+    const clippedByBox = block.scrollHeight > block.clientHeight + 2 || block.scrollWidth > block.clientWidth + 2
+    const clippedByText = /\.\.\.$/.test(text) || /(?:\bin your open|\byour open|\bin the open)$/i.test(text)
+
+    return {
+      cardId: block.getAttribute('data-ai-inline-insight-card-id') || '',
+      lineClamp,
+      whiteSpace: style.whiteSpace,
+      overflow: style.overflow,
+      overflowY: style.overflowY,
+      textLength: text.length,
+      overflowHidden,
+      nowrap,
+      clippedByBox,
+      clippedByText,
+    }
+  })
+  const clippedInsightDetected = details.some((detail) =>
+    detail.nowrap ||
+      detail.clippedByBox ||
+      detail.clippedByText ||
+      (detail.overflowHidden && detail.lineClamp !== 'none' && detail.lineClamp !== '2'),
+  )
+
+  return {
+    aiInsightLineClamp: details.some((detail) => detail.lineClamp && detail.lineClamp !== 'none')
+      ? [...new Set(details.map((detail) => detail.lineClamp))]
+      : 'none',
+    aiInsightWraps: details.every((detail) => !detail.nowrap),
+    overflowHiddenApplied: details.some((detail) => detail.overflowHidden),
+    expandedShowsFullInsight: !clippedInsightDetected,
+    clippedInsightDetected,
+    details,
+    inspectedInlineInsights: details,
   }
 }
 
@@ -526,11 +639,13 @@ function getAiCreatedCardSuppressionResult(output, deterministicCards = []) {
       id: 'dailyBrief',
       title: output.dailyBrief.title || 'Daily brief',
       type: 'daily_brief',
+      originalType: 'dailyBrief',
       reason: 'Daily guidance belongs on Today Schedule when a Today Schedule card exists.',
     })
   }
 
   for (const card of aiCards) {
+    const originalType = String(card.type ?? '').trim()
     const type = normalizeCardKindForAiInline(card.type)
     const text = [
       card.title,
@@ -540,15 +655,12 @@ function getAiCreatedCardSuppressionResult(output, deterministicCards = []) {
     const relatedCardIds = Array.isArray(card.relatedCardIds)
       ? card.relatedCardIds.map((id) => String(id)).filter(Boolean)
       : []
-    const duplicatesInlineTarget = relatedCardIds.some((id) => inlineTargetIds.has(id))
+    const redirectedToCardId = relatedCardIds.find((id) => inlineTargetIds.has(id)) || ''
+    const duplicatesInlineTarget = Boolean(redirectedToCardId)
     const reasons = []
 
-    if (!inlineTargetIds.size) {
-      reasons.push('No valid inline cardInsights; standalone AI cards are suppressed.')
-    }
-
-    if (type !== 'cleanup' && type !== 'pattern') {
-      reasons.push('Temporary standalone AI cards are restricted to one non-duplicate pattern/cleanup card while inline insights are validated.')
+    if (!['pattern', 'cleanup', 'warning', 'tradeoff'].includes(type)) {
+      reasons.push('Standalone AI cards are limited to pattern, cleanup, warning, or tradeoff insights.')
     }
 
     if (
@@ -574,7 +686,7 @@ function getAiCreatedCardSuppressionResult(output, deterministicCards = []) {
     }
 
     if (kept.length >= 1) {
-      reasons.push('Only one standalone pattern/cleanup card is allowed in this pass.')
+      reasons.push('Only one standalone AI-created card is allowed by default.')
     }
 
     if (reasons.length) {
@@ -582,7 +694,9 @@ function getAiCreatedCardSuppressionResult(output, deterministicCards = []) {
         id: card.id || card.title || type || 'ai-created-card',
         title: card.title || '',
         type,
+        originalType,
         reason: [...new Set(reasons)].join(' '),
+        redirectedToCardId: redirectedToCardId || undefined,
       })
       continue
     }
@@ -1265,6 +1379,144 @@ function getMinutesSinceIso(value, now = Date.now()) {
   return Math.max(0, Math.round((now - timestamp) / 60000))
 }
 
+function getAiPlanningTimePeriod(date = new Date()) {
+  const hour = date.getHours()
+
+  if (hour < 5) {
+    return 'late_night'
+  }
+
+  if (hour < 12) {
+    return 'morning'
+  }
+
+  if (hour < 17) {
+    return 'afternoon'
+  }
+
+  if (hour < 22) {
+    return 'evening'
+  }
+
+  return 'late_night'
+}
+
+function toDiagnosticSummaryList(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item ?? '').trim()).filter(Boolean)
+  }
+
+  const text = String(value ?? '').trim()
+
+  return text ? [text] : []
+}
+
+function createInitialAiRefreshDiagnosticCounters() {
+  return {
+    aiRefreshCheckCountSinceLoad: 0,
+    aiModelCallCountSinceLoad: 0,
+    aiEndpointCallCountSinceLoad: 0,
+    lastRefreshCheckAt: null,
+    lastModelCallAt: null,
+    lastEndpointCallAt: null,
+    lastUiMergeAt: null,
+    lastDecision: 'skipped-no-semantic-change',
+  }
+}
+
+const AI_REFRESH_TRACE_WINDOW_MS = 10 * 60 * 1000
+
+function createInitialAiRefreshCallerTrace() {
+  return {
+    attemptedRefreshCountLast10Min: 0,
+    actualAiApiCallCountLast10Min: 0,
+    lastAttemptedRefreshes: [],
+    activeIntervalsOrTimers: [
+      {
+        name: 'appClock',
+        intervalMs: 60000,
+        callsAiDirectly: false,
+        note: 'Updates UI time labels only; must not call AI.',
+      },
+      {
+        name: 'sourceAutoRefresh',
+        intervalMs: SOURCE_AUTO_REFRESH_INTERVAL_MS,
+        callsAiDirectly: false,
+        note: 'Refreshes deterministic sources only.',
+      },
+      {
+        name: 'scheduleSubtitleTicker',
+        intervalMs: 30000,
+        callsAiDirectly: false,
+        note: 'Card subtitle display only.',
+      },
+    ],
+    aiIntervalExists: false,
+    nonAiRefreshCallsAiDirectly: false,
+    minuteTickerInAiDependencies: false,
+    previousMinuteRefreshCause:
+      'The previous automatic AI effect could be reached by minute-level app clock and remaining-time updates; the current refresh key uses source/planning signatures and coarse local time only.',
+    lastTriggerSource: null,
+    lastBlockedReason: null,
+  }
+}
+
+function pruneAiRefreshEvents(events, nowMs = Date.now()) {
+  return (Array.isArray(events) ? events : []).filter((event) => {
+    const eventMs = new Date(event.time).getTime()
+    return Number.isFinite(eventMs) && nowMs - eventMs <= AI_REFRESH_TRACE_WINDOW_MS
+  })
+}
+
+function summarizeAiRefreshCallerTrace(trace, nowMs = Date.now()) {
+  const lastAttemptedRefreshes = pruneAiRefreshEvents(trace?.lastAttemptedRefreshes, nowMs)
+  const actualAiApiCallCountLast10Min = lastAttemptedRefreshes.filter((event) => event.apiCallHappened).length
+
+  return {
+    ...createInitialAiRefreshCallerTrace(),
+    ...(trace ?? {}),
+    attemptedRefreshCountLast10Min: lastAttemptedRefreshes.length,
+    actualAiApiCallCountLast10Min,
+    lastAttemptedRefreshes: lastAttemptedRefreshes.slice(-12),
+  }
+}
+
+function recordAiRefreshCallerTrace(traceRef, event = {}) {
+  if (!traceRef?.current) {
+    return null
+  }
+
+  const now = new Date()
+  const nextEvent = {
+    time: now.toISOString(),
+    triggerSource: event.triggerSource || 'unknown',
+    caller: event.caller || 'unknown',
+    reason: event.reason || '',
+    semanticHash: event.semanticHash || '',
+    previousSemanticHash: event.previousSemanticHash || '',
+    hashChanged: Boolean(event.hashChanged),
+    allowed: Boolean(event.allowed),
+    cooldownBlocked: Boolean(event.cooldownBlocked),
+    manualRefresh: Boolean(event.manualRefresh),
+    nonAiRefreshReason: event.nonAiRefreshReason || '',
+    blockedReason: event.blockedReason || '',
+    apiCallHappened: Boolean(event.apiCallHappened),
+  }
+  const lastAttemptedRefreshes = pruneAiRefreshEvents(
+    [...(traceRef.current.lastAttemptedRefreshes ?? []), nextEvent],
+    now.getTime(),
+  )
+
+  traceRef.current = summarizeAiRefreshCallerTrace({
+    ...traceRef.current,
+    lastAttemptedRefreshes,
+    lastTriggerSource: nextEvent.triggerSource,
+    lastBlockedReason: nextEvent.blockedReason || null,
+  }, now.getTime())
+
+  return nextEvent
+}
+
 function getRefreshTraceBase({
   currentSemanticHash = '',
   previousSemanticHash = '',
@@ -1298,14 +1550,17 @@ function getRefreshTraceBase({
 }
 
 function getCardSummarySignature(card = {}) {
+  const cardType = String(card.type ?? '').toLowerCase()
+  const includeDueDate = cardType !== 'data_issue'
+
   return [
     card.id,
     card.type,
     card.section,
     card.title,
     card.status,
-    card.dueDate,
-    card.practicalDueDate,
+    includeDueDate ? card.dueDate : '',
+    includeDueDate ? card.practicalDueDate : '',
     card.priority,
     card.daysOverdue,
     card.daysSinceDate,
@@ -1335,7 +1590,6 @@ function summarizeAIInsightInputForRefresh(input = {}) {
     healthContextSignature: stableStringify(stripVolatileFields(input.healthContext ?? {})),
     weatherImpactSignatures: (input.weatherImpacts ?? []).map((impact) => stableStringify(stripVolatileFields(impact))).sort(),
     examTopicReadinessSignatures: (input.examTopicReadiness ?? []).map((topic) => stableStringify(stripVolatileFields(topic))).sort(),
-    cardHistorySignatures: (input.cardHistory ?? []).map((pattern) => stableStringify(stripVolatileFields(pattern))).sort(),
   }
 }
 
@@ -1361,7 +1615,6 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
   const waitingItemsChanged = arrayChanged(previousSummary.staleWaitingItemSignatures, currentSummary.staleWaitingItemSignatures)
   const healthContextChanged = (previousSummary.healthContextSignature ?? '') !== (currentSummary.healthContextSignature ?? '')
   const weatherImpactsChanged = arrayChanged(previousSummary.weatherImpactSignatures, currentSummary.weatherImpactSignatures)
-  const cardHistoryChanged = arrayChanged(previousSummary.cardHistorySignatures, currentSummary.cardHistorySignatures)
   const changedLabels = [
     localDateChanged ? 'local date' : '',
     activeCardsChanged ? 'active cards' : '',
@@ -1374,7 +1627,6 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     waitingItemsChanged ? 'stale waiting items' : '',
     healthContextChanged ? 'WHOOP planning context' : '',
     weatherImpactsChanged ? 'weather impacts' : '',
-    cardHistoryChanged ? 'card history patterns' : '',
   ].filter(Boolean)
 
   return {
@@ -1389,7 +1641,6 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     waitingItemsChanged,
     healthContextChanged,
     weatherImpactsChanged,
-    cardHistoryChanged,
     hasMajorSemanticChange: changedLabels.length > 0,
     semanticDiffSummary: changedLabels.length
       ? `Changed: ${changedLabels.join(', ')}.`
@@ -2845,6 +3096,8 @@ function App() {
   const lastAiInsightAttemptRef = useRef(null)
   const lastAutomaticAiRefreshAtRef = useRef(aiInsightCache.generatedAt || null)
   const aiRefreshTraceRef = useRef(null)
+  const aiRefreshDiagnosticCountersRef = useRef(createInitialAiRefreshDiagnosticCounters())
+  const aiRefreshCallerTraceRef = useRef(createInitialAiRefreshCallerTrace())
   const refreshNotificationAiInsightsRef = useRef(null)
   const currentAIInsightInputSummaryRef = useRef(null)
   const aiSemanticDiffRef = useRef(null)
@@ -2852,6 +3105,7 @@ function App() {
   const sourceHashesRef = useRef({})
   const snapshotHashRef = useRef('')
   const nonAiCardsHashRef = useRef('')
+  const cardHistoryUpdateKeyRef = useRef('')
   const lastSourceRefreshRequestAtRef = useRef(0)
   const sourceSnapshotCacheInvalidatedRef = useRef(Boolean(sourceSnapshotCache.invalidated))
   const initialSourceSnapshotCacheUsedRef = useRef(
@@ -2864,6 +3118,7 @@ function App() {
   const latestSourceRefreshSummaryRef = useRef(null)
   const sourceRefreshAttemptedThisLoadRef = useRef(false)
   const sourceAutoRefreshOpenCheckScheduledRef = useRef(false)
+  const startupAiRefreshAttemptedRef = useRef(false)
   const autoDailyBriefingInProgressRef = useRef(false)
   const autoDailyBriefingOpenCheckScheduledRef = useRef(false)
   const maybeAutoRefreshSourcesRef = useRef(null)
@@ -4204,9 +4459,22 @@ function App() {
     () => createContentHash(allTabSuggestions.map((card) => stripVolatileFields(card))),
     [allTabSuggestions],
   )
+  const aiPlanningDateKey = getDateKey(now)
+  const aiPlanningTimePeriod = getAiPlanningTimePeriod(now)
+  const aiPlanningNow = useMemo(() => {
+    const [year, month, day] = aiPlanningDateKey.split('-').map((part) => Number(part))
+    const planningHourByPeriod = {
+      late_night: 0,
+      morning: 5,
+      afternoon: 12,
+      evening: 17,
+    }
+
+    return new Date(year, month - 1, day, planningHourByPeriod[aiPlanningTimePeriod] ?? 0)
+  }, [aiPlanningDateKey, aiPlanningTimePeriod])
   const cardHistorySummaries = useMemo(
-    () => summarizeCardHistory(cardHistoryStore, now),
-    [cardHistoryStore, now],
+    () => summarizeCardHistory(cardHistoryStore, aiPlanningNow),
+    [aiPlanningNow, cardHistoryStore],
   )
   const aiPreferenceSummaryForNotifications = useMemo(
     () =>
@@ -4214,15 +4482,15 @@ function App() {
         localPreferences: aiPreferenceProfile,
         settingsRows: googleSheetsState.tabs.settings,
         feedbackState: insightFeedbackState,
-        now,
+        now: aiPlanningNow,
       }),
-    [aiPreferenceProfile, googleSheetsState.tabs.settings, insightFeedbackState, now],
+    [aiPlanningNow, aiPreferenceProfile, googleSheetsState.tabs.settings, insightFeedbackState],
   )
   const aiInsightInputResult = useMemo(
     () =>
       buildAIInsightInput({
         cards: allTabSuggestions,
-        now,
+        now: aiPlanningNow,
         whoopState,
         weather,
         cardHistorySummaries,
@@ -4232,7 +4500,7 @@ function App() {
       aiPreferenceSummaryForNotifications,
       allTabSuggestions,
       cardHistorySummaries,
-      now,
+      aiPlanningNow,
       weather,
       whoopState,
     ],
@@ -4246,10 +4514,13 @@ function App() {
         .filter(Boolean),
     [aiInsightInput.mandatoryInsightTargets],
   )
-  const semanticHash = useMemo(() => createSemanticHash(aiInsightInput), [aiInsightInput])
   const currentAIInsightInputSummary = useMemo(
     () => summarizeAIInsightInputForRefresh(aiInsightInput),
     [aiInsightInput],
+  )
+  const semanticHash = useMemo(
+    () => createSemanticHash(currentAIInsightInputSummary),
+    [currentAIInsightInputSummary],
   )
   const aiSemanticDiff = useMemo(
     () => diffAIInsightInputSummaries(aiInsightCache.inputSummary ?? {}, currentAIInsightInputSummary),
@@ -4278,9 +4549,11 @@ function App() {
     () =>
       normalizeAIInsightOutput(cachedAiOutput, {
         targetCardIds: allTabSuggestions.map((card) => card.id),
+        targetCards: allTabSuggestions,
         mandatoryTargetIds: mandatoryAiTargetIds,
+        maxInlineInsights: aiInputDiagnostic.maxInlineInsights,
       }),
-    [allTabSuggestions, cachedAiOutput, mandatoryAiTargetIds],
+    [allTabSuggestions, aiInputDiagnostic.maxInlineInsights, cachedAiOutput, mandatoryAiTargetIds],
   )
   const aiCreatedCardSuppressionResult = useMemo(
     () => getAiCreatedCardSuppressionResult(normalizedAiOutput, allTabSuggestions),
@@ -4421,6 +4694,10 @@ function App() {
   useEffect(() => {
     const previousHash = nonAiCardsHashRef.current
     const nonAiCardsChanged = Boolean(previousHash && previousHash !== deterministicCardsHash)
+    const cardHistoryUpdateKey = createContentHash({
+      cards: deterministicCardsHash,
+      actions: stripVolatileFields(cardActionState),
+    })
 
     nonAiCardsHashRef.current = deterministicCardsHash
     setRefreshDiagnostic((currentDiagnostic) => ({
@@ -4428,6 +4705,11 @@ function App() {
       nonAiCardsChanged,
     }))
 
+    if (cardHistoryUpdateKeyRef.current === cardHistoryUpdateKey) {
+      return
+    }
+
+    cardHistoryUpdateKeyRef.current = cardHistoryUpdateKey
     const historyUpdate = updateCardHistoryStore(
       cardHistoryStoreRef.current,
       allTabSuggestions,
@@ -4445,6 +4727,7 @@ function App() {
     async ({ manual = false, reason = 'semantic_change' } = {}) => {
       const currentCache = aiInsightCacheRef.current
       const nowMs = Date.now()
+      const refreshCheckAt = new Date(nowMs).toISOString()
       const lastAiRefreshAt = lastAutomaticAiRefreshAtRef.current || currentCache.generatedAt || null
       const cacheLocalDate = currentCache.localDate ||
         (currentCache.generatedAt ? getDateKey(new Date(currentCache.generatedAt)) : '')
@@ -4455,6 +4738,28 @@ function App() {
           cacheLocalDate !== aiInsightInput.localDate,
       )
       const triggerReason = isNewLocalDay && !manual ? 'new_day' : reason
+      const recordRefreshAttempt = (details = {}) =>
+        recordAiRefreshCallerTrace(aiRefreshCallerTraceRef, {
+          triggerSource: manual ? 'manual' : details.triggerSource || 'refresh_function',
+          caller: details.caller || 'src/App.jsx:refreshNotificationAiInsights',
+          reason: details.reason || triggerReason,
+          semanticHash,
+          previousSemanticHash: currentCache.semanticHash || currentCache.previousSemanticHash || '',
+          hashChanged: semanticHashChanged,
+          cooldownBlocked: Boolean(details.cooldownBlocked),
+          manualRefresh: manual,
+          nonAiRefreshReason: details.nonAiRefreshReason || '',
+          allowed: Boolean(details.allowed),
+          blockedReason: details.blockedReason || '',
+          apiCallHappened: Boolean(details.apiCallHappened),
+        })
+      aiRefreshDiagnosticCountersRef.current = {
+        ...aiRefreshDiagnosticCountersRef.current,
+        aiRefreshCheckCountSinceLoad:
+          aiRefreshDiagnosticCountersRef.current.aiRefreshCheckCountSinceLoad + 1,
+        lastRefreshCheckAt: refreshCheckAt,
+        lastDecision: manual ? 'manual-refresh' : aiRefreshDiagnosticCountersRef.current.lastDecision,
+      }
       const setTrace = (patch = {}) => {
         const nextTrace = {
           ...getRefreshTraceBase({
@@ -4477,12 +4782,21 @@ function App() {
       }
 
       if (aiInlineFixtureResult.enabled) {
+        recordRefreshAttempt({
+          allowed: false,
+          blockedReason: 'dev_inline_fixture',
+        })
         setTrace({
           aiRefreshTriggered: false,
           aiRefreshReason: 'dev_inline_fixture',
           semanticDiffSummary: 'AI inline fixture is enabled; model refresh is bypassed to test deterministic-card rendering.',
           whyAiDidNotRefresh: 'Dev inline fixture is active.',
+          lastDecision: 'skipped-no-semantic-change',
         })
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastDecision: 'skipped-no-semantic-change',
+        }
         setAiInsightRuntimeState((currentState) => ({
           ...currentState,
           status: 'cached',
@@ -4499,13 +4813,22 @@ function App() {
         currentCache.semanticHash === semanticHash &&
         currentCache.output
       ) {
+        recordRefreshAttempt({
+          allowed: false,
+          blockedReason: 'cache_matches_current_semantic_hash',
+        })
         setTrace({
           aiRefreshTriggered: false,
           aiRefreshReason: 'cache_hit',
           semanticDiffSummary: 'No meaningful planning context changes; reused cached AI output.',
           reasonItWouldHaveRefreshedBeforeFix:
             'The previous auto effect could re-run when minute-level input objects changed even though the semantic hash matched.',
+          lastDecision: 'reused-cache',
         })
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastDecision: 'reused-cache',
+        }
         setAiInsightRuntimeState((currentState) => ({
           ...currentState,
           status: 'cached',
@@ -4524,13 +4847,22 @@ function App() {
         lastAttempt?.semanticHash === semanticHash &&
         lastAttempt.status === 'error'
       ) {
+        recordRefreshAttempt({
+          allowed: false,
+          blockedReason: 'previous_error_same_semantic_hash',
+        })
         setTrace({
           aiRefreshTriggered: false,
           aiRefreshReason: lastAttempt.reason || triggerReason,
           semanticDiffSummary: 'Previous AI attempt failed for the same semantic hash; not retrying automatically.',
           reasonItWouldHaveRefreshedBeforeFix:
             'The previous auto effect could retry the same failed semantic hash after every minute clock update.',
+          lastDecision: 'skipped-no-semantic-change',
         })
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastDecision: 'skipped-no-semantic-change',
+        }
         setAiInsightRuntimeState((currentState) => ({
           ...currentState,
           status: 'error',
@@ -4543,13 +4875,22 @@ function App() {
       }
 
       if (aiInsightRefreshInProgressRef.current) {
+        recordRefreshAttempt({
+          allowed: false,
+          blockedReason: 'refresh_in_progress',
+        })
         setTrace({
           aiRefreshTriggered: false,
           aiRefreshReason: triggerReason,
           semanticDiffSummary: 'AI refresh already in progress; duplicate request skipped.',
           reasonItWouldHaveRefreshedBeforeFix:
             'Overlapping refresh attempts were possible when app state changed while a request was still pending.',
+          lastDecision: 'skipped-no-semantic-change',
         })
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastDecision: 'skipped-no-semantic-change',
+        }
         return { status: 'skipped', reason: 'in_progress' }
       }
 
@@ -4557,13 +4898,17 @@ function App() {
       const cooldownBlocked = Boolean(
           !manual &&
           !isNewLocalDay &&
-          !semanticHashChanged &&
           !aiSemanticDiff.hasMajorSemanticChange &&
           minutesSinceLastAiRefresh !== null &&
           minutesSinceLastAiRefresh < AI_AUTO_REFRESH_COOLDOWN_MINUTES,
       )
 
       if (cooldownBlocked) {
+        recordRefreshAttempt({
+          allowed: false,
+          cooldownBlocked: true,
+          blockedReason: 'cooldown_blocked',
+        })
         setTrace({
           aiRefreshTriggered: false,
           aiRefreshReason: triggerReason,
@@ -4575,7 +4920,12 @@ function App() {
               : 'Planning context changed, but automatic AI refresh is inside the 30-minute cooldown. Manual refresh remains available.',
           reasonItWouldHaveRefreshedBeforeFix:
             'The previous path had no automatic AI cooldown, so minute-level app ticks or source refreshes could repeatedly attempt AI refresh.',
+          lastDecision: 'skipped-cooldown',
         })
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastDecision: 'skipped-cooldown',
+        }
         setAiInsightRuntimeState((currentState) => ({
           ...currentState,
           status: currentCache.output ? 'cached' : 'idle',
@@ -4587,16 +4937,25 @@ function App() {
         return { status: 'skipped', reason: 'cooldown_blocked' }
       }
 
-      if (backendStatusRef.current.status !== 'connected') {
+      if (!manual && backendStatusRef.current.status !== 'connected') {
         const errorMessage = backendStatusRef.current.error || 'AI insights need the local backend to be running.'
 
+        recordRefreshAttempt({
+          allowed: false,
+          blockedReason: 'backend_offline',
+        })
         setTrace({
           aiRefreshTriggered: false,
           aiRefreshReason: triggerReason,
           semanticDiffSummary: 'Local backend is not connected; deterministic cards continue without AI refresh.',
           reasonItWouldHaveRefreshedBeforeFix:
             'The old path could keep re-checking backend availability after minute-level input changes.',
+          lastDecision: 'skipped-no-semantic-change',
         })
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastDecision: 'skipped-no-semantic-change',
+        }
         setAiInsightRuntimeState((currentState) => ({
           ...currentState,
           status: 'error',
@@ -4609,6 +4968,11 @@ function App() {
       }
 
       aiInsightRefreshInProgressRef.current = true
+      recordRefreshAttempt({
+        allowed: true,
+        apiCallHappened: true,
+        triggerSource: manual ? 'manual' : isNewLocalDay ? 'new_day' : 'automatic_semantic_change',
+      })
       setTrace({
         aiModelCalled: true,
         aiRefreshTriggered: true,
@@ -4620,7 +4984,15 @@ function App() {
           : semanticHashChanged || aiSemanticDiff.hasMajorSemanticChange
             ? 'Meaningful planning context changed and cooldown allows automatic refresh.'
             : 'No prior AI cache exists; running initial AI refresh.',
+        lastDecision: manual ? 'manual-refresh' : 'model-called',
       })
+      aiRefreshDiagnosticCountersRef.current = {
+        ...aiRefreshDiagnosticCountersRef.current,
+        aiEndpointCallCountSinceLoad:
+          aiRefreshDiagnosticCountersRef.current.aiEndpointCallCountSinceLoad + 1,
+        lastEndpointCallAt: new Date().toISOString(),
+        lastDecision: manual ? 'manual-refresh' : 'model-called',
+      }
       lastAiInsightAttemptRef.current = {
         semanticHash,
         attemptedAt: new Date().toISOString(),
@@ -4642,9 +5014,19 @@ function App() {
           aiInsightInput,
           settings: aiUsageSettings,
         })
+        if (response.diagnostic?.modelCalled !== false && response.status === 'live') {
+          aiRefreshDiagnosticCountersRef.current = {
+            ...aiRefreshDiagnosticCountersRef.current,
+            aiModelCallCountSinceLoad:
+              aiRefreshDiagnosticCountersRef.current.aiModelCallCountSinceLoad + 1,
+            lastModelCallAt: response.generatedAt ?? new Date().toISOString(),
+          }
+        }
         const normalizedOutput = normalizeAIInsightOutput(response.output, {
           targetCardIds: allTabSuggestions.map((card) => card.id),
+          targetCards: allTabSuggestions,
           mandatoryTargetIds: mandatoryAiTargetIds,
+          maxInlineInsights: aiInputDiagnostic.maxInlineInsights,
         })
         const invalidOutputMessage = normalizedOutput.isValid
           ? ''
@@ -4706,7 +5088,16 @@ function App() {
           whyAiDidNotRefresh: responseStatus === 'updated'
             ? ''
             : 'AI response was rejected because it did not satisfy required inline insight targets.',
+          lastDecision: responseStatus === 'updated'
+            ? manual ? 'manual-refresh' : 'model-called'
+            : 'skipped-no-semantic-change',
         })
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastDecision: responseStatus === 'updated'
+            ? manual ? 'manual-refresh' : 'model-called'
+            : 'skipped-no-semantic-change',
+        }
         return { status: responseStatus }
       } catch (error) {
         const safeError = sanitizeDiagnosticMessage(
@@ -4741,6 +5132,7 @@ function App() {
           aiRefreshTriggered: false,
           aiRefreshReason: triggerReason,
           semanticDiffSummary: 'AI refresh failed safely; deterministic cards remain visible.',
+          lastDecision: manual ? 'manual-refresh' : 'model-called',
         })
         return { status: 'error', reason: 'request_failed' }
       } finally {
@@ -4750,6 +5142,7 @@ function App() {
     [
       aiInsightInput,
       aiInlineFixtureResult.enabled,
+      aiInputDiagnostic.maxInlineInsights,
       aiSemanticDiff,
       aiUsageSettings,
       allTabSuggestions,
@@ -4768,10 +5161,33 @@ function App() {
       const currentCache = aiInsightCacheRef.current
       const latestInputSummary = currentAIInsightInputSummaryRef.current ?? {}
       const latestSemanticDiff = aiSemanticDiffRef.current ?? {}
+      const checkedAt = new Date().toISOString()
+      const previousSemanticHash = currentCache.semanticHash || currentCache.previousSemanticHash || ''
+
+      aiRefreshDiagnosticCountersRef.current = {
+        ...aiRefreshDiagnosticCountersRef.current,
+        aiRefreshCheckCountSinceLoad:
+          aiRefreshDiagnosticCountersRef.current.aiRefreshCheckCountSinceLoad + 1,
+        lastRefreshCheckAt: checkedAt,
+        lastDecision: patch.lastDecision || aiRefreshDiagnosticCountersRef.current.lastDecision,
+      }
+      recordAiRefreshCallerTrace(aiRefreshCallerTraceRef, {
+        triggerSource: patch.triggerSource || 'automatic_watcher',
+        caller: 'src/App.jsx:automaticAIRefreshEffect',
+        reason: patch.aiRefreshReason || 'automatic_check',
+        semanticHash,
+        previousSemanticHash,
+        hashChanged: Boolean(previousSemanticHash && previousSemanticHash !== semanticHash),
+        allowed: Boolean(patch.allowed),
+        blockedReason: patch.blockedReason || patch.whyAiDidNotRefresh || '',
+        cooldownBlocked: Boolean(patch.cooldownBlocked),
+        manualRefresh: false,
+        apiCallHappened: false,
+      })
       const nextTrace = {
         ...getRefreshTraceBase({
           currentSemanticHash: semanticHash,
-          previousSemanticHash: currentCache.semanticHash || currentCache.previousSemanticHash || '',
+          previousSemanticHash,
           lastAiRefreshAt: lastAutomaticAiRefreshAtRef.current || currentCache.generatedAt || null,
           manualRefresh: false,
         }),
@@ -4789,6 +5205,8 @@ function App() {
       writeAutoTrace({
         aiRefreshReason: 'no_ai_input_cards',
         semanticDiffSummary: 'No compact planning cards are available for AI input; automatic refresh skipped.',
+        lastDecision: 'skipped-no-semantic-change',
+        blockedReason: 'no_ai_input_cards',
       })
       return
     }
@@ -4800,6 +5218,8 @@ function App() {
         aiRefreshReason: 'dev_inline_fixture',
         semanticDiffSummary: 'AI inline fixture is enabled; automatic model refresh is bypassed.',
         whyAiDidNotRefresh: 'Dev inline fixture is active.',
+        lastDecision: 'skipped-no-semantic-change',
+        blockedReason: 'dev_inline_fixture',
       })
       setAiInsightRuntimeState((currentState) => ({
         ...currentState,
@@ -4819,6 +5239,8 @@ function App() {
         whyAiDidNotRefresh: 'The cached AI output matches the current semantic hash.',
         reasonItWouldHaveRefreshedBeforeFix:
           'The previous auto effect could still re-run after minute-level app ticks because callback dependencies changed.',
+        lastDecision: 'reused-cache',
+        blockedReason: 'cache_matches_current_semantic_hash',
       })
       setAiInsightRuntimeState((currentState) => ({
         ...currentState,
@@ -4838,6 +5260,8 @@ function App() {
         whyAiDidNotRefresh: currentCache.output
           ? 'OpenAI is not configured; preserving the last cached AI output.'
           : 'OpenAI is not configured and no cached AI output exists.',
+        lastDecision: currentCache.output ? 'reused-cache' : 'skipped-no-semantic-change',
+        blockedReason: 'openai_not_configured',
       })
       setAiInsightRuntimeState((currentState) => ({
         ...currentState,
@@ -4849,9 +5273,44 @@ function App() {
       return
     }
 
+    if (!AI_AUTO_REFRESH_ENABLED && currentCache.output) {
+      writeAutoTrace({
+        aiRefreshReason: 'auto_refresh_disabled',
+        semanticDiffSummary: aiSemanticDiffRef.current?.semanticDiffSummary ||
+          'Automatic AI refresh is disabled; manual refresh remains available.',
+        whyAiDidNotRefresh:
+          'Automatic AI refresh is disabled by the safety gate; cached AI output is preserved until manual refresh.',
+        lastDecision: 'skipped-no-semantic-change',
+        blockedReason: 'auto_refresh_disabled',
+      })
+      setAiInsightRuntimeState((currentState) => ({
+        ...currentState,
+        status: currentCache.output ? 'cached' : currentState.status,
+        isRefreshing: false,
+        lastRefreshReason: 'auto_refresh_disabled',
+        cacheHit: Boolean(currentCache.output),
+      }))
+      return
+    }
+
+    if (!currentCache.output && startupAiRefreshAttemptedRef.current) {
+      writeAutoTrace({
+        aiRefreshReason: 'startup_missing_cache_already_attempted',
+        semanticDiffSummary: 'Startup AI refresh for missing cache already ran once; not retrying automatically.',
+        whyAiDidNotRefresh: 'Startup missing-cache refresh is one-shot to prevent repeated automatic calls.',
+        lastDecision: 'skipped-no-semantic-change',
+        blockedReason: 'startup_missing_cache_already_attempted',
+      })
+      return
+    }
+
+    if (!currentCache.output) {
+      startupAiRefreshAttemptedRef.current = true
+    }
+
     void refreshNotificationAiInsightsRef.current?.({
       manual: false,
-      reason: currentCache.semanticHash ? 'semantic_change' : 'initial',
+      reason: currentCache.semanticHash ? 'semantic_change' : 'initial_missing_cache',
     })
   }, [
       aiInputDiagnostic.includedCardsCount,
@@ -4956,7 +5415,7 @@ function App() {
   )
   const aiRenderDiagnostic = useMemo(() => {
     const cardsWithAiInsight = aiEnhancedSourceCards
-      .filter((card) => card.aiInsight)
+      .filter((card) => card.aiInsight || card.aiEnhancements)
       .map((card) => ({
         id: card.id,
         title: card.title,
@@ -4995,6 +5454,7 @@ function App() {
       .filter((card) =>
         !card.sourcePayload?.aiGenerated &&
         (
+          card.aiEnhancements ||
           card.aiInsight ||
           card.aiSuggestedMove ||
           card.aiCleanupSuggestion ||
@@ -5048,7 +5508,7 @@ function App() {
   ])
   const aiLifecycleTraceDiagnostic = useMemo(() => {
     const aiCardsMergedIntoFeed = integratedSuggestions.filter((card) => card.sourcePayload?.aiGenerated).length
-    const cardInsightsMergedIntoCards = aiEnhancedSourceCards.filter((card) => card.aiInsight).length
+    const cardInsightsMergedIntoCards = aiEnhancedSourceCards.filter((card) => card.aiInsight || card.aiEnhancements).length
     const dailyBriefRendered = aiGeneratedCards.some((card) => card.sourcePayload?.aiKind === 'dailyBrief')
     const feedRebuiltAt = feedState.refreshedAt ? feedState.refreshedAt.toISOString() : null
     const aiGeneratedAtMs = aiInsightCache.generatedAt ? new Date(aiInsightCache.generatedAt).getTime() : 0
@@ -5142,6 +5602,59 @@ function App() {
     currentAIInsightInputSummary,
     semanticHash,
   ])
+  const aiNeedsRefresh = Boolean(
+    aiInputDiagnostic.includedCardsCount &&
+      (!aiInsightCache.output || aiInsightCache.semanticHash !== semanticHash),
+  )
+  const aiSemanticHashDiagnostic = useMemo(() => {
+    const volatileFieldsExcluded = collectVolatileFieldPaths(aiInsightInput)
+    const aiRefreshBlockedReason = !aiNeedsRefresh
+      ? 'semantic_hash_matches_cache'
+      : !AI_AUTO_REFRESH_ENABLED && aiInsightCache.output
+        ? 'auto_refresh_disabled'
+        : aiInsightRuntimeState.isRefreshing
+          ? 'refresh_in_progress'
+          : ''
+
+    return {
+      semanticHash,
+      previousSemanticHash: aiInsightCache.semanticHash || aiInsightCache.previousSemanticHash || '',
+      hashChanged: Boolean(aiInsightCache.semanticHash && aiInsightCache.semanticHash !== semanticHash),
+      fieldsIncluded: [
+        'localDate',
+        'todayScheduleSignature',
+        'lookAheadSignature',
+        'activeCardSignatures',
+        'needsReviewCardSignatures',
+        'focusBlockSignatures',
+        'overdueItemSignatures',
+        'passedButIncompleteExamSignatures',
+        'staleWaitingItemSignatures',
+        'healthContextSignature',
+        'weatherImpactSignatures',
+        'examTopicReadinessSignatures',
+      ],
+      volatileFieldsExcluded,
+      semanticDiffSummary: toDiagnosticSummaryList(aiSemanticDiff.semanticDiffSummary),
+      aiNeedsRefresh,
+      aiRefreshAllowed: Boolean(
+        aiNeedsRefresh &&
+          (AI_AUTO_REFRESH_ENABLED || !aiInsightCache.output) &&
+          !aiInsightRuntimeState.isRefreshing,
+      ),
+      aiRefreshBlockedReason,
+      autoRefreshEnabled: AI_AUTO_REFRESH_ENABLED,
+    }
+  }, [
+    aiInsightCache.output,
+    aiInsightCache.previousSemanticHash,
+    aiInsightCache.semanticHash,
+    aiInsightInput,
+    aiInsightRuntimeState.isRefreshing,
+    aiNeedsRefresh,
+    aiSemanticDiff.semanticDiffSummary,
+    semanticHash,
+  ])
   const aiEnrichmentDiagnostic = useMemo(() => {
     const selectedTargets = renderableAiOutput.cardInsights.map((insight) => {
       const card = allTabSuggestions.find((candidate) => candidate.id === insight.targetCardId)
@@ -5156,7 +5669,7 @@ function App() {
       deterministicCardsSeen: allTabSuggestions.length,
       deterministicCardsSelectedForInsight: selectedTargets,
       inlineInsightsGenerated: renderableAiOutput.cardInsights.length,
-      inlineInsightsRendered: aiEnhancedSourceCards.filter((card) => card.aiInsight).length,
+      inlineInsightsRendered: aiEnhancedSourceCards.filter((card) => card.aiInsight || card.aiEnhancements).length,
       dailyBriefGenerated: Boolean(renderableAiOutput.dailyBrief),
       aiCreatedCardsGenerated: normalizedAiOutput.aiCards.length,
       aiCreatedCardsRendered,
@@ -5171,7 +5684,6 @@ function App() {
     }
   }, [
     aiCreatedCardSuppressionResult.suppressed,
-    aiInlineFixtureState,
     aiEnhancedSourceCards,
     aiGeneratedCards,
     allTabSuggestions,
@@ -5271,6 +5783,7 @@ function App() {
     aiEnhancedSourceCards,
     aiGeneratedCards,
     aiInlineFixtureResult,
+    aiInlineFixtureState,
     aiInsightInput.mandatoryInsightTargets,
     allTabSuggestions,
     normalizedAiOutput,
@@ -5567,24 +6080,186 @@ function App() {
         inlineDisplay: domVerifiedAiInlineDisplayDiagnostic,
       },
     }
+    const uiMergeAt =
+      aiRenderDiagnostic.cardInsightsRendered ||
+      aiRenderDiagnostic.aiCardsRendered ||
+      aiRenderDiagnostic.dailyBriefRendered
+        ? new Date().toISOString()
+        : null
+
+    if (uiMergeAt) {
+      aiRefreshDiagnosticCountersRef.current = {
+        ...aiRefreshDiagnosticCountersRef.current,
+        lastUiMergeAt: uiMergeAt,
+      }
+    }
+
+    const volatileFieldPaths = collectVolatileFieldPaths(aiInsightInput)
+    const renderedStandaloneAiCards = aiGeneratedCards
+      .filter((card) => card.sourcePayload?.aiKind !== 'dailyBrief')
+      .map((card) => ({
+        title: card.title,
+        type: card.sourcePayload?.aiKind,
+        reason: card.sourcePayload?.reason || 'Standalone insight is not owned by one deterministic card.',
+      }))
+    const suppressedStandaloneAiCards = aiCreatedCardSuppressionResult.suppressed.map((card) => ({
+      title: card.title,
+      originalType: card.originalType || card.type || '',
+      reason: card.reason,
+      redirectedToCardId: card.redirectedToCardId,
+    }))
+    const aiRefreshCounters = aiRefreshDiagnosticCountersRef.current
+    const aiRefreshCallerTrace = summarizeAiRefreshCallerTrace(aiRefreshCallerTraceRef.current)
+    const aiInsightRenderDiagnostic = getAiInsightRenderDiagnostic()
+    const renderedInsightCards = domVerifiedAiInlineDisplayDiagnostic.renderedInsightCards ?? []
+    const todayScheduleInsight =
+      renderedInsightCards.find((card) => card.id === domVerifiedAiInlineDisplayDiagnostic.todayScheduleCardId)?.aiInsight || ''
+    const lookAheadInsight =
+      renderedInsightCards.find((card) => card.id === domVerifiedAiInlineDisplayDiagnostic.lookAheadCardId)?.aiInsight || ''
+    const placeholderFieldsDetected = Boolean(
+      document.body?.innerText?.match(/\b(Review suggestion|waiting on reply|Suggested action: Review suggestion)\b/i),
+    )
+    const roboticFallbacksDetected = renderedInsightCards.filter((card) =>
+      /\b(review your schedule|choose one focused task|review suggestion|waiting on reply|stay productive|use your time efficiently)\b/i
+        .test(card.aiInsight || ''),
+    ).length
     const aiRefreshDiagnostic = {
+      aiRefreshCheckCountSinceLoad: aiRefreshCounters.aiRefreshCheckCountSinceLoad,
+      aiModelCallCountSinceLoad: aiRefreshCounters.aiModelCallCountSinceLoad,
+      aiEndpointCallCountSinceLoad: aiRefreshCounters.aiEndpointCallCountSinceLoad,
+      attemptedRefreshCountLast10Min: aiRefreshCallerTrace.attemptedRefreshCountLast10Min,
+      actualAiApiCallCountLast10Min: aiRefreshCallerTrace.actualAiApiCallCountLast10Min,
+      lastAttemptedRefreshes: aiRefreshCallerTrace.lastAttemptedRefreshes,
+      activeIntervalsOrTimers: aiRefreshCallerTrace.activeIntervalsOrTimers,
+      aiIntervalExists: aiRefreshCallerTrace.aiIntervalExists,
+      nonAiRefreshCallsAiDirectly: aiRefreshCallerTrace.nonAiRefreshCallsAiDirectly,
+      minuteTickerInAiDependencies: aiRefreshCallerTrace.minuteTickerInAiDependencies,
+      lastRefreshCheckAt: aiRefreshCounters.lastRefreshCheckAt,
+      lastModelCallAt: aiRefreshCounters.lastModelCallAt,
+      lastUiMergeAt: aiRefreshCounters.lastUiMergeAt,
       aiModelCalled: Boolean(aiRefreshTraceDiagnostic.aiModelCalled),
       aiOutputReused: Boolean(aiLifecycleTraceDiagnostic.aiOutputReused),
       previousSemanticHash: aiSemanticRefreshDiagnostic.previousSemanticHash || null,
       currentSemanticHash: aiSemanticRefreshDiagnostic.currentSemanticHash || semanticHash,
       semanticHashChanged: Boolean(aiSemanticRefreshDiagnostic.hashChanged),
+      semanticDiffSummary: toDiagnosticSummaryList(aiSemanticRefreshDiagnostic.semanticDiffSummary),
       aiRefreshTriggered: Boolean(aiSemanticRefreshDiagnostic.aiRefreshTriggered),
       aiRefreshReason: aiSemanticRefreshDiagnostic.aiRefreshReason || null,
       whyAiDidNotRefresh: aiSemanticRefreshDiagnostic.whyAiDidNotRefresh || null,
-      lastModelCallAt: aiRefreshTraceDiagnostic.aiModelCalled
-        ? aiRefreshTraceDiagnostic.lastAiRefreshAt || aiLifecycleTraceDiagnostic.aiGeneratedAt || null
-        : null,
-      lastUiMergeAt:
-        aiRenderDiagnostic.cardInsightsRendered ||
-        aiRenderDiagnostic.aiCardsRendered ||
-        aiRenderDiagnostic.dailyBriefRendered
-          ? aiLifecycleTraceDiagnostic.storedAt || aiLifecycleTraceDiagnostic.aiGeneratedAt || null
-          : null,
+      cooldownBlocked: Boolean(aiSemanticRefreshDiagnostic.cooldownBlocked),
+      excludedVolatileFieldsFound: volatileFieldPaths,
+      lastDecision: aiRefreshCounters.lastDecision,
+      previousAIInsightInputSummary: aiSemanticRefreshDiagnostic.previousAIInsightInputSummary,
+      currentAIInsightInputSummary: aiSemanticRefreshDiagnostic.currentAIInsightInputSummary,
+      autoRefreshEnabled: AI_AUTO_REFRESH_ENABLED,
+      previousMinuteRefreshCause: aiRefreshCallerTrace.previousMinuteRefreshCause,
+      aiCreatedCardsReceived: normalizedAiOutput.aiCards.length,
+      aiCreatedCardsRendered: renderedStandaloneAiCards.length,
+      aiCreatedCardsSuppressed: aiCreatedCardSuppressionResult.suppressed.length,
+      aiCreatedCardsRenderedDetails: renderedStandaloneAiCards,
+      aiCreatedCardsSuppressedDetails: suppressedStandaloneAiCards,
+    }
+    const aiCreatedCardsDiagnostic = {
+      aiCreatedCardsReceived: normalizedAiOutput.aiCards.length,
+      aiCreatedCardsRendered: renderedStandaloneAiCards.length,
+      aiCreatedCardsSuppressed: aiCreatedCardSuppressionResult.suppressed.length,
+      aiCreatedCardsRenderedDetails: renderedStandaloneAiCards,
+      aiCreatedCardsSuppressedDetails: suppressedStandaloneAiCards,
+    }
+    const cardsWithHeaderAiMarker = visibleSuggestions
+      .filter((card) => !card.sourcePayload?.aiGenerated && hasInlineAiInsightFields(card))
+      .map((card) => ({
+        id: String(card.id ?? ''),
+        title: String(card.title ?? ''),
+      }))
+    const nativeEnhancementsRendered = visibleSuggestions
+      .filter((card) => !card.sourcePayload?.aiGenerated)
+      .flatMap(getNativeAIEnhancementEntriesForDiagnostic)
+    const separateAiSectionsRendered = document.querySelectorAll('[data-ai-inline-insight-card-id]').length
+    const sourceBeforeAiText = allTabSuggestions
+      .flatMap((card) => [
+        card.title,
+        card.summary,
+        card.short,
+        card.detail,
+        ...(Array.isArray(card.detailSections)
+          ? card.detailSections.flatMap((section) => [
+              section.title,
+              ...(Array.isArray(section.items) ? section.items : []),
+            ])
+          : []),
+      ])
+      .join(' ')
+      .toLowerCase()
+    const visibleBodyText = String(document.body?.innerText ?? '').toLowerCase()
+    const genericLabelCandidates = [
+      'best use: focused progress',
+      'best use: deep work block',
+      'choose one focused task',
+      'deep work block',
+      'focused progress',
+      'use your time efficiently',
+      'protect the block',
+    ]
+    const genericLabelsRemoved = [
+      ...(normalizedAiOutput.genericLabelsRemoved ?? []),
+      ...genericLabelCandidates.filter((label) =>
+        sourceBeforeAiText.includes(label) &&
+          nativeEnhancementsRendered.length &&
+          !visibleBodyText.includes(label),
+      ),
+    ]
+    const nativeAiIntegrationDiagnostic = {
+      aiEnhancedCards: cardsWithHeaderAiMarker.length,
+      cardsWithHeaderAiMarker,
+      nativeEnhancementsRendered,
+      separateAiSectionsRendered,
+      genericLabelsRemoved: [...new Set(genericLabelsRemoved)].slice(0, 12),
+      aiCreatedCardsReceived: normalizedAiOutput.aiCards.length,
+      aiCreatedCardsRendered: renderedStandaloneAiCards.length,
+      aiCreatedCardsSuppressed: aiCreatedCardSuppressionResult.suppressed.length,
+      renderedStandaloneAiCards,
+      aiCreatedCardsRenderedDetails: renderedStandaloneAiCards,
+      aiCreatedCardsSuppressedDetails: suppressedStandaloneAiCards,
+    }
+    const aiDebugDiagnostic = {
+      refresh: {
+        attemptedRefreshCountLast10Min: aiRefreshCallerTrace.attemptedRefreshCountLast10Min,
+        actualAiApiCallCountLast10Min: aiRefreshCallerTrace.actualAiApiCallCountLast10Min,
+        activeAiTimersOrIntervals: aiRefreshCallerTrace.activeIntervalsOrTimers,
+        aiIntervalExists: aiRefreshCallerTrace.aiIntervalExists,
+        lastTriggerSource: aiRefreshCallerTrace.lastTriggerSource,
+        hashChanged: aiSemanticHashDiagnostic.hashChanged,
+        blockedReason: aiSemanticHashDiagnostic.aiRefreshBlockedReason || aiRefreshCallerTrace.lastBlockedReason,
+        manualRefreshAvailable: true,
+        autoRefreshEnabled: AI_AUTO_REFRESH_ENABLED,
+        previousMinuteRefreshCause: aiRefreshCallerTrace.previousMinuteRefreshCause,
+        lastAttemptedRefreshes: aiRefreshCallerTrace.lastAttemptedRefreshes,
+      },
+      hash: {
+        semanticHash: aiSemanticHashDiagnostic.semanticHash,
+        previousSemanticHash: aiSemanticHashDiagnostic.previousSemanticHash,
+        volatileFieldsExcluded: aiSemanticHashDiagnostic.volatileFieldsExcluded,
+        semanticDiffSummary: aiSemanticHashDiagnostic.semanticDiffSummary,
+        aiNeedsRefresh: aiSemanticHashDiagnostic.aiNeedsRefresh,
+        aiRefreshAllowed: aiSemanticHashDiagnostic.aiRefreshAllowed,
+        aiRefreshBlockedReason: aiSemanticHashDiagnostic.aiRefreshBlockedReason,
+      },
+      render: {
+        inlineInsightsRendered: domVerifiedAiInlineDisplayDiagnostic.totalInlineInsightsRendered,
+        cardsWithDiamondTag: aiEnrichmentMarkerDiagnostic.cardsWithDiamondTag,
+        clippedInsightDetected: aiInsightRenderDiagnostic.clippedInsightDetected,
+        expandedShowsFullInsight: aiInsightRenderDiagnostic.expandedShowsFullInsight,
+        aiInsightLineClamp: aiInsightRenderDiagnostic.aiInsightLineClamp,
+        aiInsightWraps: aiInsightRenderDiagnostic.aiInsightWraps,
+        overflowHiddenApplied: aiInsightRenderDiagnostic.overflowHiddenApplied,
+      },
+      content: {
+        todayScheduleInsight,
+        lookAheadInsight,
+        placeholderFieldsDetected,
+        roboticFallbacksDetected,
+      },
     }
     const diagnosticKey = stableStringify({
       semanticHash: aiIntegrationDiagnostic.aiInput.semanticHash,
@@ -5608,25 +6283,37 @@ function App() {
     window.__NORTHLINE_AI_REFRESH_TRACE_DIAGNOSTIC__ = aiRefreshTraceDiagnostic
     window.__NORTHLINE_AI_LIFECYCLE_TRACE_DIAGNOSTIC__ = aiLifecycleTraceDiagnostic
     window.__NORTHLINE_AI_SEMANTIC_REFRESH_DIAGNOSTIC__ = aiSemanticRefreshDiagnostic
+    window.__NORTHLINE_AI_SEMANTIC_HASH_DIAGNOSTIC__ = aiSemanticHashDiagnostic
     window.__NORTHLINE_AI_REFRESH_DIAGNOSTIC__ = aiRefreshDiagnostic
+    window.__NORTHLINE_AI_REFRESH_CALLER_TRACE__ = aiRefreshCallerTrace
+    window.__NORTHLINE_AI_CREATED_CARDS_DIAGNOSTIC__ = aiCreatedCardsDiagnostic
     window.__NORTHLINE_MANDATORY_AI_TARGET_DIAGNOSTIC__ = mandatoryAiTargetDiagnostic
     window.__NORTHLINE_AI_ENRICHMENT_DIAGNOSTIC__ = aiEnrichmentDiagnostic
     window.__NORTHLINE_AI_ENRICHMENT_MARKER_DIAGNOSTIC__ = aiEnrichmentMarkerDiagnostic
     window.__NORTHLINE_AI_DIAMOND_MARKER_DIAGNOSTIC__ = aiEnrichmentMarkerDiagnostic
     window.__NORTHLINE_AI_INLINE_DISPLAY_DIAGNOSTIC__ = domVerifiedAiInlineDisplayDiagnostic
+    window.__NORTHLINE_AI_INSIGHT_RENDER_DIAGNOSTIC__ = aiInsightRenderDiagnostic
     writeHiddenDiagnosticDom('data-ai-inline-display-diagnostic', domVerifiedAiInlineDisplayDiagnostic)
     writeHiddenDiagnosticDom('data-ai-refresh-diagnostic', aiRefreshDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-created-cards-diagnostic', aiCreatedCardsDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-semantic-hash-diagnostic', aiSemanticHashDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-insight-render-diagnostic', aiInsightRenderDiagnostic)
     window.__NORTHLINE_AI_REFINEMENT_DIAGNOSTIC__ = aiRefinementDiagnostic
     window.__NORTHLINE_AI_INTEGRATION_DEBUG_DIAGNOSTIC__ = aiIntegrationDebugDiagnostic
+    window.__NORTHLINE_AI_DEBUG_DIAGNOSTIC__ = aiDebugDiagnostic
     window.__NORTHLINE_CARD_HISTORY_DIAGNOSTIC__ = cardHistoryDiagnostic
     window.__NORTHLINE_WHOOP_TRUST_DIAGNOSTIC__ = whoopTrustDiagnostic
-    window.__NORTHLINE_AI_INTEGRATION_DIAGNOSTIC__ = domVerifiedAiIntegrationDiagnostic
+    window.__NORTHLINE_AI_INTEGRATION_DIAGNOSTIC__ = {
+      ...nativeAiIntegrationDiagnostic,
+      legacy: domVerifiedAiIntegrationDiagnostic,
+    }
     window.__NORTHLINE_FINAL_AI_WHOOP_DIAGNOSTIC__ = {
       whoop: whoopTrustDiagnostic,
       ai: domVerifiedAiIntegrationDiagnostic,
       aiRefinement: aiRefinementDiagnostic,
+      aiDebug: aiDebugDiagnostic,
       aiInlineDisplay: domVerifiedAiInlineDisplayDiagnostic,
-      aiDebug: aiIntegrationDebugDiagnostic,
+      aiIntegrationDebug: aiIntegrationDebugDiagnostic,
     }
 
     if (!import.meta.env?.DEV || diagnosticKey === lastAiIntegrationDiagnosticKey) {
@@ -5637,23 +6324,32 @@ function App() {
     console.debug('Northline AI Integration Diagnostic', domVerifiedAiIntegrationDiagnostic)
   }, [
     aiCacheDiagnostic,
+    aiCreatedCardSuppressionResult.suppressed,
+    aiGeneratedCards,
     aiInputDiagnostic,
+    aiInsightInput,
     aiInlineDisplayDiagnostic,
     aiIntegrationDiagnostic,
     aiIntegrationDebugDiagnostic,
     aiEnrichmentDiagnostic,
     aiEnrichmentMarkerDiagnostic,
     aiLifecycleTraceDiagnostic,
+    aiSemanticHashDiagnostic,
     aiSemanticRefreshDiagnostic,
     aiRefreshTraceDiagnostic,
     aiRefinementDiagnostic,
     aiRenderDiagnostic,
+    allTabSuggestions,
     mandatoryAiTargetDiagnostic,
+    normalizedAiOutput.aiCards.length,
+    normalizedAiOutput.genericLabelsRemoved,
     aiOutputDiagnostic,
+    backendStatus.status,
     cardHistoryDiagnostic,
     refreshDiagnostic,
     renderPerformanceDiagnostic,
     semanticHash,
+    visibleSuggestions,
     whoopTrustDiagnostic,
   ])
 
@@ -7469,7 +8165,7 @@ function App() {
                 activeSuggestionsTab={activeSuggestionsTab}
                 aiStatus={aiInsightRuntimeState.status}
                 actionNotice={localActionNotice}
-                canRefreshAi={backendStatus.status === 'connected'}
+                canRefreshAi={true}
                 canUndo={canUndo}
                 dismissedHistoryItems={dismissedHistoryItems}
                 emptyHistoryLabel={emptyHistoryLabel}
