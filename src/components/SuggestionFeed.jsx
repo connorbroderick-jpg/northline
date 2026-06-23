@@ -1349,8 +1349,23 @@ function getAiScheduleBlockPlans(suggestion) {
         .map((plan) => ({
           parentBlockId: cleanDisplayText(plan?.parentBlockId),
           label: cleanDisplayText(plan?.label),
+          subBlocks: Array.isArray(plan?.subBlocks)
+            ? plan.subBlocks
+                .map((subBlock) => ({
+                  startLabel: cleanDisplayText(subBlock?.startLabel),
+                  endLabel: cleanDisplayText(subBlock?.endLabel),
+                  durationLabel: cleanDisplayText(
+                    subBlock?.durationLabel ||
+                      (Number.isFinite(Number(subBlock?.durationMinutes))
+                        ? `${Math.round(Number(subBlock.durationMinutes))} min`
+                        : ''),
+                  ),
+                  label: cleanDisplayText(subBlock?.label),
+                }))
+                .filter((subBlock) => subBlock.label)
+            : [],
         }))
-        .filter((plan) => plan.label)
+        .filter((plan) => plan.label || plan.subBlocks.length)
     : []
 }
 
@@ -1361,7 +1376,12 @@ function getAiSchedulePlanLabel(suggestion, block = null, index = 0) {
     ? plans.find((plan) => plan.parentBlockId === blockId)
     : null
 
-  return matchedPlan?.label || plans[index]?.label || ''
+  const plan = matchedPlan || plans[index]
+  const subBlockLabels = (plan?.subBlocks ?? []).map((subBlock) => subBlock.label).filter(Boolean)
+
+  return subBlockLabels.length
+    ? subBlockLabels.slice(0, 2).join(' -> ')
+    : plan?.label || ''
 }
 
 function getAiLookAheadDayPlans(suggestion) {
@@ -1488,12 +1508,32 @@ function applyTodayScheduleWorkTimeEnhancements(suggestion, section) {
 
   const blocks = suggestion.sourcePayload?.scheduleContext?.today?.openBlocks ?? []
   const planByBlockId = new Map(plans.map((plan) => [plan.parentBlockId, plan.label]))
+  const fullPlanByBlockId = new Map(plans.map((plan) => [plan.parentBlockId, plan]))
 
   return {
     ...section,
-    items: (section.items ?? []).map((item, index) => {
+    items: (section.items ?? []).flatMap((item, index) => {
       const block = blocks[index] ?? {}
-      const label = planByBlockId.get(String(block.id ?? '')) || plans[index]?.label || ''
+      const plan = fullPlanByBlockId.get(String(block.id ?? '')) || plans[index] || null
+      const label = planByBlockId.get(String(block.id ?? '')) || plan?.label || ''
+      const subBlocks = plan?.subBlocks ?? []
+
+      if (subBlocks.length) {
+        const hasExactTimes = subBlocks.some((subBlock) => subBlock.startLabel && subBlock.endLabel)
+
+        if (hasExactTimes) {
+          return subBlocks.map((subBlock) => {
+            const timeLabel = [subBlock.startLabel, subBlock.endLabel].filter(Boolean).join('-')
+            return `${timeLabel || subBlock.durationLabel} · ${subBlock.label}`
+          })
+        }
+
+        return [
+          stripGenericWorkTimeTail(item),
+          'Suggested:',
+          ...subBlocks.map((subBlock) => `${subBlock.durationLabel || 'suggested'} · ${subBlock.label}`),
+        ]
+      }
 
       return label ? `${stripGenericWorkTimeTail(item)} · ${label}` : item
     }),

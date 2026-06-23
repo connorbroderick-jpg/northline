@@ -74,6 +74,7 @@ const GENERIC_AI_LABEL_PHRASES = [
   'focused progress',
   'focus on your tasks',
   'protect the block',
+  'protect this block',
   'review suggestion',
   'review the suggestion',
   'review your schedule',
@@ -440,6 +441,7 @@ function getLookAheadSummary(cards) {
         events: Array.isArray(day.calendarEvents) ? day.calendarEvents.length : 0,
         assignments: Array.isArray(day.assignmentsDue) ? day.assignmentsDue.length : Array.isArray(day.assignments) ? day.assignments.length : 0,
         exams: Array.isArray(day.exams) ? day.exams.length : 0,
+        admin: Array.isArray(day.adminDeadlines) ? day.adminDeadlines.length : 0,
         items: [
           ...(Array.isArray(day.calendarEvents) ? day.calendarEvents.map((event) => compactPlanningText(event.title, 70)) : []),
           ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue.map((item) => compactPlanningText(item.title, 70)) : []),
@@ -450,26 +452,28 @@ function getLookAheadSummary(cards) {
         ].filter(Boolean).slice(0, 5),
       }))
     : []
-  const today = scheduleContext.today
-    ? {
-        date: scheduleContext.today.date ?? null,
-        label: 'Today',
-        workload: compactText(scheduleContext.today.workloadLevel, 40),
-        events: Array.isArray(scheduleContext.today.fixedEvents) ? scheduleContext.today.fixedEvents.length : 0,
-        assignments: Array.isArray(scheduleContext.today.deadlines) ? scheduleContext.today.deadlines.length : 0,
-        exams: Array.isArray(scheduleContext.today.exams) ? scheduleContext.today.exams.length : 0,
-        items: [
-          ...(Array.isArray(scheduleContext.today.fixedEvents) ? scheduleContext.today.fixedEvents.map((event) => compactPlanningText(event.title, 70)) : []),
-          ...(Array.isArray(scheduleContext.today.deadlines) ? scheduleContext.today.deadlines.map((item) => compactPlanningText(item.title, 70)) : []),
-          ...(Array.isArray(scheduleContext.today.exams) ? scheduleContext.today.exams.map((item) => compactPlanningText(item.title, 70)) : []),
-          ...(Array.isArray(scheduleContext.today.todoistDueToday) ? scheduleContext.today.todoistDueToday.map((item) => compactPlanningText(item.title, 70)) : []),
-        ].filter(Boolean).slice(0, 5),
-      }
-    : null
+  const brownEvents = (Array.isArray(cards) ? cards : [])
+    .filter((candidate) => getCardType(candidate) === 'brown_event')
+    .map((candidate) => ({
+      ...summarizeCard(candidate, getCardSection(candidate)),
+      daysUntil: getDaysUntilDate(candidate.dueDate ?? candidate.sourcePayload?.start),
+      when: compactPlanningText(candidate.summary, 90),
+    }))
+    .filter((event) => Number.isFinite(event.daysUntil) && event.daysUntil >= 1 && event.daysUntil <= 7)
+    .slice(0, 5)
+  const futureEventsConsidered = days.reduce((total, day) => total + Number(day.events || 0), 0)
+  const deadlinesConsidered = days.reduce(
+    (total, day) => total + Number(day.assignments || 0) + Number(day.admin || 0) + Number(day.exams || 0),
+    0,
+  )
 
   return {
     ...summarizeCard(card, 'Needs Review'),
-    days: [today, ...days].filter(Boolean).slice(0, 7),
+    days: days.filter(Boolean).slice(0, 7),
+    futureEventsConsidered,
+    brownEventsConsidered: brownEvents.length,
+    deadlinesConsidered,
+    brownEvents,
   }
 }
 
@@ -746,7 +750,7 @@ export function buildAIInsightInput({
           id: todaySchedule.id,
           title: todaySchedule.title,
           type: 'today_schedule',
-          requirement: 'Include only if it changes how today should be used; keep it one short sentence.',
+          requirement: 'If usable work blocks exist, include concrete source-backed scheduleBlockPlans, preferably split into subBlocks. Do not use generic work labels.',
         }
       : null,
     lookAhead
@@ -754,7 +758,7 @@ export function buildAIInsightInput({
           id: lookAhead.id,
           title: lookAhead.title,
           type: 'lookahead_schedule',
-          requirement: "Include only if the upcoming schedule changes today's decision; keep it one short sentence.",
+          requirement: 'Focus on future days/events/deadlines/Brown events/workload. Do not repeat Today Schedule or add a Today row.',
         }
       : null,
   ].filter(Boolean)
@@ -806,20 +810,20 @@ export function buildAIInsightInput({
       maxInlineInsights,
       display: 'Normal UI renders AI inside native card fields and rows. Header marker shows AI involvement; separate fallback text is only for cards without a native slot.',
       nativeEnhancementSlots: [
-        'Today Schedule: scheduleBlockPlans for workBlocks only',
+        'Today Schedule: scheduleBlockPlans for workBlocks, with subBlocks when more than one item fits',
         'Focus Block/Project/Topic/Exam: nativeNextAction',
         'Assignment/Admin/Task: nativeTimingHint or nativeNextAction',
-        'Waiting: nativeCleanupHint',
-        'Look Ahead: lookAheadDayPlans by date',
+        'Waiting: nativeCleanupHint only with a specific item-level action',
+        'Look Ahead: lookAheadDayPlans by future date only',
         'Brown Event: eventFitLabel',
         'Weather: weatherImpactLabel',
         'WHOOP: whoopPlanningLabel',
       ],
       selectionPriority: [
         'Today Schedule workBlocks if it changes how open work time should be used',
-        "Look Ahead day rows if upcoming schedule changes today's decision",
-        'one highest-value overdue or stale item',
-        'one exam/topic/project only if it changes prioritization',
+        'Look Ahead future day rows if upcoming events, deadlines, Brown events, or shifts change planning',
+        'one highest-value overdue project/assignment/topic/exam',
+        'Waiting only if there is a specific concrete action for the actual waiting item',
         'one pattern/cleanup standalone card only if no deterministic card owns it',
       ],
     },
@@ -982,12 +986,11 @@ function getScheduleBlocksForCard(card, targetCards = []) {
 
 function getLookAheadDatesForCard(card) {
   const scheduleContext = card?.sourcePayload?.scheduleContext ?? {}
-  const todayDate = scheduleContext.today?.date
   const futureDates = Array.isArray(scheduleContext.lookahead?.days)
     ? scheduleContext.lookahead.days.map((day) => day?.date).filter(Boolean)
     : []
 
-  return [todayDate, ...futureDates].filter(Boolean)
+  return futureDates.filter(Boolean)
 }
 
 function normalizeSourceCardIds(value, targetSet) {
@@ -1002,6 +1005,91 @@ function compactNativeLabel(value, maxLength = 95) {
     .replace(/^next:\s*/i, '')
     .replace(/^best use:\s*/i, '')
     .trim()
+}
+
+function normalizeScheduleSubBlock(rawSubBlock, targetSet) {
+  const label = compactNativeLabel(rawSubBlock?.label, 95)
+  const genericMatch = getGenericAiLabelMatch(label)
+
+  if (!label || genericMatch) {
+    return { subBlock: null, genericMatch }
+  }
+
+  const durationMinutes = Number.isFinite(Number(rawSubBlock?.durationMinutes))
+    ? Math.max(1, Math.round(Number(rawSubBlock.durationMinutes)))
+    : null
+
+  return {
+    subBlock: {
+      startLabel: compactText(rawSubBlock?.startLabel, 24),
+      endLabel: compactText(rawSubBlock?.endLabel, 24),
+      durationMinutes,
+      durationLabel: compactText(rawSubBlock?.durationLabel, 36),
+      label,
+      sourceCardIds: normalizeSourceCardIds(rawSubBlock?.sourceCardIds, targetSet),
+    },
+    genericMatch: '',
+  }
+}
+
+function normalizeScheduleSubBlocks(rawSubBlocks, parentBlock, targetSet, genericLabelsRemoved) {
+  const parentDuration = Number.isFinite(Number(parentBlock?.durationMinutes))
+    ? Math.max(1, Math.round(Number(parentBlock.durationMinutes)))
+    : null
+  let usedDuration = 0
+  const subBlocks = []
+
+  for (const rawSubBlock of (Array.isArray(rawSubBlocks) ? rawSubBlocks : []).slice(0, 4)) {
+    const { subBlock, genericMatch } = normalizeScheduleSubBlock(rawSubBlock, targetSet)
+
+    if (genericMatch) {
+      genericLabelsRemoved.push(genericMatch)
+    }
+
+    if (!subBlock) {
+      continue
+    }
+
+    if (parentDuration && subBlock.durationMinutes) {
+      if (usedDuration + subBlock.durationMinutes > parentDuration) {
+        continue
+      }
+
+      usedDuration += subBlock.durationMinutes
+    }
+
+    subBlocks.push(subBlock)
+  }
+
+  return subBlocks
+}
+
+function splitArrowScheduleLabel(label, targetSet) {
+  const text = compactNativeLabel(label, 140)
+
+  if (!/[→>]|\bthen\b|\bif time\b/i.test(text)) {
+    return []
+  }
+
+  const parts = text
+    .split(/\s*(?:→|>|then|if time[,.:]?)\s*/i)
+    .map((part) => compactNativeLabel(part.replace(/\((\d+)\s*m(?:in)?\)/i, '').trim(), 95))
+    .filter(Boolean)
+
+  if (parts.length < 2) {
+    return []
+  }
+
+  return parts.slice(0, 3).map((part, index) => ({
+    startLabel: '',
+    endLabel: '',
+    durationMinutes: null,
+    durationLabel: index === 0
+      ? (text.match(/\((\d+)\s*m(?:in)?\)/i)?.[1] ? `${text.match(/\((\d+)\s*m(?:in)?\)/i)[1]} min` : 'first')
+      : 'remaining time',
+    label: part,
+    sourceCardIds: normalizeSourceCardIds([], targetSet),
+  }))
 }
 
 function normalizeScheduleBlockPlans({
@@ -1023,19 +1111,30 @@ function normalizeScheduleBlockPlans({
       const parentBlockId = String(plan?.parentBlockId ?? fallbackBlock.id ?? '').trim()
       const label = compactNativeLabel(plan?.label, 95)
       const genericMatch = getGenericAiLabelMatch(label)
+      const parentBlock = blocks.find((block) => String(block.id) === parentBlockId) ?? fallbackBlock
+      let subBlocks = normalizeScheduleSubBlocks(
+        plan?.subBlocks ?? plan?.suggestedSubBlocks,
+        parentBlock,
+        targetSet,
+        genericLabelsRemoved,
+      )
 
       if (genericMatch) {
         genericLabelsRemoved.push(genericMatch)
-        return null
       }
 
-      if (!label || (validBlockIds.size && !validBlockIds.has(parentBlockId))) {
+      if (!subBlocks.length && label && !genericMatch) {
+        subBlocks = splitArrowScheduleLabel(label, targetSet)
+      }
+
+      if ((!label && !subBlocks.length) || (validBlockIds.size && !validBlockIds.has(parentBlockId))) {
         return null
       }
 
       return {
         parentBlockId,
-        label,
+        label: genericMatch && subBlocks.length ? subBlocks.map((subBlock) => subBlock.label).join(' -> ') : label,
+        subBlocks,
         sourceCardIds: normalizeSourceCardIds(plan?.sourceCardIds, targetSet),
       }
     })
@@ -1052,6 +1151,7 @@ function normalizeScheduleBlockPlans({
     return [{
       parentBlockId: String(blocks[0].id),
       label: nativeText,
+      subBlocks: splitArrowScheduleLabel(nativeText, targetSet),
       sourceCardIds: [],
     }]
   }
@@ -1068,13 +1168,14 @@ function normalizeLookAheadDayPlans({ insight, card, nativeSlot, nativeText, tar
       const date = String(plan?.date ?? '').trim()
       const label = compactNativeLabel(plan?.label, 95)
       const genericMatch = getGenericAiLabelMatch(label)
+      const repeatsTodayPlan = /\b(today|tonight|this evening|use tonight)\b/i.test(`${date} ${label}`)
 
       if (genericMatch) {
         genericLabelsRemoved.push(genericMatch)
         return null
       }
 
-      if (!date || !label || (validDates.size && !validDates.has(date))) {
+      if (!date || !label || repeatsTodayPlan || (validDates.size && !validDates.has(date))) {
         return null
       }
 
@@ -1094,9 +1195,13 @@ function normalizeLookAheadDayPlans({ insight, card, nativeSlot, nativeText, tar
     }
 
     const genericMatch = getGenericAiLabelMatch(nativeText)
+    const repeatsTodayPlan = /\b(today|tonight|this evening|use tonight)\b/i.test(nativeText)
 
-    if (genericMatch) {
-      genericLabelsRemoved.push(genericMatch)
+    if (genericMatch || repeatsTodayPlan) {
+      if (genericMatch) {
+        genericLabelsRemoved.push(genericMatch)
+      }
+
       return []
     }
 
@@ -1438,6 +1543,17 @@ function getAiFreshnessLabel() {
   return 'AI insight'
 }
 
+function getImmediateSchedulePlanLabelForFocus(card, schedulePlans = []) {
+  const parentBlockId = String(card?.sourcePayload?.scheduleCandidateBlock?.id ?? '')
+  const matchedPlan = parentBlockId
+    ? schedulePlans.find((plan) => String(plan?.parentBlockId ?? '') === parentBlockId)
+    : null
+  const plan = matchedPlan ?? schedulePlans[0] ?? null
+  const subBlocks = Array.isArray(plan?.subBlocks) ? plan.subBlocks : []
+
+  return compactNativeLabel(subBlocks[0]?.label || plan?.label, 95)
+}
+
 export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
   if (!Array.isArray(cards) || !Array.isArray(cardInsights) || !cardInsights.length) {
     return Array.isArray(cards) ? cards : []
@@ -1445,8 +1561,11 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
 
   const insightsByCardId = new Map(cardInsights.map((insight) => [String(insight.targetCardId), insight]))
   const freshnessLabel = getAiFreshnessLabel(aiState)
+  const schedulePlans = cardInsights
+    .flatMap((insight) => insight.aiEnhancements?.scheduleBlockPlans ?? [])
+    .filter((plan) => plan?.parentBlockId && (plan.label || plan.subBlocks?.length))
 
-  return cards.map((card) => {
+  const attachedCards = cards.map((card) => {
     const insight = insightsByCardId.get(String(card.id ?? ''))
 
     if (!insight) {
@@ -1468,6 +1587,53 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
         generatedAt: aiState.generatedAt ?? null,
         cacheHit: Boolean(aiState.cacheHit),
       },
+    }
+  })
+
+  if (!schedulePlans.length) {
+    return attachedCards
+  }
+
+  return attachedCards.map((card) => {
+    if (card.aiEnhancements || getCardType(card) !== 'focus_block') {
+      return card
+    }
+
+    const immediateLabel = getImmediateSchedulePlanLabelForFocus(card, schedulePlans)
+
+    if (!immediateLabel || getGenericAiLabelMatch(immediateLabel)) {
+      return card
+    }
+
+    const inheritedInsight = {
+      cardId: String(card.id ?? ''),
+      targetCardId: String(card.id ?? ''),
+      insight: `Immediate schedule suggestion: ${immediateLabel}`,
+      suggestedMove: immediateLabel,
+      cleanupSuggestion: '',
+      priorityHint: 'medium',
+      reason: 'Inherited from Today Schedule AI block plan.',
+      confidence: 'medium',
+      nativeSlot: 'nativeNextAction',
+      nativeText: immediateLabel,
+      aiEnhancements: {
+        headerMarker: true,
+        nativeNextAction: immediateLabel,
+      },
+      freshnessLabel,
+      generatedAt: aiState.generatedAt ?? null,
+      cacheHit: Boolean(aiState.cacheHit),
+    }
+
+    return {
+      ...card,
+      aiEnhancements: inheritedInsight.aiEnhancements,
+      aiSuggestedMove: immediateLabel,
+      aiCleanupSuggestion: '',
+      aiPriorityHint: 'medium',
+      aiReason: inheritedInsight.reason,
+      hasAiInsight: true,
+      aiInsight: inheritedInsight,
     }
   })
 }

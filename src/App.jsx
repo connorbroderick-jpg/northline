@@ -476,6 +476,9 @@ function getNativeAIEnhancementEntriesForDiagnostic(card = {}) {
 
   for (const plan of Array.isArray(enhancements.scheduleBlockPlans) ? enhancements.scheduleBlockPlans : []) {
     pushText('scheduleBlockPlan', plan?.label)
+    for (const subBlock of Array.isArray(plan?.subBlocks) ? plan.subBlocks : []) {
+      pushText('scheduleBlockPlan', subBlock?.label)
+    }
   }
 
   for (const plan of Array.isArray(enhancements.lookAheadDayPlans) ? enhancements.lookAheadDayPlans : []) {
@@ -483,6 +486,83 @@ function getNativeAIEnhancementEntriesForDiagnostic(card = {}) {
   }
 
   return entries
+}
+
+function getAiEnhancementsForDiagnostic(card = {}) {
+  const objectInsight = card.aiInsight && typeof card.aiInsight === 'object'
+    ? card.aiInsight
+    : {}
+
+  return card.aiEnhancements && typeof card.aiEnhancements === 'object'
+    ? card.aiEnhancements
+    : objectInsight.aiEnhancements && typeof objectInsight.aiEnhancements === 'object'
+      ? objectInsight.aiEnhancements
+      : {}
+}
+
+function compactDiagnosticText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function getScheduleSubBlockRowsForDiagnostic(card = {}) {
+  const enhancements = getAiEnhancementsForDiagnostic(card)
+  const rows = []
+
+  for (const plan of Array.isArray(enhancements.scheduleBlockPlans) ? enhancements.scheduleBlockPlans : []) {
+    const subBlocks = Array.isArray(plan?.subBlocks) ? plan.subBlocks : []
+
+    if (subBlocks.length) {
+      const hasExactTimes = subBlocks.some((subBlock) => subBlock?.startLabel && subBlock?.endLabel)
+
+      if (!hasExactTimes) {
+        rows.push('Suggested:')
+      }
+
+      for (const subBlock of subBlocks) {
+        const timeLabel = [subBlock?.startLabel, subBlock?.endLabel].filter(Boolean).join('-')
+        const durationLabel = compactDiagnosticText(subBlock?.durationLabel) ||
+          (Number.isFinite(Number(subBlock?.durationMinutes)) ? `${Math.round(Number(subBlock.durationMinutes))} min` : '')
+        const prefix = hasExactTimes ? timeLabel : durationLabel
+        const label = compactDiagnosticText(subBlock?.label)
+
+        if (label) {
+          rows.push([prefix, label].filter(Boolean).join(' · '))
+        }
+      }
+    } else if (plan?.label) {
+      rows.push(compactDiagnosticText(plan.label))
+    }
+  }
+
+  return rows
+}
+
+function getLookAheadRowsForDiagnostic(card = {}) {
+  const enhancements = getAiEnhancementsForDiagnostic(card)
+  const days = card.sourcePayload?.scheduleContext?.lookahead?.days ?? []
+  const labelByDate = new Map(days.map((day) => [String(day?.date ?? ''), compactDiagnosticText(day?.label || day?.date)]))
+
+  return (Array.isArray(enhancements.lookAheadDayPlans) ? enhancements.lookAheadDayPlans : [])
+    .map((plan) => {
+      const label = compactDiagnosticText(plan?.label)
+      const dayLabel = labelByDate.get(String(plan?.date ?? '')) || compactDiagnosticText(plan?.date)
+
+      return label ? `${dayLabel}: ${label}` : ''
+    })
+    .filter(Boolean)
+}
+
+function getGenericScheduleLabelsInText(values = []) {
+  const genericPatterns = [
+    'deep work block',
+    'focused progress',
+    'choose one focused task',
+    'protect this block',
+    'protect the block',
+  ]
+  const text = values.join(' ').toLowerCase()
+
+  return genericPatterns.filter((label) => text.includes(label))
 }
 
 function getDomVerifiedAiInlineDisplayDiagnostic(diagnostic = {}) {
@@ -6200,6 +6280,7 @@ function App() {
       'focused progress',
       'use your time efficiently',
       'protect the block',
+      'protect this block',
     ]
     const genericLabelsRemoved = [
       ...(normalizedAiOutput.genericLabelsRemoved ?? []),
@@ -6209,8 +6290,82 @@ function App() {
           !visibleBodyText.includes(label),
       ),
     ]
+    const todayScheduleCard = visibleSuggestions.find((card) => getDeterministicCardInlineKind(card) === 'today_schedule') ?? null
+    const focusBlockCard = visibleSuggestions.find((card) => getDeterministicCardInlineKind(card) === 'focus_block') ?? null
+    const lookAheadCard = visibleSuggestions.find((card) => getDeterministicCardInlineKind(card) === 'lookahead_schedule') ?? null
+    const todayRenderedRows = todayScheduleCard ? getScheduleSubBlockRowsForDiagnostic(todayScheduleCard) : []
+    const focusEnhancements = getAiEnhancementsForDiagnostic(focusBlockCard ?? {})
+    const focusRenderedText = compactDiagnosticText(
+      focusEnhancements.nativeNextAction ||
+        focusEnhancements.nativeTimingHint ||
+        focusEnhancements.fallbackSuggestion ||
+        '',
+    )
+    const lookAheadRenderedRows = lookAheadCard ? getLookAheadRowsForDiagnostic(lookAheadCard) : []
+    const selectedCardIds = renderableAiOutput.cardInsights
+      .map((insight) => String(insight.targetCardId ?? insight.cardId ?? ''))
+      .filter(Boolean)
+    const selectedCardIdSet = new Set(selectedCardIds)
+    const skippedCards = (normalizedAiOutput.invalidOutputReasons ?? [])
+      .filter((reason) => reason.type === 'cardInsight')
+      .map((reason) => {
+        const card = allTabSuggestions.find((candidate) => String(candidate.id ?? '') === String(reason.targetCardId ?? ''))
+
+        return {
+          cardId: String(reason.targetCardId ?? ''),
+          title: String(card?.title ?? ''),
+          reason: String(reason.reason ?? ''),
+        }
+      })
+      .filter((entry) => entry.cardId || entry.reason)
+      .slice(0, 8)
+    const waitingCards = allTabSuggestions.filter((card) =>
+      /\b(waiting|blocked|follow up|follow-up)\b/i.test(`${card.title ?? ''} ${card.summary ?? ''} ${card.detail ?? ''}`),
+    )
+    const selectedWaitingCard = waitingCards.find((card) => selectedCardIdSet.has(String(card.id ?? '')))
+    const projectCards = allTabSuggestions.filter((card) =>
+      /\b(project|learn python|python|numpy)\b/i.test(`${card.cardType ?? ''} ${card.title ?? ''} ${card.summary ?? ''} ${card.detail ?? ''}`),
+    )
+    const selectedProjectCard = projectCards.find((card) => selectedCardIdSet.has(String(card.id ?? '')))
+    const selectedWaitingVisibleCard = selectedWaitingCard
+      ? visibleSuggestions.find((card) => String(card.id ?? '') === String(selectedWaitingCard.id ?? ''))
+      : null
+    const whyWaitingSelected = selectedWaitingCard
+      ? `Selected with native action: ${compactDiagnosticText(getAiEnhancementsForDiagnostic(selectedWaitingVisibleCard ?? {}).nativeCleanupHint || getInlineAiInsightTextForDiagnostic(selectedWaitingVisibleCard ?? {})) || 'specific cleanup action'}`
+      : 'Skipped unless AI produced a specific item-level waiting action.'
+    const whyProjectSelectedOrSkipped = selectedProjectCard
+      ? `Selected: ${selectedProjectCard.title}`
+      : projectCards.length
+        ? `Skipped: ${projectCards[0].title}`
+        : 'No overdue/vague project candidate found in current cards.'
     const nativeAiIntegrationDiagnostic = {
       aiEnhancedCards: cardsWithHeaderAiMarker.length,
+      todaySchedule: {
+        usableBlocksSeen: aiInsightInput.todaySchedule?.workBlocks?.length ?? 0,
+        plannedSubBlocksReceived: normalizedAiOutput.cardInsights
+          .flatMap((insight) => insight.aiEnhancements?.scheduleBlockPlans ?? [])
+          .reduce((total, plan) => total + (Array.isArray(plan.subBlocks) ? plan.subBlocks.length : 0), 0),
+        plannedSubBlocksRendered: todayRenderedRows.filter((row) => row !== 'Suggested:').length,
+        renderedRows: todayRenderedRows,
+        genericLabelsRemaining: getGenericScheduleLabelsInText(todayRenderedRows),
+      },
+      focusBlock: {
+        usedAiPlan: Boolean(focusRenderedText),
+        renderedText: focusRenderedText || null,
+      },
+      lookAhead: {
+        repeatedTodayPlan: lookAheadRenderedRows.some((row) => /\b(today|tonight|this evening|use tonight)\b/i.test(row)),
+        futureEventsConsidered: aiInsightInput.lookAhead?.futureEventsConsidered ?? 0,
+        brownEventsConsidered: aiInsightInput.lookAhead?.brownEventsConsidered ?? 0,
+        deadlinesConsidered: aiInsightInput.lookAhead?.deadlinesConsidered ?? 0,
+        renderedRows: lookAheadRenderedRows,
+      },
+      selection: {
+        selectedCardIds,
+        skippedCards,
+        whyWaitingSelected,
+        whyProjectSelectedOrSkipped,
+      },
       cardsWithHeaderAiMarker,
       nativeEnhancementsRendered,
       separateAiSectionsRendered,
@@ -6341,12 +6496,14 @@ function App() {
     aiRenderDiagnostic,
     allTabSuggestions,
     mandatoryAiTargetDiagnostic,
+    normalizedAiOutput,
     normalizedAiOutput.aiCards.length,
     normalizedAiOutput.genericLabelsRemoved,
     aiOutputDiagnostic,
     backendStatus.status,
     cardHistoryDiagnostic,
     refreshDiagnostic,
+    renderableAiOutput.cardInsights,
     renderPerformanceDiagnostic,
     semanticHash,
     visibleSuggestions,
