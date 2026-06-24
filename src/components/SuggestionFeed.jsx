@@ -20,6 +20,7 @@ const sourceGroupOrder = ['Active', 'Needs Review', 'Context']
 const notificationSections = new Set(['Active', 'Needs Review', 'Context', 'Hidden'])
 const AI_REVIEWED_TAG = '\u25C6 AI'
 const AI_NATIVE_ENHANCEMENT_TYPES = [
+  'aiDailySchedulePlan',
   'subtitleAddOn',
   'nativeNextAction',
   'nativeTimingHint',
@@ -1304,6 +1305,10 @@ function cleanDisplayText(value) {
 }
 
 function getAiEnhancements(suggestion = {}) {
+  if (shouldSuppressWaitingAiEnhancements(suggestion)) {
+    return {}
+  }
+
   const direct = suggestion.aiEnhancements && typeof suggestion.aiEnhancements === 'object'
     ? suggestion.aiEnhancements
     : null
@@ -1314,6 +1319,22 @@ function getAiEnhancements(suggestion = {}) {
   return direct || nested || {}
 }
 
+function shouldSuppressWaitingAiEnhancements(suggestion = {}) {
+  const text = `${suggestion.title ?? ''} ${suggestion.summary ?? ''} ${suggestion.detail ?? ''}`.toLowerCase()
+  const title = String(suggestion.title ?? '')
+  const summary = String(suggestion.summary ?? '')
+  const waitingCount = Number(`${title} ${summary}`.match(/\b(\d+)\s+waiting\b/i)?.[1] ?? 0)
+  const isWaitingSummaryCard = /^waiting items$/i.test(title.trim()) || /\b\d+\s+waiting\b/i.test(summary)
+
+  if (isWaitingSummaryCard && waitingCount < 2) {
+    return true
+  }
+
+  return /\b(waiting|blocked|follow up|follow-up)\b/.test(text) &&
+    waitingCount < 2 &&
+    !/\b(due today|due tomorrow|hard deadline|time-sensitive|follow up today|follow-up today)\b/.test(text)
+}
+
 function getAiEnhancementText(suggestion, type) {
   return cleanDisplayText(getAiEnhancements(suggestion)?.[type])
 }
@@ -1321,6 +1342,10 @@ function getAiEnhancementText(suggestion, type) {
 function getAiEnhancementTypes(suggestion) {
   const enhancements = getAiEnhancements(suggestion)
   return AI_NATIVE_ENHANCEMENT_TYPES.filter((type) => {
+    if (type === 'aiDailySchedulePlan') {
+      return Array.isArray(enhancements.aiDailySchedulePlan?.items) && enhancements.aiDailySchedulePlan.items.length > 0
+    }
+
     if (type === 'scheduleBlockPlan') {
       return Array.isArray(enhancements.scheduleBlockPlans) && enhancements.scheduleBlockPlans.length > 0
     }
@@ -1331,6 +1356,32 @@ function getAiEnhancementTypes(suggestion) {
 
     return Boolean(cleanDisplayText(enhancements[type]))
   })
+}
+
+function getAiDailySchedulePlan(suggestion) {
+  const plan = getAiEnhancements(suggestion).aiDailySchedulePlan
+
+  if (!plan || !Array.isArray(plan.items) || !plan.items.length) {
+    return null
+  }
+
+  const items = plan.items
+    .map((item) => ({
+      start: cleanDisplayText(item?.start),
+      end: cleanDisplayText(item?.end),
+      title: cleanDisplayText(item?.title),
+      kind: cleanDisplayText(item?.kind),
+      locked: Boolean(item?.locked),
+    }))
+    .filter((item) => item.start && item.end && item.title)
+
+  return items.length
+    ? {
+        brief: cleanDisplayText(plan.brief),
+        items,
+        validationDiagnostic: plan.validationDiagnostic ?? null,
+      }
+    : null
 }
 
 function hasNativeAiEnhancement(suggestion) {
@@ -1396,6 +1447,100 @@ function getAiLookAheadDayPlans(suggestion) {
         }))
         .filter((plan) => plan.date && plan.label)
     : []
+}
+
+function stripDuplicatedDayLabel(label, dayLabel) {
+  const text = cleanDisplayText(label)
+  const day = cleanDisplayText(dayLabel)
+
+  if (!text || !day) {
+    return text
+  }
+
+  return text
+    .replace(new RegExp(`^${day.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[:\\-–—]\\s*`, 'i'), '')
+    .replace(/^(today|tomorrow|tonight)\s*[:\-–—]\s*/i, '')
+    .trim()
+}
+
+function getEventTimeLabel(event = {}) {
+  const start = cleanDisplayText(event.startLocal || event.startLabel)
+  const end = cleanDisplayText(event.endLocal || event.endLabel)
+  const range = cleanDisplayText(event.localRange)
+
+  return start && end ? `${start}-${end}` : range
+}
+
+function getLookAheadTemplateDaysForDisplay(suggestion) {
+  const scheduleContext = suggestion.sourcePayload?.scheduleContext ?? {}
+  const today = scheduleContext.today ?? {}
+  const todayDay = today.date
+    ? {
+        date: today.date,
+        label: 'Today',
+        calendarEvents: (today.fixedEvents ?? []).filter((event) => !event.isAllDay),
+        assignmentsDue: (today.deadlines ?? []).filter((item) => item.type === 'assignment'),
+        exams: today.exams ?? [],
+        adminDeadlines: (today.deadlines ?? []).filter((item) => item.type === 'admin'),
+        projectDeadlines: [],
+        todoistTasks: today.todoistDueToday ?? today.todoistActionableToday ?? [],
+      }
+    : null
+
+  return [
+    todayDay,
+    ...(Array.isArray(scheduleContext.lookahead?.days) ? scheduleContext.lookahead.days : []),
+  ].filter(Boolean).slice(0, 8)
+}
+
+function getLookAheadDayExpandedSections(suggestion) {
+  const days = getLookAheadTemplateDaysForDisplay(suggestion)
+  const plansByDate = new Map(getAiLookAheadDayPlans(suggestion).map((plan) => [plan.date, plan.label]))
+
+  if (!days.length) {
+    return null
+  }
+
+  return days.map((day) => {
+    const dayLabel = cleanDisplayText(day.label || day.date)
+    const events = (Array.isArray(day.calendarEvents) ? day.calendarEvents : [])
+      .filter((event) => !event.isAllDay)
+      .map((event) => {
+        const title = cleanDisplayText(event.title)
+        const time = getEventTimeLabel(event)
+        return [title, time].filter(Boolean).join(' · ')
+      })
+      .filter(Boolean)
+    const deadlines = [
+      ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue : []),
+      ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines : []),
+      ...(Array.isArray(day.projectDeadlines) ? day.projectDeadlines : []),
+      ...(Array.isArray(day.todoistTasks) ? day.todoistTasks : []),
+    ].map((item) => cleanDisplayText(item.title)).filter(Boolean)
+    const exams = (Array.isArray(day.exams) ? day.exams : [])
+      .map((item) => cleanDisplayText(item.title))
+      .filter(Boolean)
+    const note = stripDuplicatedDayLabel(plansByDate.get(String(day.date ?? '')), dayLabel)
+    const items = [
+      events.length ? `Events: ${events.join('; ')}` : '',
+      deadlines.length ? `Deadlines: ${deadlines.join(', ')}` : '',
+      exams.length ? `Exams: ${exams.join(', ')}` : '',
+      note ? `Note: ${note}` : '',
+    ].filter(Boolean)
+
+    return {
+      title: dayLabel,
+      items: items.length ? items : ['No major scheduled items.'],
+      sourcePayload: {
+        date: day.date,
+        timedEventsCount: events.length,
+        deadlinesCount: deadlines.length,
+        examsCount: exams.length,
+        brownEventIncluded: /\bbrown\b/i.test(note),
+        hasNote: Boolean(note),
+      },
+    }
+  })
 }
 
 function getNativeNextActionText(suggestion, fallback = '') {
@@ -1617,6 +1762,10 @@ function getScheduleContextDayLabelByDate(suggestion) {
 }
 
 function applyTodayScheduleWorkTimeEnhancements(suggestion, section) {
+  if (getAiDailySchedulePlan(suggestion)) {
+    return section
+  }
+
   const plans = getAiScheduleBlockPlans(suggestion)
 
   if (!plans.length || !/^work time$/i.test(String(section.title ?? '').trim())) {
@@ -1658,7 +1807,24 @@ function applyTodayScheduleWorkTimeEnhancements(suggestion, section) {
     }),
   }
 }
+
+function getTodayDailyPlanExpandedSections(suggestion) {
+  const plan = getAiDailySchedulePlan(suggestion)
+
+  if (!plan) {
+    return null
+  }
+
+  return []
+}
+
 function applyLookAheadDayEnhancements(suggestion, section) {
+  const daySections = getLookAheadDayExpandedSections(suggestion)
+
+  if (daySections && /^next 7 days$/i.test(String(section.title ?? '').trim())) {
+    return null
+  }
+
   const plans = getAiLookAheadDayPlans(suggestion)
 
   if (!plans.length || !/^next 7 days$/i.test(String(section.title ?? '').trim())) {
@@ -1682,7 +1848,7 @@ function applyLookAheadDayEnhancements(suggestion, section) {
     }
 
     replacedDates.add(entry.date)
-    return `${entry.dayLabel}: ${entry.label}`
+    return `${itemText}; ${entry.label}`
   })
   const appendedItems = planEntries
     .filter((plan) => !replacedDates.has(plan.date))
@@ -1716,9 +1882,26 @@ function applyNativeEnhancementsToExpandedSections(suggestion, sections) {
     return sections
   }
 
+  const explicitKind = getExplicitCardKind(suggestion)
+
+  if (explicitKind === 'today_schedule') {
+    const dailyPlanSections = getTodayDailyPlanExpandedSections(suggestion)
+
+    if (dailyPlanSections) {
+      return dailyPlanSections
+    }
+  }
+
+  if (explicitKind === 'lookahead_schedule') {
+    const lookAheadSections = getLookAheadDayExpandedSections(suggestion)
+
+    if (lookAheadSections) {
+      return lookAheadSections
+    }
+  }
+
   return sections.map((section) => {
     let nextSection = section
-    const explicitKind = getExplicitCardKind(suggestion)
 
     if (explicitKind === 'today_schedule') {
       nextSection = applyTodayScheduleWorkTimeEnhancements(suggestion, nextSection)
@@ -1733,7 +1916,7 @@ function applyNativeEnhancementsToExpandedSections(suggestion, sections) {
     }
 
     return nextSection
-  })
+  }).filter(Boolean)
 }
 
 function getTemplateExpandedSections(suggestion) {
@@ -5355,6 +5538,39 @@ function ExamTopicPolishPanel({ suggestion }) {
   )
 }
 
+function TodaySchedulePlanPanel({ suggestion }) {
+  const plan = getAiDailySchedulePlan(suggestion)
+
+  if (!plan) {
+    return null
+  }
+
+  return (
+    <div
+      className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3"
+      data-ai-daily-plan-panel="true"
+    >
+      {plan.brief ? (
+        <p className="text-sm leading-5 text-[color:var(--text-primary)]" data-ai-daily-plan-brief="true">
+          {plan.brief}
+        </p>
+      ) : null}
+      <div className="mt-3 space-y-2">
+        {plan.items.map((item) => (
+          <div
+            key={`${item.start}-${item.end}-${item.title}`}
+            className="grid grid-cols-[minmax(7.5rem,auto)_1fr] gap-2 text-sm leading-5"
+            data-ai-daily-plan-row="true"
+          >
+            <span className="text-[color:var(--text-soft)]">{item.start}-{item.end}</span>
+            <span className="min-w-0 text-[color:var(--text-primary)]">{item.title}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function getWeatherPrecipitationChance(entry) {
   const value = Number(entry?.precipitationChance)
 
@@ -5902,6 +6118,11 @@ function BrownEventPolishPanel({ suggestion }) {
 
 function CardPolishPanel({ suggestion, template }) {
   const cardType = normalizeCardKind(suggestion.cardType)
+  const explicitKind = getExplicitCardKind(suggestion)
+
+  if (explicitKind === 'today_schedule') {
+    return <TodaySchedulePlanPanel suggestion={suggestion} />
+  }
 
   if (cardType === 'application') {
     return <ApplicationStagePanel suggestion={suggestion} template={template} />
@@ -6013,6 +6234,10 @@ function normalizeAiInlineText(value) {
 }
 
 function getInlineAiInsightDisplay(suggestion = {}) {
+  if (shouldSuppressWaitingAiEnhancements(suggestion)) {
+    return null
+  }
+
   if (hasNativeAiEnhancement(suggestion)) {
     return null
   }
@@ -6237,6 +6462,7 @@ function SuggestionCard({
   const SourceIcon = commonIconMap.source
   const isAiInsight = isAiInsightCard(suggestion)
   const inlineAiInsight = getInlineAiInsightDisplay(suggestion)
+  const suppressWaitingAi = shouldSuppressWaitingAiEnhancements(suggestion)
   const isNotificationAiCard = Boolean(suggestion.sourcePayload?.aiGenerated)
   const template = isAiInsight && !isNotificationAiCard ? null : getRoutedNotificationTemplate(suggestion)
   const CategoryIcon = template?.icon || getSuggestionIcon(suggestion) || commonIconMap.panelTitle
@@ -6256,13 +6482,20 @@ function SuggestionCard({
     ((isDailyAiBriefingV2Card(suggestion) && suggestion.cardType === 'schedule') ||
       suggestion.sourcePayload?.scheduleCandidateBlock),
   )
-  const compactSubtitle = template?.subtitle || getCompactSubtitle(suggestion, scheduleSubtitleNow)
+  const rawCompactSubtitle = template?.subtitle || getCompactSubtitle(suggestion, scheduleSubtitleNow)
+  const compactSubtitle = suppressWaitingAi
+    ? cleanDisplayText(rawCompactSubtitle)
+        .replace(/\s*(?:·|-)\s*Oldest waiting .*$/i, '')
+        .replace(/\s*(?:·|-)\s*\d+\s+days old\s+.*$/i, '')
+        .trim()
+    : rawCompactSubtitle
   const sourceFreshness = template?.source || getSourceFreshness(suggestion)
   const tags = Array.isArray(template?.visibleTags)
     ? template.visibleTags.slice(0, 2)
     : getSuggestionTags(suggestion)
   const hasAiEnrichment = Boolean(
     !isAiInsight &&
+      !suppressWaitingAi &&
       (
         hasAnyAiEnhancement(suggestion) ||
         inlineAiInsight ||

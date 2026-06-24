@@ -5,6 +5,7 @@ const AI_INSIGHT_CARD_LIMIT = 1
 const AI_INSIGHT_INLINE_NORMAL_LIMIT = 4
 const AI_INSIGHT_INLINE_MAX_LIMIT = 5
 export const AI_AUTO_REFRESH_COOLDOWN_MS = 30 * 60 * 1000
+const APP_LOCAL_TIMEZONE = 'America/New_York'
 const VOLATILE_HASH_KEYS = new Set([
   'updatedAt',
   'createdAt',
@@ -48,12 +49,28 @@ const VOLATILE_HASH_KEYS = new Set([
   'weatherDiagnostic',
   'healthDiagnostic',
   'localTime',
+  'nowUtcIso',
+  'utcTimestamp',
+  'utcDateWouldBe',
   'inputPreview',
+  'renderLabel',
+  'displayLabel',
+  'subtitle',
+  'sourceStatusLabel',
+  'statusLabel',
+  'refreshLabel',
+  'relativeTimeLabel',
+  'remainingTimeLabel',
+  'countdownLabel',
+  'background',
+  'wallpaper',
+  'backgroundPreferences',
 ])
 const ACTIONABLE_AI_TEXT_PATTERN =
   /\b(first|next|then|before|after|defer|ignore|archive|date|protect|pick|start|clear|finish|update|pause|choose|move|wait|follow|cleanup|tradeoff|risk|risky|old enough|best use|weak link|real block|not deep|noisy|noise)\b/i
 
 const AI_NATIVE_ENHANCEMENT_TYPES = [
+  'aiDailySchedulePlan',
   'subtitleAddOn',
   'nativeNextAction',
   'nativeTimingHint',
@@ -84,6 +101,19 @@ const GENERIC_AI_LABEL_PHRASES = [
   'use your time efficiently',
   'waiting on reply',
 ]
+
+const DAILY_SCHEDULE_ITEM_KINDS = new Set([
+  'calendar_event',
+  'task',
+  'assignment',
+  'project',
+  'topic',
+  'meal',
+  'workout',
+  'brown_event',
+  'buffer',
+  'optional',
+])
 
 const AI_CARD_TYPE_LABELS = {
   daily_brief: 'AI Brief',
@@ -243,16 +273,34 @@ export function createContentHash(value) {
   return createStableHash(stripVolatileFields(value))
 }
 
-function getLocalDateKey(date = new Date()) {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
+function getLocalDateKey(date = new Date(), timeZone = APP_LOCAL_TIMEZONE) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const partValue = (type) => parts.find((part) => part.type === type)?.value ?? ''
 
-  return `${year}-${month}-${day}`
+  return [partValue('year'), partValue('month'), partValue('day')].filter(Boolean).join('-')
 }
 
-function getLocalTimeLabel(date = new Date()) {
-  const hour = date.getHours()
+function getLocalClockLabel(date = new Date(), timeZone = APP_LOCAL_TIMEZONE) {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date)
+}
+
+function getLocalTimeLabel(date = new Date(), timeZone = APP_LOCAL_TIMEZONE) {
+  const hourPart = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour: 'numeric',
+    hour12: false,
+  }).formatToParts(date).find((part) => part.type === 'hour')?.value
+  const parsedHour = Number(hourPart)
+  const hour = parsedHour === 24 ? 0 : parsedHour
 
   if (hour < 5) {
     return 'late_night'
@@ -508,8 +556,17 @@ function getTodayScheduleSummary(cards) {
     events: Array.isArray(today.fixedEvents)
       ? today.fixedEvents.slice(0, 4).map((event) => ({
           title: compactPlanningText(event.title, 80),
+          start: compactPlanningText(event.startLocal || splitTimeRangeLabel(event.localRange)?.startLabel, 24),
+          end: compactPlanningText(event.endLocal || splitTimeRangeLabel(event.localRange)?.endLabel, 24),
           localRange: compactPlanningText(event.localRange || [event.startLocal, event.endLocal].filter(Boolean).join('-'), 60),
+          sourceEventId: compactPlanningText(event.id ?? event.eventId, 80),
         }))
+      : [],
+    mealWindows: Array.isArray(today.mealWindows)
+      ? today.mealWindows.map((meal) => ({
+          meal: /dinner/i.test(`${meal.label ?? ''} ${meal.name ?? ''}`) ? 'dinner' : /lunch/i.test(`${meal.label ?? ''} ${meal.name ?? ''}`) ? 'lunch' : '',
+          localRange: compactPlanningText(meal.localRange, 60),
+        })).filter((meal) => meal.meal && meal.localRange)
       : [],
     alsoToday: [
       ...(Array.isArray(today.deadlines) ? today.deadlines.map((item) => compactPlanningText(`${item.title} ${item.timing ?? ''}`, 90)) : []),
@@ -649,6 +706,30 @@ function getWaitingSummary(cards) {
   }
 }
 
+function isWaitingLikeCard(card = {}) {
+  return /\b(waiting|blocked|follow up|follow-up)\b/i.test(`${card.title ?? ''} ${card.summary ?? ''} ${card.detail ?? ''}`)
+}
+
+function shouldAllowWaitingAiEnhancement(card = {}) {
+  const searchText = getCardSearchText(card)
+  const title = String(card.title ?? '')
+  const summary = String(card.summary ?? '')
+  const waitingCount = Number(`${title} ${summary}`.match(/\b(\d+)\s+waiting\b/i)?.[1] ?? 0)
+  const sourceWaitingCount = Math.max(
+    Number(card.sourcePayload?.waitingItemsCount) || 0,
+    Number(card.sourcePayload?.waitingTaskCount) || 0,
+  )
+  const isWaitingSummaryCard = /^waiting items$/i.test(title.trim()) || /\b\d+\s+waiting\b/i.test(summary)
+
+  if (isWaitingSummaryCard && Math.max(waitingCount, sourceWaitingCount) < 2) {
+    return false
+  }
+
+  return waitingCount >= 2 ||
+    sourceWaitingCount >= 2 ||
+    /\b(due today|due tomorrow|hard deadline|time-sensitive|follow up today|follow-up today)\b/i.test(searchText)
+}
+
 function getStaleWaitingItems(waitingSummary) {
   return (waitingSummary?.items ?? [])
     .filter((item) => Number(item.waitingAgeDays) >= 14)
@@ -736,11 +817,11 @@ export function buildAIInsightInput({
     section: getCardSection(card),
   }))
   const activeCards = sectionedCards
-    .filter((entry) => entry.section === 'Active')
+    .filter((entry) => entry.section === 'Active' && !isWaitingLikeCard(entry.card))
     .map((entry) => summarizeCard(entry.card, entry.section))
     .slice(0, 8)
   const needsReviewCards = sectionedCards
-    .filter((entry) => entry.section === 'Needs Review')
+    .filter((entry) => entry.section === 'Needs Review' && !isWaitingLikeCard(entry.card))
     .map((entry) => summarizeCard(entry.card, entry.section))
     .slice(0, 7)
   const usedCardIds = new Set([...activeCards, ...needsReviewCards].map((card) => card.id))
@@ -752,7 +833,7 @@ export function buildAIInsightInput({
           id: todaySchedule.id,
           title: todaySchedule.title,
           type: 'today_schedule',
-          requirement: 'If usable work blocks exist, include concrete source-backed scheduleBlockPlans, preferably split into subBlocks. Do not use generic work labels.',
+          requirement: 'Include aiDailySchedulePlan with a brief and one chronological list. Preserve every factual calendar event unchanged and place meals/tasks around those locked events.',
         }
       : null,
     lookAhead
@@ -770,28 +851,33 @@ export function buildAIInsightInput({
   const examTopicReadiness = getExamTopicReadiness(safeCards)
   const waitingSummary = getWaitingSummary(safeCards)
   const staleWaitingItems = getStaleWaitingItems(waitingSummary)
+  const aiEligibleStaleWaitingItems = staleWaitingItems.length >= 2 ? staleWaitingItems : []
   const overdueItems = getOverdueItems(safeCards, now)
   const passedButIncompleteExams = getPassedButIncompleteExams(safeCards, now)
   const highPressureSignalCount = [
     activeCards.length >= 6,
     needsReviewCards.length >= 5,
     overdueItems.length >= 2,
-    staleWaitingItems.length >= 2,
+    aiEligibleStaleWaitingItems.length >= 2,
     passedButIncompleteExams.length >= 1,
     lookAhead?.days?.some((day) => Number(day.events) + Number(day.assignments) + Number(day.exams) >= 4),
   ].filter(Boolean).length
   const maxInlineInsights = highPressureSignalCount >= 2
     ? AI_INSIGHT_INLINE_MAX_LIMIT
     : AI_INSIGHT_INLINE_NORMAL_LIMIT
-  for (const card of [...staleWaitingItems, ...overdueItems, ...passedButIncompleteExams]) {
+  for (const card of [...aiEligibleStaleWaitingItems, ...overdueItems, ...passedButIncompleteExams]) {
     if (card.id) {
       usedCardIds.add(card.id)
     }
   }
   const cardHistory = getCardHistoryPatterns(cardHistorySummaries)
   const input = {
-    localDate: getLocalDateKey(now),
-    localTimePeriod: getLocalTimeLabel(now),
+    localDate: getLocalDateKey(now, APP_LOCAL_TIMEZONE),
+    localTime: getLocalClockLabel(now, APP_LOCAL_TIMEZONE),
+    timezone: APP_LOCAL_TIMEZONE,
+    timeInterpretationNote:
+      'Use localDate/localTime/timezone for all user-facing today, tomorrow, due, schedule, and look-ahead labels. UTC timestamps are transport metadata and are not the user local day.',
+    localTimePeriod: getLocalTimeLabel(now, APP_LOCAL_TIMEZONE),
     todaySchedule,
     focusBlocks,
     activeCards,
@@ -802,7 +888,7 @@ export function buildAIInsightInput({
     weatherImpacts,
     examTopicReadiness,
     waitingSummary,
-    staleWaitingItems,
+    staleWaitingItems: aiEligibleStaleWaitingItems,
     overdueItems,
     passedButIncompleteExams,
     cardHistory,
@@ -812,7 +898,7 @@ export function buildAIInsightInput({
       maxInlineInsights,
       display: 'Normal UI renders AI inside native card fields and rows. Header marker shows AI involvement; separate fallback text is only for cards without a native slot.',
       nativeEnhancementSlots: [
-        'Today Schedule: scheduleBlockPlans for workBlocks, with subBlocks when more than one item fits',
+        'Today Schedule: aiDailySchedulePlan with brief plus one chronological day plan',
         'Focus Block/Project/Topic/Exam: nativeNextAction',
         'Assignment/Admin/Task: nativeTimingHint or nativeNextAction',
         'Waiting: nativeCleanupHint only with a specific item-level action',
@@ -822,10 +908,10 @@ export function buildAIInsightInput({
         'WHOOP: whoopPlanningLabel',
       ],
       selectionPriority: [
-        'Today Schedule workBlocks if it changes how open work time should be used',
+        'Today Schedule daily plan if present and useful',
         'Look Ahead future day rows if upcoming events, deadlines, Brown events, or shifts change planning',
         'one highest-value overdue project/assignment/topic/exam',
-        'Waiting only if there is a specific concrete action for the actual waiting item',
+        'Waiting only if there is a specific concrete action for the actual waiting item or multiple stale waiting items require cleanup',
         'one pattern/cleanup standalone card only if no deterministic card owns it',
       ],
     },
@@ -843,7 +929,7 @@ export function buildAIInsightInput({
       excludedCards: createExcludedReasonSamples(safeCards, usedCardIds),
       excludedReasonSamples: createExcludedReasonSamples(safeCards, usedCardIds),
       passedButIncompleteExamsCount: passedButIncompleteExams.length,
-      staleWaitingItemsCount: staleWaitingItems.length,
+      staleWaitingItemsCount: aiEligibleStaleWaitingItems.length,
       overdueItemsCount: overdueItems.length,
       cardHistoryPatternsCount: cardHistory.length,
       whoopStatusIncluded: healthContext?.status ?? 'unavailable',
@@ -858,6 +944,8 @@ export function buildAIInsightInput({
       maxInlineInsights,
       inputPreview: {
         localDate: input.localDate,
+        localTime: input.localTime,
+        timezone: input.timezone,
         todaySchedule: todaySchedule?.title ?? null,
         focusBlocks: focusBlocks.length,
         activeCards: activeCards.map((card) => card.title),
@@ -866,7 +954,7 @@ export function buildAIInsightInput({
         healthContext,
         overdueItems: overdueItems.map((card) => card.title),
         passedButIncompleteExams: passedButIncompleteExams.map((card) => card.title),
-        staleWaitingItems: staleWaitingItems.map((card) => card.title),
+        staleWaitingItems: aiEligibleStaleWaitingItems.map((card) => card.title),
         weatherImpacts,
         cardHistory,
       },
@@ -921,7 +1009,7 @@ function normalizeNativeEnhancementSlot(value, card) {
   const searchText = getCardSearchText(card)
 
   if (type === 'today_schedule') {
-    return 'scheduleBlockPlan'
+    return 'aiDailySchedulePlan'
   }
 
   if (type === 'focus_block' || card?.sourcePayload?.scheduleCandidateBlock) {
@@ -1017,12 +1105,891 @@ function createLabelSanitizationDiagnostic() {
   }
 }
 
+function createOutputQualityDiagnostic() {
+  return {
+    invalidScheduleBlocksDetected: [],
+    scheduleBlocksRepaired: [],
+    scheduleBlocksRejected: [],
+    invalidLookAheadRowsDetected: [],
+    lookAheadRowsRepaired: [],
+    lookAheadRowsRejected: [],
+    truncatedTextDetected: [],
+    zeroMinutePlanItemsDetected: [],
+    genericLabelsDetected: [],
+  }
+}
+
+function pushQualityEntry(list, entry, maxLength = 12) {
+  if (!Array.isArray(list) || !entry) {
+    return
+  }
+
+  const normalizedEntry = typeof entry === 'string'
+    ? compactText(entry, 140)
+    : Object.fromEntries(
+        Object.entries(entry).map(([key, value]) => [
+          key,
+          typeof value === 'string' ? compactText(value, 180) : value,
+        ]),
+      )
+  const entryKey = stableStringify(normalizedEntry)
+
+  if (!list.some((item) => stableStringify(item) === entryKey)) {
+    list.push(normalizedEntry)
+  }
+
+  if (list.length > maxLength) {
+    list.length = maxLength
+  }
+}
+
 function pushUniqueDiagnosticValue(list, value) {
   const text = compactText(value, 120)
 
   if (text && !list.includes(text)) {
     list.push(text)
   }
+}
+
+function hasUnfinishedOrTruncatedText(value) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+
+  if (!text) {
+    return false
+  }
+
+  const singleQuotes = (text.match(/'/g) ?? []).length
+  const doubleQuotes = (text.match(/"/g) ?? []).length
+
+  return (
+    /[\u2026]$|\.\.\.$/.test(text) ||
+    /['"`]$/.test(text) ||
+    /[,;:([{/-]$/.test(text) ||
+    /\b(save|avoid|use|treat|because|for|with|and|or|then|big)$/i.test(text) ||
+    singleQuotes % 2 === 1 ||
+    doubleQuotes % 2 === 1
+  )
+}
+
+function getInvalidGenericScheduleLabelMatch(value) {
+  const text = String(value ?? '').trim().toLowerCase()
+  const dynamicGenericPatterns = [
+    /\buse\s+(?:the|this|your)?\s*(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s*[-\u2012-\u2015]\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s*)?block\b/i,
+    /\buse\s+the\s+\d{1,2}(?::\d{2})?\s*[-\u2012-\u2015]\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s+block\b/i,
+    /\buse\s+the\s+block\b/i,
+    /\bfocused\s+progress\b/i,
+    /\bdeep\s+work\b/i,
+    /\bchoose\s+one\s+focused\s+task\b/i,
+    /\bpacking\s*\/\s*admin\b/i,
+    /\bfinish\s+packing\s*\/\s*admin\b/i,
+  ]
+
+  if (!text) {
+    return ''
+  }
+
+  return getGenericAiLabelMatch(text) ||
+    dynamicGenericPatterns.find((pattern) => pattern.test(text))?.source ||
+    ''
+}
+
+function parseDurationMinutesFromLabel(value) {
+  const match = String(value ?? '').match(/\b(\d+)\s*m(?:in(?:ute)?s?)?\b/i)
+  const minutes = match ? Number(match[1]) : null
+
+  return Number.isFinite(minutes) ? Math.round(minutes) : null
+}
+
+function splitTimeRangeLabel(value) {
+  const text = compactText(value, 80)
+  const match = text.match(/(.+?)\s*[-\u2012-\u2015]\s*(.+)$/)
+
+  return match
+    ? {
+        startLabel: compactText(match[1], 24),
+        endLabel: compactText(match[2], 24),
+      }
+    : null
+}
+
+function getMeridiem(value) {
+  return String(value ?? '').match(/\b(am|pm)\b/i)?.[1]?.toLowerCase() ?? ''
+}
+
+function parseClockLabelToMinutes(value, fallbackMeridiem = '') {
+  const match = String(value ?? '').trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i)
+
+  if (!match) {
+    return null
+  }
+
+  let hour = Number(match[1])
+  const minute = Number(match[2] ?? 0)
+  const meridiem = String(match[3] || fallbackMeridiem || '').toLowerCase()
+
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) {
+    return null
+  }
+
+  if (meridiem === 'pm' && hour < 12) {
+    hour += 12
+  } else if (meridiem === 'am' && hour === 12) {
+    hour = 0
+  }
+
+  return hour * 60 + minute
+}
+
+function formatMinutesAsClockLabel(totalMinutes) {
+  if (!Number.isFinite(totalMinutes)) {
+    return ''
+  }
+
+  const normalizedMinutes = ((Math.round(totalMinutes) % 1440) + 1440) % 1440
+  const hour24 = Math.floor(normalizedMinutes / 60)
+  const minute = normalizedMinutes % 60
+  const meridiem = hour24 >= 12 ? 'PM' : 'AM'
+  const hour12 = hour24 % 12 || 12
+
+  return `${hour12}:${String(minute).padStart(2, '0')} ${meridiem}`
+}
+
+function normalizeTimeRangeText(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/\s+/g, '')
+    .replace(/[\u2012-\u2015]/g, '-')
+    .trim()
+}
+
+function normalizePlanTitleKey(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function getScheduleContextForCard(card = {}) {
+  return card?.sourcePayload?.scheduleContext ?? {}
+}
+
+function getSourceCalendarEventsForDailyPlan(card = {}) {
+  const fixedEvents = getScheduleContextForCard(card)?.today?.fixedEvents ?? []
+
+  return (Array.isArray(fixedEvents) ? fixedEvents : [])
+    .filter((event) => !event?.isAllDay)
+    .map((event) => {
+      const range = splitTimeRangeLabel(
+        event.localRange || [event.startLocal, event.endLocal].filter(Boolean).join('-'),
+      )
+      const start = compactText(event.startLocal || range?.startLabel, 24)
+      const end = compactText(event.endLocal || range?.endLabel, 24)
+      const endMeridiem = getMeridiem(end)
+
+      return {
+        title: compactText(event.title, 95),
+        start,
+        end,
+        sourceEventId: String(event.id ?? event.eventId ?? ''),
+        startMinutes: parseClockLabelToMinutes(start, getMeridiem(start) || endMeridiem),
+        endMinutes: parseClockLabelToMinutes(end, endMeridiem),
+      }
+    })
+    .filter((event) => event.title && event.start && event.end)
+}
+
+function getMealWindowsForDailyPlan(card = {}) {
+  const mealWindows = getScheduleContextForCard(card)?.today?.mealWindows ?? []
+
+  return (Array.isArray(mealWindows) ? mealWindows : [])
+    .map((meal) => {
+      const range = splitTimeRangeLabel(meal.localRange)
+      const start = compactText(meal.startLocal || range?.startLabel, 24)
+      const end = compactText(meal.endLocal || range?.endLabel, 24)
+      const endMeridiem = getMeridiem(end)
+      const mealName = /dinner/i.test(`${meal.label ?? ''} ${meal.name ?? ''}`)
+        ? 'dinner'
+        : /lunch/i.test(`${meal.label ?? ''} ${meal.name ?? ''}`)
+          ? 'lunch'
+          : ''
+
+      return {
+        meal: mealName,
+        title: mealName ? mealName[0].toUpperCase() + mealName.slice(1) : compactText(meal.label, 40),
+        start,
+        end,
+        startMinutes: parseClockLabelToMinutes(start, getMeridiem(start) || endMeridiem),
+        endMinutes: parseClockLabelToMinutes(end, endMeridiem),
+      }
+    })
+    .filter((meal) => meal.meal && meal.startMinutes !== null && meal.endMinutes !== null)
+}
+
+function getTodayDueItemTitlesForDailyPlan(card = {}) {
+  const today = getScheduleContextForCard(card)?.today ?? {}
+
+  return [
+    ...(Array.isArray(today.deadlines) ? today.deadlines : []),
+    ...(Array.isArray(today.exams) ? today.exams : []),
+    ...(Array.isArray(today.todoistDueToday) ? today.todoistDueToday : []),
+  ]
+    .map((item) => compactText(item?.title, 80))
+    .filter(Boolean)
+}
+
+function intervalsOverlap(left = {}, right = {}) {
+  return (
+    left.startMinutes !== null &&
+    left.endMinutes !== null &&
+    right.startMinutes !== null &&
+    right.endMinutes !== null &&
+    left.startMinutes < right.endMinutes &&
+    right.startMinutes < left.endMinutes
+  )
+}
+
+function dailyPlanItemDurationMinutes(item = {}) {
+  return item.startMinutes !== null && item.endMinutes !== null && item.endMinutes > item.startMinutes
+    ? item.endMinutes - item.startMinutes
+    : null
+}
+
+function getDailyPlanItemKind(rawKind, title = '') {
+  const normalizedKind = String(rawKind ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '_')
+
+  if (DAILY_SCHEDULE_ITEM_KINDS.has(normalizedKind)) {
+    return normalizedKind
+  }
+
+  if (/\b(lunch|dinner|breakfast)\b/i.test(title)) {
+    return 'meal'
+  }
+
+  if (/\b(buffer|transition|wrap)\b/i.test(title)) {
+    return 'buffer'
+  }
+
+  if (/\b(optional|if finished|if work is finished|if done)\b/i.test(title)) {
+    return 'optional'
+  }
+
+  return 'task'
+}
+
+function createDailyPlanValidationDiagnostic() {
+  return {
+    sourceCalendarEvents: [],
+    renderedCalendarEvents: [],
+    omittedCalendarEvents: [],
+    aiSuggestedItems: [],
+    mealsScheduled: [],
+    shortTaskBlocksDetected: [],
+    usableBlocksSeen: [],
+    usableBlocksCovered: [],
+    omittedMajorBlocks: [],
+    chronological: false,
+    validationPassed: false,
+    validationFailureReasons: [],
+  }
+}
+
+function normalizeDailyPlanItem(rawItem = {}, targetSet = new Set(), fallbackKind = '') {
+  const title = compactNativeLabel(rawItem.title ?? rawItem.label ?? rawItem.name, 95)
+  const start = compactText(rawItem.start ?? rawItem.startLabel, 24)
+  const end = compactText(rawItem.end ?? rawItem.endLabel, 24)
+  const endMeridiem = getMeridiem(end)
+  const startMinutes = parseClockLabelToMinutes(start, getMeridiem(start) || endMeridiem)
+  const endMinutes = parseClockLabelToMinutes(end, endMeridiem)
+  const kind = getDailyPlanItemKind(rawItem.kind || fallbackKind, title)
+  const locked = Boolean(rawItem.locked || kind === 'calendar_event')
+
+  if (!title || !start || !end || startMinutes === null || endMinutes === null || endMinutes <= startMinutes) {
+    return null
+  }
+
+  return {
+    start,
+    end,
+    title,
+    kind,
+    sourceCardIds: normalizeSourceCardIds(rawItem.sourceCardIds, targetSet),
+    sourceEventId: compactText(rawItem.sourceEventId, 120),
+    locked,
+    aiSuggested: rawItem.aiSuggested !== false && kind !== 'calendar_event',
+    reason: compactText(rawItem.reason, 140),
+    startMinutes,
+    endMinutes,
+  }
+}
+
+function getCalendarEventPlanItem(event = {}) {
+  return {
+    start: event.start,
+    end: event.end,
+    title: event.title,
+    kind: 'calendar_event',
+    sourceCardIds: [],
+    sourceEventId: event.sourceEventId || '',
+    locked: true,
+    aiSuggested: false,
+    reason: 'Locked source calendar event.',
+    startMinutes: event.startMinutes,
+    endMinutes: event.endMinutes,
+  }
+}
+
+function coalesceShortDailyPlanItems(items = []) {
+  const sortedItems = [...items].sort((left, right) => left.startMinutes - right.startMinutes)
+  const result = []
+
+  for (let index = 0; index < sortedItems.length; index += 1) {
+    const item = sortedItems[index]
+    const duration = dailyPlanItemDurationMinutes(item)
+    const next = sortedItems[index + 1]
+    const nextDuration = dailyPlanItemDurationMinutes(next)
+    const canGroupWithNext =
+      item &&
+      next &&
+      !item.locked &&
+      !next.locked &&
+      item.kind !== 'meal' &&
+      next.kind !== 'meal' &&
+      duration !== null &&
+      duration < 20 &&
+      item.endMinutes === next.startMinutes &&
+      nextDuration !== null &&
+      nextDuration < 30
+
+    if (canGroupWithNext) {
+      result.push({
+        ...item,
+        end: next.end,
+        title: `Quick admin: ${item.title} + ${next.title}`,
+        kind: 'task',
+        sourceCardIds: [...new Set([...(item.sourceCardIds ?? []), ...(next.sourceCardIds ?? [])])].slice(0, 4),
+        reason: [item.reason, next.reason].filter(Boolean).join(' '),
+        endMinutes: next.endMinutes,
+      })
+      index += 1
+      continue
+    }
+
+    if (
+      item &&
+      !item.locked &&
+      item.kind !== 'meal' &&
+      duration !== null &&
+      duration < 20 &&
+      !/\b(buffer|transition|wrap)\b/i.test(item.title)
+    ) {
+      const following = next ?? null
+      const proposedEndMinutes = item.startMinutes + 20
+      if (!following || proposedEndMinutes <= following.startMinutes) {
+        result.push({
+          ...item,
+          end: formatMinutesAsClockLabel(proposedEndMinutes),
+          endMinutes: proposedEndMinutes,
+        })
+        continue
+      }
+    }
+
+    result.push(item)
+  }
+
+  return result
+}
+
+function findMealSlot(windowEntry, items = []) {
+  const blockedItems = items.filter((item) => item.locked || item.kind === 'calendar_event')
+  const latestStart = windowEntry.endMinutes - 30
+
+  for (let start = windowEntry.startMinutes; start <= latestStart; start += 15) {
+    const candidate = { startMinutes: start, endMinutes: start + 30 }
+    const overlapsLocked = blockedItems.some((item) => intervalsOverlap(candidate, item))
+
+    if (!overlapsLocked) {
+      return candidate
+    }
+  }
+
+  return null
+}
+
+function getUsableBlocksForDailyPlan(card = {}) {
+  const blocks = getScheduleContextForCard(card)?.today?.openBlocks ?? []
+
+  return (Array.isArray(blocks) ? blocks : [])
+    .map((block) => {
+      const range = splitTimeRangeLabel(block.localRange)
+      const start = compactText(block.startLocal || range?.startLabel, 24)
+      const end = compactText(block.endLocal || range?.endLabel, 24)
+      const endMeridiem = getMeridiem(end)
+      const startMinutes = parseClockLabelToMinutes(start, getMeridiem(start) || endMeridiem)
+      const endMinutes = parseClockLabelToMinutes(end, endMeridiem)
+      const durationMinutes = Number.isFinite(Number(block.durationMinutes))
+        ? Math.round(Number(block.durationMinutes))
+        : startMinutes !== null && endMinutes !== null && endMinutes > startMinutes
+          ? endMinutes - startMinutes
+          : null
+
+      return {
+        id: String(block.id ?? block.localRange ?? ''),
+        start,
+        end,
+        startMinutes,
+        endMinutes,
+        durationMinutes,
+      }
+    })
+    .filter((block) => block.id && block.startMinutes !== null && block.endMinutes !== null && block.durationMinutes)
+}
+
+function getBlockCoverage(block = {}, items = []) {
+  const overlappingItems = items.filter((item) =>
+    item.kind !== 'meal' &&
+      item.startMinutes !== null &&
+      item.endMinutes !== null &&
+      item.startMinutes < block.endMinutes &&
+      item.endMinutes > block.startMinutes,
+  )
+
+  if (!overlappingItems.length) {
+    return {
+      coverage: 'missing',
+      reason: 'No plan row overlaps this usable block.',
+    }
+  }
+
+  if (overlappingItems.some((item) => /\b(open|buffer|optional|continue|brown event|if work is done)\b/i.test(item.title))) {
+    return {
+      coverage: 'open-buffer',
+      reason: 'Covered by an explicit open, buffer, or optional row.',
+    }
+  }
+
+  const coveredMinutes = overlappingItems.reduce((total, item) => {
+    const start = Math.max(block.startMinutes, item.startMinutes)
+    const end = Math.min(block.endMinutes, item.endMinutes)
+    return total + Math.max(0, end - start)
+  }, 0)
+
+  return {
+    coverage: coveredMinutes >= Math.min(block.durationMinutes, 60) ? 'planned' : 'partially-planned',
+    reason: `${coveredMinutes} minutes overlap this usable block.`,
+  }
+}
+
+function getOpenBufferTitleForBlock(card = {}) {
+  const dueTitles = getTodayDueItemTitlesForDailyPlan(card)
+  const hasPython = getCardSearchText(card).includes('python') ||
+    stableStringify(getScheduleContextForCard(card)).toLowerCase().includes('python')
+
+  if (dueTitles.length) {
+    return `Open buffer / clear due items: ${dueTitles.slice(0, 2).join(' + ')}`
+  }
+
+  return hasPython
+    ? 'Open buffer / continue Python or Brown event if work is done'
+    : 'Open buffer / continue priority work or Brown event if work is done'
+}
+
+function ensureMajorUsableBlockCoverage(items = [], card = {}, diagnostic = createDailyPlanValidationDiagnostic()) {
+  const blocks = getUsableBlocksForDailyPlan(card)
+  const nextItems = [...items]
+
+  diagnostic.usableBlocksSeen = blocks.map((block) => ({
+    id: block.id,
+    start: block.start,
+    end: block.end,
+    durationMinutes: block.durationMinutes,
+  }))
+
+  for (const block of blocks) {
+    let coverage = getBlockCoverage(block, nextItems)
+
+    if (block.durationMinutes >= 60 && coverage.coverage === 'missing') {
+      const blockerItems = nextItems
+        .filter((item) => item.kind === 'calendar_event' || item.kind === 'meal')
+        .filter((item) => intervalsOverlap(block, item))
+        .sort((left, right) => left.startMinutes - right.startMinutes)
+      let segmentStart = block.startMinutes
+
+      for (const blocker of blockerItems) {
+        if (blocker.startMinutes <= segmentStart && blocker.endMinutes > segmentStart) {
+          segmentStart = blocker.endMinutes
+        }
+      }
+
+      const segmentDuration = block.endMinutes - segmentStart
+
+      if (segmentDuration >= 30) {
+        nextItems.push({
+          start: formatMinutesAsClockLabel(segmentStart),
+          end: block.end,
+          title: getOpenBufferTitleForBlock(card),
+          kind: 'buffer',
+          sourceCardIds: [],
+          sourceEventId: '',
+          locked: false,
+          aiSuggested: true,
+          reason: 'Repaired missing major usable block with explicit open/buffer coverage.',
+          startMinutes: segmentStart,
+          endMinutes: block.endMinutes,
+        })
+        coverage = {
+          coverage: 'open-buffer',
+          reason: 'Repaired missing major usable block with explicit open/buffer row.',
+        }
+      } else {
+        diagnostic.omittedMajorBlocks.push({
+          id: block.id,
+          start: block.start,
+          end: block.end,
+          durationMinutes: block.durationMinutes,
+          reason: 'No free 30-minute segment remained after locked items.',
+        })
+      }
+    }
+
+    diagnostic.usableBlocksCovered.push({
+      id: block.id,
+      start: block.start,
+      end: block.end,
+      coverage: coverage.coverage,
+      reason: coverage.reason,
+    })
+  }
+
+  return nextItems
+}
+
+function ensureMealsInDailyPlan(items = [], card = {}) {
+  const existingMeals = new Set(
+    items
+      .filter((item) => item.kind === 'meal')
+      .map((item) => (/dinner/i.test(item.title) ? 'dinner' : /lunch/i.test(item.title) ? 'lunch' : '')),
+  )
+  const mealWindows = getMealWindowsForDailyPlan(card)
+  const nextItems = [...items]
+
+  for (const mealWindow of mealWindows) {
+    if (existingMeals.has(mealWindow.meal)) {
+      continue
+    }
+
+    const slot = findMealSlot(mealWindow, nextItems)
+
+    if (!slot) {
+      continue
+    }
+
+    nextItems.push({
+      start: formatMinutesAsClockLabel(slot.startMinutes),
+      end: formatMinutesAsClockLabel(slot.endMinutes),
+      title: mealWindow.title,
+      kind: 'meal',
+      sourceCardIds: [],
+      sourceEventId: '',
+      locked: false,
+      aiSuggested: true,
+      reason: `Placed inside ${mealWindow.meal} window.`,
+      startMinutes: slot.startMinutes,
+      endMinutes: slot.endMinutes,
+    })
+  }
+
+  return nextItems
+}
+
+function buildDailyPlanItemsFromScheduleBlocks(scheduleBlockPlans = [], card = {}, targetSet = new Set()) {
+  const blocks = getScheduleBlocksForCard(card, [card])
+  const blockById = new Map(blocks.map((block) => [String(block.id ?? ''), block]))
+
+  return scheduleBlockPlans.flatMap((plan) => {
+    const block = blockById.get(String(plan?.parentBlockId ?? '')) ?? blocks[0] ?? {}
+    const blockRange = splitTimeRangeLabel(block.localRange)
+    const blockEndMeridiem = getMeridiem(blockRange?.endLabel)
+    let cursorMinutes = parseClockLabelToMinutes(blockRange?.startLabel, getMeridiem(blockRange?.startLabel) || blockEndMeridiem)
+
+    return (Array.isArray(plan?.subBlocks) ? plan.subBlocks : []).map((subBlock) => {
+      const explicitStart = compactText(subBlock.startLabel || subBlock.start, 24)
+      const explicitEnd = compactText(subBlock.endLabel || subBlock.end, 24)
+      const duration = Number.isFinite(Number(subBlock.durationMinutes)) ? Math.round(Number(subBlock.durationMinutes)) : null
+      const start = explicitStart || (cursorMinutes !== null ? formatMinutesAsClockLabel(cursorMinutes) : '')
+      const startMinutes = parseClockLabelToMinutes(start, getMeridiem(start) || blockEndMeridiem)
+      const end = explicitEnd || (startMinutes !== null && duration ? formatMinutesAsClockLabel(startMinutes + duration) : '')
+      const item = normalizeDailyPlanItem({
+        start,
+        end,
+        title: subBlock.label || subBlock.title,
+        kind: subBlock.isOptional ? 'optional' : '',
+        sourceCardIds: subBlock.sourceCardIds,
+        aiSuggested: true,
+        reason: 'Adapted from AI schedule block plan.',
+      }, targetSet)
+
+      if (item?.endMinutes !== null) {
+        cursorMinutes = item.endMinutes
+      }
+
+      return item
+    }).filter(Boolean)
+  })
+}
+
+function buildFallbackDailyBrief(insight = {}, card = {}) {
+  const sourceText = compactAiSentence(
+    insight?.aiDailySchedulePlan?.brief ||
+      insight?.nativeText ||
+      insight?.insight ||
+      insight?.suggestedMove,
+    180,
+  )
+
+  if (sourceText && !isGenericDailyBrief(sourceText)) {
+    return sourceText
+  }
+
+  const eventCount = getSourceCalendarEventsForDailyPlan(card).length
+  const dueTitles = getTodayDueItemTitlesForDailyPlan(card)
+
+  if (eventCount) {
+    return dueTitles.length
+      ? 'Work around the fixed calendar blocks, then use the open time to clear the real due items.'
+      : 'Let the fixed calendar blocks shape the day, and keep the open time simple.'
+  }
+
+  return dueTitles.length
+    ? 'Use the open blocks to clear quick due items first, then give the largest remaining block to the main project.'
+    : 'Use the open blocks for one real priority, with meals placed as short stops instead of windows.'
+}
+
+function isGenericDailyBrief(value) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+
+  return !text ||
+    Boolean(getGenericAiLabelMatch(text)) ||
+    /\b(planned tasks|today's usable blocks|productive day|stay focused|make the most|protect your deep work)\b/i.test(text)
+}
+
+function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, scheduleBlockPlans = [] }) {
+  const diagnostic = createDailyPlanValidationDiagnostic()
+  const sourceEvents = getSourceCalendarEventsForDailyPlan(card)
+  diagnostic.sourceCalendarEvents = sourceEvents.map((event) => ({
+    title: event.title,
+    start: event.start,
+    end: event.end,
+  }))
+
+  const rawItems = Array.isArray(rawPlan?.items) ? rawPlan.items : []
+  const normalizedRawItems = rawItems
+    .slice(0, 12)
+    .map((item) => normalizeDailyPlanItem(item, targetSet))
+    .filter(Boolean)
+  const fallbackItems = normalizedRawItems.length
+    ? []
+    : buildDailyPlanItemsFromScheduleBlocks(scheduleBlockPlans, card, targetSet)
+  let items = [...normalizedRawItems, ...fallbackItems]
+  const exactCalendarItems = items.filter((item) => item.kind === 'calendar_event')
+  const calendarItemKeys = new Set(exactCalendarItems.map((item) =>
+    `${normalizePlanTitleKey(item.title)}|${normalizeTimeRangeText(item.start)}|${normalizeTimeRangeText(item.end)}`,
+  ))
+
+  for (const event of sourceEvents) {
+    const key = `${normalizePlanTitleKey(event.title)}|${normalizeTimeRangeText(event.start)}|${normalizeTimeRangeText(event.end)}`
+
+    if (!calendarItemKeys.has(key)) {
+      diagnostic.omittedCalendarEvents.push({
+        title: event.title,
+        start: event.start,
+        end: event.end,
+        reason: 'AI plan omitted or changed this locked event; repaired from source calendar.',
+      })
+      items.push(getCalendarEventPlanItem(event))
+    }
+  }
+
+  items = ensureMealsInDailyPlan(items, card)
+  items = ensureMajorUsableBlockCoverage(items, card, diagnostic)
+  items = coalesceShortDailyPlanItems(items)
+    .filter((item) => item.title && item.startMinutes !== null && item.endMinutes !== null && item.endMinutes > item.startMinutes)
+    .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+
+  const validationFailureReasons = []
+  const oldSectionPattern = /\b(events|work time|suggested|also today)\b/i
+  const rawBrief = compactAiSentence(rawPlan?.brief, 190)
+  const brief = isGenericDailyBrief(rawBrief)
+    ? buildFallbackDailyBrief({ ...insight, aiDailySchedulePlan: { ...(insight?.aiDailySchedulePlan ?? {}), brief: '' } }, card)
+    : rawBrief || buildFallbackDailyBrief(insight, card)
+
+  if (!brief) {
+    validationFailureReasons.push('daily brief missing')
+  } else if (isGenericDailyBrief(brief)) {
+    validationFailureReasons.push('daily brief is generic fluff')
+  }
+
+  if (oldSectionPattern.test(brief) || items.some((item) => oldSectionPattern.test(item.title))) {
+    validationFailureReasons.push('schedule contains old section labels')
+  }
+
+  if (diagnostic.omittedMajorBlocks.length) {
+    validationFailureReasons.push('one or more major usable blocks were omitted')
+  }
+
+  for (const item of items) {
+    const duration = dailyPlanItemDurationMinutes(item)
+    const overlapsEvent = sourceEvents.some((event) =>
+      item.kind !== 'calendar_event' && intervalsOverlap(item, event),
+    )
+
+    if (overlapsEvent) {
+      validationFailureReasons.push(`AI item overlaps calendar event: ${item.title}`)
+    }
+
+    if (item.kind === 'meal') {
+      const mealName = /dinner/i.test(item.title) ? 'dinner' : 'lunch'
+      const mealWindow = getMealWindowsForDailyPlan(card).find((windowEntry) => windowEntry.meal === mealName)
+      const withinWindow = Boolean(
+        mealWindow &&
+          item.startMinutes >= mealWindow.startMinutes &&
+          item.endMinutes <= mealWindow.endMinutes,
+      )
+      const overlappedEvent = sourceEvents.some((event) => intervalsOverlap(item, event))
+      diagnostic.mealsScheduled.push({
+        meal: mealName,
+        start: item.start,
+        end: item.end,
+        withinWindow,
+        overlappedEvent,
+      })
+      if (duration !== 30) {
+        validationFailureReasons.push(`${item.title} is not 30 minutes`)
+      }
+      if (!withinWindow) {
+        validationFailureReasons.push(`${item.title} is outside its meal window`)
+      }
+      if (overlappedEvent) {
+        validationFailureReasons.push(`${item.title} overlaps a calendar event`)
+      }
+    }
+
+    if (
+      duration !== null &&
+      duration < 20 &&
+      !['buffer', 'optional'].includes(item.kind) &&
+      !/\b(buffer|transition|wrap)\b/i.test(item.title)
+    ) {
+      diagnostic.shortTaskBlocksDetected.push({
+        title: item.title,
+        start: item.start,
+        end: item.end,
+        durationMinutes: duration,
+        accepted: false,
+        reason: 'normal task block below 20 minutes',
+      })
+      validationFailureReasons.push(`normal task block under 20 minutes: ${item.title}`)
+    }
+  }
+
+  const calendarEventsPreserved = sourceEvents.every((event) =>
+    items.some((item) =>
+      item.kind === 'calendar_event' &&
+        normalizePlanTitleKey(item.title) === normalizePlanTitleKey(event.title) &&
+        normalizeTimeRangeText(item.start) === normalizeTimeRangeText(event.start) &&
+        normalizeTimeRangeText(item.end) === normalizeTimeRangeText(event.end),
+    ),
+  )
+
+  if (!calendarEventsPreserved) {
+    validationFailureReasons.push('one or more factual calendar events changed or missing')
+  }
+
+  const chronological = items.every((item, index) => index === 0 || item.startMinutes >= items[index - 1].startMinutes)
+  if (!chronological) {
+    validationFailureReasons.push('schedule is not chronological')
+  }
+
+  diagnostic.renderedCalendarEvents = items
+    .filter((item) => item.kind === 'calendar_event')
+    .map((item) => ({
+      title: item.title,
+      start: item.start,
+      end: item.end,
+      locked: Boolean(item.locked),
+    }))
+  diagnostic.aiSuggestedItems = items
+    .filter((item) => item.kind !== 'calendar_event')
+    .map((item) => ({
+      title: item.title,
+      start: item.start,
+      end: item.end,
+      kind: item.kind,
+      sourceCardIds: item.sourceCardIds,
+    }))
+  diagnostic.chronological = chronological
+  diagnostic.validationFailureReasons = [...new Set(validationFailureReasons)]
+  diagnostic.validationPassed = diagnostic.validationFailureReasons.length === 0
+
+  if (!items.length || !diagnostic.validationPassed) {
+    return { plan: null, diagnostic }
+  }
+
+  return {
+    plan: {
+      brief,
+      items: items.map((item) => ({
+        start: item.start,
+        end: item.end,
+        title: item.title,
+        kind: item.kind,
+        sourceCardIds: item.sourceCardIds,
+        sourceEventId: item.sourceEventId,
+        locked: Boolean(item.locked),
+        aiSuggested: Boolean(item.aiSuggested),
+        reason: item.reason,
+      })),
+      validationDiagnostic: diagnostic,
+    },
+    diagnostic,
+  }
+}
+
+function getParentBlockBounds(parentBlock = {}) {
+  const parentRange = splitTimeRangeLabel(parentBlock.localRange)
+  const parentStartMeridiem = getMeridiem(parentRange?.startLabel)
+  const parentEndMeridiem = getMeridiem(parentRange?.endLabel)
+
+  return {
+    startMinutes: parseClockLabelToMinutes(parentRange?.startLabel, parentStartMeridiem || parentEndMeridiem),
+    endMinutes: parseClockLabelToMinutes(parentRange?.endLabel, parentEndMeridiem),
+    startMeridiem: parentStartMeridiem,
+    endMeridiem: parentEndMeridiem,
+  }
+}
+
+function getSubBlockDurationFromTimeRange(subBlock, parentBlock) {
+  const bounds = getParentBlockBounds(parentBlock)
+  const startMinutes = parseClockLabelToMinutes(subBlock?.startLabel, bounds.startMeridiem || bounds.endMeridiem)
+  const endMinutes = parseClockLabelToMinutes(subBlock?.endLabel, bounds.endMeridiem)
+
+  return startMinutes !== null && endMinutes !== null && endMinutes > startMinutes
+    ? endMinutes - startMinutes
+    : null
+}
+
+function labelRepeatsParentBlock(label, parentBlock = {}) {
+  const text = normalizeRepairKey(label)
+  const range = normalizeRepairKey(parentBlock.localRange)
+  const rangeWithoutMeridiem = range.replace(/\b(am|pm)\b/g, '').replace(/\s+/g, ' ').trim()
+
+  return Boolean(
+    text &&
+      rangeWithoutMeridiem &&
+      text.includes('block') &&
+      (text.includes(range) || text.includes(rangeWithoutMeridiem)),
+  )
 }
 
 function hasMalformedPlanLabelCharacters(value) {
@@ -1076,16 +2043,67 @@ function getPlanLabelRepairCandidates(sourceCardIds, targetCardMap) {
   return orderedCards.flatMap(getCardTitleRepairCandidates)
 }
 
-function sanitizePlanLabel({ label, sourceCardIds = [], targetCardMap = new Map(), diagnostic }) {
+function getTokenOverlapRepairCandidate(text, candidates = []) {
+  const stopWords = new Set([
+    'the',
+    'and',
+    'for',
+    'with',
+    'use',
+    'block',
+    'finish',
+    'admin',
+    'task',
+    'tasks',
+    'today',
+    'tonight',
+    'schedule',
+  ])
+  const sourceTokens = normalizeRepairKey(text)
+    .split(' ')
+    .filter((token) => token.length >= 4 && !stopWords.has(token))
+
+  if (!sourceTokens.length) {
+    return ''
+  }
+
+  const matches = candidates
+    .map((candidate) => ({
+      candidate,
+      score: normalizeRepairKey(candidate)
+        .split(' ')
+        .filter((token) => sourceTokens.includes(token)).length,
+    }))
+    .filter((entry) => entry.score > 0)
+    .sort((left, right) => right.score - left.score)
+
+  return matches.length === 1 || matches[0]?.score > matches[1]?.score
+    ? matches[0]?.candidate ?? ''
+    : ''
+}
+
+function sanitizePlanLabel({
+  label,
+  sourceCardIds = [],
+  targetCardMap = new Map(),
+  diagnostic,
+  qualityDiagnostic = null,
+}) {
   const text = compactNativeLabel(label, 95)
 
   if (!text) {
     return { label: '', rejected: false }
   }
 
+  if (hasUnfinishedOrTruncatedText(text)) {
+    pushQualityEntry(qualityDiagnostic?.truncatedTextDetected, text)
+    return { label: '', rejected: true }
+  }
+
   if (!hasMalformedPlanLabelCharacters(text)) {
     const textKey = normalizeRepairKey(text)
-    const prefixRepairs = getPlanLabelRepairCandidates(sourceCardIds, targetCardMap)
+    const candidates = getPlanLabelRepairCandidates(sourceCardIds, targetCardMap)
+    const prefixRepairs = candidates
       .filter((candidate) => {
         const candidateKey = normalizeRepairKey(candidate)
 
@@ -1097,7 +2115,31 @@ function sanitizePlanLabel({ label, sourceCardIds = [], targetCardMap = new Map(
       })
 
     if (prefixRepairs.length === 1) {
-      return { label: compactNativeLabel(prefixRepairs[0], 95), rejected: false }
+      const repairedLabel = compactNativeLabel(prefixRepairs[0], 95)
+
+      pushQualityEntry(qualityDiagnostic?.scheduleBlocksRepaired, {
+        original: text,
+        repaired: repairedLabel,
+        reason: 'Matched truncated prefix to a source card title.',
+      })
+
+      return { label: repairedLabel, rejected: false }
+    }
+
+    const tokenRepair = /\b(?:packing\s*\/\s*admin|finish\s+packing|admin)\b/i.test(text)
+      ? getTokenOverlapRepairCandidate(text, candidates)
+      : ''
+
+    if (tokenRepair) {
+      const repairedLabel = compactNativeLabel(tokenRepair, 95)
+
+      pushQualityEntry(qualityDiagnostic?.scheduleBlocksRepaired, {
+        original: text,
+        repaired: repairedLabel,
+        reason: 'Replaced vague admin label with source-backed title.',
+      })
+
+      return { label: repairedLabel, rejected: false }
     }
 
     return { label: text, rejected: false }
@@ -1125,6 +2167,11 @@ function sanitizePlanLabel({ label, sourceCardIds = [], targetCardMap = new Map(
       repaired: repairedLabel,
       reason: 'Matched malformed AI label to a source card title.',
     })
+    pushQualityEntry(qualityDiagnostic?.scheduleBlocksRepaired, {
+      original: text,
+      repaired: repairedLabel,
+      reason: 'Matched malformed AI label to a source card title.',
+    })
 
     return { label: repairedLabel, rejected: false }
   }
@@ -1136,7 +2183,23 @@ function sanitizePlanLabel({ label, sourceCardIds = [], targetCardMap = new Map(
   return { label: '', rejected: true }
 }
 
-function normalizeTopLevelNativeEnhancements(rawEnhancements, targetSet, labelSanitizationDiagnostic, targetCardMap) {
+function createDroppedEnhancement({
+  cardId = '',
+  enhancementType = 'fallbackSuggestion',
+  text = '',
+  dropStage = 'product-validation',
+  reason = '',
+} = {}) {
+  return {
+    cardId: String(cardId ?? ''),
+    enhancementType: String(enhancementType ?? 'fallbackSuggestion') || 'fallbackSuggestion',
+    text: compactText(text, 180),
+    dropStage,
+    reason: compactText(reason, 220),
+  }
+}
+
+function normalizeTopLevelNativeEnhancements(rawEnhancements, targetSet, labelSanitizationDiagnostic, targetCardMap, droppedEnhancements = []) {
   return (Array.isArray(rawEnhancements) ? rawEnhancements : [])
     .slice(0, 8)
     .map((enhancement) => {
@@ -1155,6 +2218,19 @@ function normalizeTopLevelNativeEnhancements(rawEnhancements, targetSet, labelSa
       const end = compactText(enhancement?.end, 24)
 
       if (!cardId || !targetSet.has(cardId) || !text || !AI_NATIVE_ENHANCEMENT_TYPES.includes(enhancementType)) {
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId,
+          enhancementType,
+          text: enhancement?.text ?? text,
+          dropStage: !cardId || !targetSet.has(cardId) ? 'card-match' : 'product-validation',
+          reason: !cardId
+            ? 'Native enhancement did not include a target card ID.'
+            : !targetSet.has(cardId)
+              ? `Native enhancement target card "${cardId}" was not in the current deterministic card IDs.`
+              : !AI_NATIVE_ENHANCEMENT_TYPES.includes(enhancementType)
+                ? `Native enhancement type "${enhancementType}" is not renderable.`
+                : 'Native enhancement text was empty after validation.',
+        }))
         return null
       }
 
@@ -1198,35 +2274,109 @@ function normalizeTopLevelNativeEnhancements(rawEnhancements, targetSet, labelSa
     .filter(Boolean)
 }
 
-function normalizeScheduleSubBlock(rawSubBlock, targetSet, labelSanitizationDiagnostic, targetCardMap) {
+function normalizeScheduleSubBlock(
+  rawSubBlock,
+  parentBlock,
+  targetSet,
+  labelSanitizationDiagnostic,
+  targetCardMap,
+  qualityDiagnostic,
+) {
   const sourceCardIds = normalizeSourceCardIds(rawSubBlock?.sourceCardIds, targetSet)
   const sanitizedLabel = sanitizePlanLabel({
     label: rawSubBlock?.label ?? rawSubBlock?.title,
     sourceCardIds,
     targetCardMap,
     diagnostic: labelSanitizationDiagnostic,
+    qualityDiagnostic,
   })
   const label = sanitizedLabel.label
-  const genericMatch = getGenericAiLabelMatch(label)
+  const rawZeroDuration = Number(rawSubBlock?.durationMinutes) === 0 ||
+    /^0+\s*m(?:in(?:ute)?s?)?$/i.test(compactText(rawSubBlock?.durationLabel, 36))
+  const genericMatch = getInvalidGenericScheduleLabelMatch(label)
+
+  if (rawZeroDuration) {
+    pushQualityEntry(qualityDiagnostic?.zeroMinutePlanItemsDetected, label || rawSubBlock?.label || rawSubBlock?.title)
+  }
 
   if (!label || genericMatch) {
+    if (genericMatch) {
+      pushQualityEntry(qualityDiagnostic?.genericLabelsDetected, label || rawSubBlock?.label || rawSubBlock?.title)
+      pushQualityEntry(qualityDiagnostic?.invalidScheduleBlocksDetected, {
+        text: label || rawSubBlock?.label || rawSubBlock?.title || '',
+        reason: 'generic or vague schedule label',
+      })
+    }
     return { subBlock: null, genericMatch }
   }
 
-  const durationMinutes = Number.isFinite(Number(rawSubBlock?.durationMinutes))
-    ? Math.max(1, Math.round(Number(rawSubBlock.durationMinutes)))
+  if (labelRepeatsParentBlock(label, parentBlock)) {
+    pushQualityEntry(qualityDiagnostic?.invalidScheduleBlocksDetected, {
+      text: label,
+      reason: 'repeats parent block instead of naming a task',
+    })
+    pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+      original: label,
+      reason: 'repeats parent block instead of naming a task',
+    })
+
+    return { subBlock: null, genericMatch: 'repeats parent block' }
+  }
+
+  const rawDurationValue = Number(rawSubBlock?.durationMinutes)
+  const explicitDurationMinutes = Number.isFinite(rawDurationValue)
+    ? Math.round(rawDurationValue)
     : null
   const rawDurationLabel = compactText(rawSubBlock?.durationLabel, 36)
-  const durationLabel = /^0+\s*m(?:in(?:ute)?s?)?$/i.test(rawDurationLabel)
-    ? (durationMinutes ? `${durationMinutes} min` : '')
+  const durationFromLabel = parseDurationMinutesFromLabel(rawDurationLabel)
+  const timedStartLabel = compactText(rawSubBlock?.startLabel ?? rawSubBlock?.start, 24)
+  const timedEndLabel = compactText(rawSubBlock?.endLabel ?? rawSubBlock?.end, 24)
+  const timedDurationMinutes = getSubBlockDurationFromTimeRange(
+    { startLabel: timedStartLabel, endLabel: timedEndLabel },
+    parentBlock,
+  )
+  const durationMinutes = explicitDurationMinutes && explicitDurationMinutes > 0
+    ? explicitDurationMinutes
+    : durationFromLabel && durationFromLabel > 0
+      ? durationFromLabel
+      : timedDurationMinutes
+  const durationLabel = durationMinutes && /^0+\s*m(?:in(?:ute)?s?)?$/i.test(rawDurationLabel)
+    ? `${durationMinutes} min`
     : rawDurationLabel
+
+  if (explicitDurationMinutes === 0 || durationFromLabel === 0 || /^0+\s*m(?:in(?:ute)?s?)?$/i.test(rawDurationLabel)) {
+    pushQualityEntry(qualityDiagnostic?.zeroMinutePlanItemsDetected, label)
+    pushQualityEntry(qualityDiagnostic?.invalidScheduleBlocksDetected, {
+      text: label,
+      reason: 'zero-minute plan item',
+    })
+    pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+      original: label,
+      reason: 'zero-minute plan item',
+    })
+
+    return { subBlock: null, genericMatch: '0 min' }
+  }
+
+  if (!durationMinutes && !(timedStartLabel && timedEndLabel) && !/\b(remaining|open|buffer)\b/i.test(durationLabel)) {
+    pushQualityEntry(qualityDiagnostic?.invalidScheduleBlocksDetected, {
+      text: label,
+      reason: 'missing positive duration or start/end',
+    })
+    pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+      original: label,
+      reason: 'missing positive duration or start/end',
+    })
+
+    return { subBlock: null, genericMatch: 'missing duration' }
+  }
 
   return {
     subBlock: {
-      startLabel: compactText(rawSubBlock?.startLabel ?? rawSubBlock?.start, 24),
-      endLabel: compactText(rawSubBlock?.endLabel ?? rawSubBlock?.end, 24),
+      startLabel: timedStartLabel,
+      endLabel: timedEndLabel,
       durationMinutes,
-      durationLabel,
+      durationLabel: durationLabel || (durationMinutes ? `${durationMinutes} min` : ''),
       label,
       sourceCardIds,
       isOptional: Boolean(rawSubBlock?.isOptional),
@@ -1243,19 +2393,23 @@ function normalizeScheduleSubBlocks(
   labelSanitizationDiagnostic,
   targetCardMap,
   schedulePlanDiagnostics = { overfilledBlocksDetected: [] },
+  qualityDiagnostic = createOutputQualityDiagnostic(),
 ) {
   const parentDuration = Number.isFinite(Number(parentBlock?.durationMinutes))
     ? Math.max(1, Math.round(Number(parentBlock.durationMinutes)))
     : null
+  const parentBounds = getParentBlockBounds(parentBlock)
   let usedDuration = 0
   const subBlocks = []
 
   for (const rawSubBlock of (Array.isArray(rawSubBlocks) ? rawSubBlocks : []).slice(0, 4)) {
     const { subBlock, genericMatch } = normalizeScheduleSubBlock(
       rawSubBlock,
+      parentBlock,
       targetSet,
       labelSanitizationDiagnostic,
       targetCardMap,
+      qualityDiagnostic,
     )
 
     if (genericMatch) {
@@ -1266,12 +2420,41 @@ function normalizeScheduleSubBlocks(
       continue
     }
 
+    const startMinutes = parseClockLabelToMinutes(subBlock.startLabel, parentBounds.startMeridiem || parentBounds.endMeridiem)
+    const endMinutes = parseClockLabelToMinutes(subBlock.endLabel, parentBounds.endMeridiem)
+
+    if (
+      parentBounds.startMinutes !== null &&
+      parentBounds.endMinutes !== null &&
+      startMinutes !== null &&
+      endMinutes !== null &&
+      (startMinutes < parentBounds.startMinutes - 1 || endMinutes > parentBounds.endMinutes + 1 || endMinutes <= startMinutes)
+    ) {
+      pushQualityEntry(qualityDiagnostic?.invalidScheduleBlocksDetected, {
+        text: subBlock.label,
+        reason: 'planned task outside parent block',
+      })
+      pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+        original: subBlock.label,
+        reason: 'planned task outside parent block',
+      })
+      continue
+    }
+
     if (parentDuration && subBlock.durationMinutes) {
       if (usedDuration + subBlock.durationMinutes > parentDuration) {
         pushUniqueDiagnosticValue(
           schedulePlanDiagnostics.overfilledBlocksDetected,
           String(parentBlock?.id ?? parentBlock?.localRange ?? 'unknown block'),
         )
+        pushQualityEntry(qualityDiagnostic?.invalidScheduleBlocksDetected, {
+          text: subBlock.label,
+          reason: 'overfilled schedule block',
+        })
+        pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+          original: subBlock.label,
+          reason: 'overfilled schedule block',
+        })
         continue
       }
 
@@ -1284,6 +2467,7 @@ function normalizeScheduleSubBlocks(
   return subBlocks
 }
 
+// eslint-disable-next-line no-unused-vars
 function splitArrowScheduleLabel(label, targetSet) {
   const text = compactNativeLabel(label, 140)
 
@@ -1312,11 +2496,20 @@ function splitArrowScheduleLabel(label, targetSet) {
   }))
 }
 
-function parseDelimitedSchedulePart(part, targetSet, labelSanitizationDiagnostic, targetCardMap) {
+function parseDelimitedSchedulePart(part, targetSet, labelSanitizationDiagnostic, targetCardMap, qualityDiagnostic) {
   const durationMatch = String(part ?? '').match(/\((\d+)\s*m(?:in)?\)/i)
   const withoutDuration = String(part ?? '').replace(/\((\d+)\s*m(?:in)?\)/i, '').trim()
   const timedMatch = withoutDuration.match(/^(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*[\u2012-\u2015-]\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s+(.+)$/i)
   const leadingDurationMatch = withoutDuration.match(/^(\d+)\s*m(?:in)?\s+(.+)$/i)
+
+  if (!durationMatch && !timedMatch && !leadingDurationMatch) {
+    pushQualityEntry(qualityDiagnostic?.invalidScheduleBlocksDetected, {
+      text: part,
+      reason: 'semicolon plan part missing duration or time range',
+    })
+    return null
+  }
+
   const rawLabel = timedMatch
     ? timedMatch[3]
     : leadingDurationMatch
@@ -1327,20 +2520,32 @@ function parseDelimitedSchedulePart(part, targetSet, labelSanitizationDiagnostic
     sourceCardIds: [],
     targetCardMap,
     diagnostic: labelSanitizationDiagnostic,
+    qualityDiagnostic,
   }).label
 
-  if (!sanitizedLabel || getGenericAiLabelMatch(sanitizedLabel)) {
+  if (!sanitizedLabel || getInvalidGenericScheduleLabelMatch(sanitizedLabel)) {
+    return null
+  }
+
+  const durationValue = durationMatch || leadingDurationMatch
+    ? Math.round(Number((durationMatch ?? leadingDurationMatch)[1]))
+    : null
+
+  if (durationValue === 0) {
+    pushQualityEntry(qualityDiagnostic?.zeroMinutePlanItemsDetected, sanitizedLabel)
+    pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+      original: sanitizedLabel,
+      reason: 'zero-minute plan item',
+    })
     return null
   }
 
   return {
     startLabel: compactText(timedMatch?.[1], 24),
     endLabel: compactText(timedMatch?.[2], 24),
-    durationMinutes: durationMatch || leadingDurationMatch
-      ? Math.max(1, Math.round(Number((durationMatch ?? leadingDurationMatch)[1])))
-      : null,
-    durationLabel: durationMatch || leadingDurationMatch
-      ? `${Math.round(Number((durationMatch ?? leadingDurationMatch)[1]))} min`
+    durationMinutes: durationValue,
+    durationLabel: durationValue
+      ? `${durationValue} min`
       : '',
     label: sanitizedLabel,
     sourceCardIds: normalizeSourceCardIds([], targetSet),
@@ -1348,7 +2553,7 @@ function parseDelimitedSchedulePart(part, targetSet, labelSanitizationDiagnostic
   }
 }
 
-function splitScheduleLabel(label, targetSet, labelSanitizationDiagnostic, targetCardMap) {
+function splitScheduleLabel(label, targetSet, labelSanitizationDiagnostic, targetCardMap, qualityDiagnostic) {
   const text = compactNativeLabel(label, 220).replace(/^plan:\s*/i, '')
 
   if (!/[;\u2192>]|\bthen\b|\bif time\b|,\s*\d+\s*m(?:in)?\b/i.test(text)) {
@@ -1366,19 +2571,8 @@ function splitScheduleLabel(label, targetSet, labelSanitizationDiagnostic, targe
 
   return parts
     .slice(0, 4)
-    .map((part, index) =>
-      parseDelimitedSchedulePart(part, targetSet, labelSanitizationDiagnostic, targetCardMap) ?? {
-        startLabel: '',
-        endLabel: '',
-        durationMinutes: null,
-        durationLabel: index === 0
-          ? (text.match(/\((\d+)\s*m(?:in)?\)/i)?.[1] ? `${text.match(/\((\d+)\s*m(?:in)?\)/i)[1]} min` : 'first')
-          : 'remaining time',
-        label: compactNativeLabel(part.replace(/\((\d+)\s*m(?:in)?\)/i, '').trim(), 95),
-        sourceCardIds: normalizeSourceCardIds([], targetSet),
-        isOptional: false,
-      })
-    .filter((subBlock) => subBlock.label && !getGenericAiLabelMatch(subBlock.label))
+    .map((part) => parseDelimitedSchedulePart(part, targetSet, labelSanitizationDiagnostic, targetCardMap, qualityDiagnostic))
+    .filter((subBlock) => subBlock?.label && !getInvalidGenericScheduleLabelMatch(subBlock.label))
 }
 
 function normalizeScheduleBlockPlans({
@@ -1392,6 +2586,7 @@ function normalizeScheduleBlockPlans({
   labelSanitizationDiagnostic,
   targetCardMap,
   schedulePlanDiagnostics,
+  qualityDiagnostic,
 }) {
   const blocks = getScheduleBlocksForCard(card, targetCards)
   const validBlockIds = new Set(blocks.map((block) => String(block.id)))
@@ -1421,8 +2616,9 @@ function normalizeScheduleBlockPlans({
         sourceCardIds,
         targetCardMap,
         diagnostic: labelSanitizationDiagnostic,
+        qualityDiagnostic,
       }).label
-      const genericMatch = getGenericAiLabelMatch(label)
+      const genericMatch = getInvalidGenericScheduleLabelMatch(label)
       const parentBlock = blocks.find((block) => String(block.id) === parentBlockId) ?? fallbackBlock
       const rawSubBlocks = [
         ...(Array.isArray(plan?.plannedSubBlocks) ? plan.plannedSubBlocks : []),
@@ -1440,6 +2636,7 @@ function normalizeScheduleBlockPlans({
         labelSanitizationDiagnostic,
         targetCardMap,
         schedulePlanDiagnostics,
+        qualityDiagnostic,
       )
 
       if (genericMatch) {
@@ -1447,7 +2644,7 @@ function normalizeScheduleBlockPlans({
       }
 
       if (!subBlocks.length && label && !genericMatch) {
-        subBlocks = splitScheduleLabel(label, targetSet, labelSanitizationDiagnostic, targetCardMap)
+        subBlocks = splitScheduleLabel(label, targetSet, labelSanitizationDiagnostic, targetCardMap, qualityDiagnostic)
       }
 
       if (!subBlocks.length && !genericMatch) {
@@ -1456,14 +2653,20 @@ function normalizeScheduleBlockPlans({
           insight?.nativeText,
           insight?.insight,
           insight?.suggestedMove,
-        ].find((value) => splitScheduleLabel(value, targetSet, labelSanitizationDiagnostic, targetCardMap).length)
+        ].find((value) => splitScheduleLabel(value, targetSet, labelSanitizationDiagnostic, targetCardMap, qualityDiagnostic).length)
 
         if (fallbackScheduleText) {
-          subBlocks = splitScheduleLabel(fallbackScheduleText, targetSet, labelSanitizationDiagnostic, targetCardMap)
+          subBlocks = splitScheduleLabel(fallbackScheduleText, targetSet, labelSanitizationDiagnostic, targetCardMap, qualityDiagnostic)
         }
       }
 
-      if ((!label && !subBlocks.length) || (validBlockIds.size && !validBlockIds.has(parentBlockId))) {
+      if ((!label && !subBlocks.length) || !subBlocks.length || (validBlockIds.size && !validBlockIds.has(parentBlockId))) {
+        if (label && !subBlocks.length) {
+          pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+            original: label,
+            reason: 'schedule plan did not contain valid sub-blocks',
+          })
+        }
         return null
       }
 
@@ -1477,17 +2680,27 @@ function normalizeScheduleBlockPlans({
     .filter(Boolean)
 
   if (!plans.length && nativeSlot === 'scheduleBlockPlan' && nativeText && blocks.length) {
-    const genericMatch = getGenericAiLabelMatch(nativeText)
+    const genericMatch = getInvalidGenericScheduleLabelMatch(nativeText)
 
     if (genericMatch) {
       genericLabelsRemoved.push(genericMatch)
       return []
     }
 
+    const subBlocks = splitScheduleLabel(nativeText, targetSet, labelSanitizationDiagnostic, targetCardMap, qualityDiagnostic)
+
+    if (!subBlocks.length) {
+      pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+        original: nativeText,
+        reason: 'schedule plan did not contain valid sub-blocks',
+      })
+      return []
+    }
+
     return [{
       parentBlockId: String(blocks[0].id),
       label: nativeText,
-      subBlocks: splitScheduleLabel(nativeText, targetSet, labelSanitizationDiagnostic, targetCardMap),
+      subBlocks,
       sourceCardIds: [],
     }]
   }
@@ -1495,8 +2708,77 @@ function normalizeScheduleBlockPlans({
   return plans
 }
 
-function normalizeLookAheadDayPlans({ insight, card, nativeSlot, nativeText, targetSet, genericLabelsRemoved }) {
-  const validDateList = getLookAheadDatesForCard(card)
+function parseDateKeyAsLocalDate(value) {
+  const match = String(value ?? '').match(/^(\d{4})-(\d{2})-(\d{2})$/)
+
+  if (!match) {
+    return null
+  }
+
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function getDateKeyOffset(dateKey, todayKey) {
+  const date = parseDateKeyAsLocalDate(dateKey)
+  const today = parseDateKeyAsLocalDate(todayKey)
+
+  if (!date || !today) {
+    return null
+  }
+
+  return Math.round((date.getTime() - today.getTime()) / 86400000)
+}
+
+function getLookAheadTodayDateForCard(card) {
+  const todayDate = String(card?.sourcePayload?.scheduleContext?.today?.date ?? '').trim()
+
+  return /^\d{4}-\d{2}-\d{2}$/.test(todayDate) ? todayDate : ''
+}
+
+function getLookAheadRowInvalidReason(label, date, todayDate) {
+  const text = String(label ?? '').replace(/\s+/g, ' ').trim()
+  const offset = getDateKeyOffset(date, todayDate)
+
+  if (!text) {
+    return 'missing look-ahead label'
+  }
+
+  if (hasUnfinishedOrTruncatedText(text)) {
+    return 'truncated or malformed look-ahead text'
+  }
+
+  if (/\b(today|tonight|this evening|use tonight)\b/i.test(text)) {
+    return 'repeats Today Schedule or uses today language'
+  }
+
+  if (/\btomorrow\b/i.test(text) && offset !== null && offset !== 1) {
+    return 'tomorrow label does not match local date'
+  }
+
+  if (/\b(?:use|start|finish)\b.*\b(?:block|active recall|packing list|schedule summer learning)\b/i.test(text) && !/\bshift|deadline|exam|event|brown|week|stretch|load|light|heavy\b/i.test(text)) {
+    return 'copies Today Schedule task plan instead of week-ahead planning'
+  }
+
+  if (getGenericAiLabelMatch(text)) {
+    return 'generic look-ahead label'
+  }
+
+  return ''
+}
+
+function normalizeLookAheadDayPlans({
+  insight,
+  card,
+  nativeSlot,
+  nativeText,
+  targetSet,
+  genericLabelsRemoved,
+  qualityDiagnostic,
+}) {
+  const todayDate = getLookAheadTodayDateForCard(card)
+  const validDateList = getLookAheadDatesForCard(card).filter((date) => date !== todayDate)
   const validDates = new Set(validDateList)
   const rawPlans = Array.isArray(insight?.lookAheadDayPlans) ? insight.lookAheadDayPlans : []
   const plans = rawPlans
@@ -1506,14 +2788,24 @@ function normalizeLookAheadDayPlans({ insight, card, nativeSlot, nativeText, tar
       const date = validDates.has(requestedDate) ? requestedDate : validDateList[index] ?? requestedDate
       const label = compactNativeLabel(plan?.label, 95)
       const genericMatch = getGenericAiLabelMatch(label)
-      const repeatsTodayPlan = /\b(today|tonight|this evening|use tonight)\b/i.test(`${date} ${label}`)
+      const invalidReason = getLookAheadRowInvalidReason(label, date, todayDate)
 
       if (genericMatch) {
         genericLabelsRemoved.push(genericMatch)
-        return null
       }
 
-      if (!date || !label || repeatsTodayPlan || (validDates.size && !validDates.has(date))) {
+      if (!date || !label || invalidReason || (validDates.size && !validDates.has(date))) {
+        pushQualityEntry(qualityDiagnostic?.invalidLookAheadRowsDetected, {
+          text: label,
+          reason: invalidReason || 'look-ahead date outside next-7-days context',
+        })
+        pushQualityEntry(qualityDiagnostic?.lookAheadRowsRejected, {
+          original: label,
+          reason: invalidReason || 'look-ahead date outside next-7-days context',
+        })
+        if (invalidReason === 'truncated or malformed look-ahead text') {
+          pushQualityEntry(qualityDiagnostic?.truncatedTextDetected, label)
+        }
         return null
       }
 
@@ -1533,12 +2825,20 @@ function normalizeLookAheadDayPlans({ insight, card, nativeSlot, nativeText, tar
     }
 
     const genericMatch = getGenericAiLabelMatch(nativeText)
-    const repeatsTodayPlan = /\b(today|tonight|this evening|use tonight)\b/i.test(nativeText)
+    const invalidReason = getLookAheadRowInvalidReason(nativeText, firstDate, todayDate)
 
-    if (genericMatch || repeatsTodayPlan) {
+    if (genericMatch || invalidReason) {
       if (genericMatch) {
         genericLabelsRemoved.push(genericMatch)
       }
+      pushQualityEntry(qualityDiagnostic?.invalidLookAheadRowsDetected, {
+        text: nativeText,
+        reason: invalidReason || 'generic look-ahead label',
+      })
+      pushQualityEntry(qualityDiagnostic?.lookAheadRowsRejected, {
+        original: nativeText,
+        reason: invalidReason || 'generic look-ahead label',
+      })
 
       return []
     }
@@ -1565,6 +2865,7 @@ function normalizeAIEnhancements({
   labelSanitizationDiagnostic,
   targetCardMap,
   schedulePlanDiagnostics,
+  qualityDiagnostic,
 }) {
   const explicitNativeText = compactNativeLabel(insight?.nativeText, 120)
   const slot = normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, card)
@@ -1576,16 +2877,35 @@ function normalizeAIEnhancements({
         : suggestedMove || cleanupSuggestion || text
   const nativeText = explicitNativeText || compactNativeLabel(fallbackNativeText, 120)
   const genericMatch = getGenericAiLabelMatch(nativeText)
-  const safeNativeText = genericMatch ? '' : nativeText
   const safeSlot = slot === 'fallbackSuggestion' && cardHasNativeEnhancementSlot(card)
     ? normalizeNativeEnhancementSlot('', card)
     : slot
+  const focusBlock = card?.sourcePayload?.scheduleCandidateBlock ?? null
+  const invalidFocusText = safeSlot === 'nativeNextAction' &&
+    (getCardType(card) === 'focus_block' || focusBlock) &&
+    (
+      getInvalidGenericScheduleLabelMatch(nativeText) ||
+      labelRepeatsParentBlock(nativeText, focusBlock) ||
+      /\buse\s+(?:the|this)?\s*(?:\d{1,2}|block)/i.test(nativeText)
+    )
+  const safeNativeText = genericMatch || invalidFocusText ? '' : nativeText
   const enhancements = {
     headerMarker: true,
   }
 
   if (genericMatch) {
     genericLabelsRemoved.push(genericMatch)
+  }
+
+  if (invalidFocusText) {
+    pushQualityEntry(qualityDiagnostic?.invalidScheduleBlocksDetected, {
+      text: nativeText,
+      reason: 'invalid Focus Block next action',
+    })
+    pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+      original: nativeText,
+      reason: 'invalid Focus Block next action',
+    })
   }
 
   const scheduleBlockPlans = normalizeScheduleBlockPlans({
@@ -1599,6 +2919,7 @@ function normalizeAIEnhancements({
     labelSanitizationDiagnostic,
     targetCardMap,
     schedulePlanDiagnostics,
+    qualityDiagnostic,
   })
   const lookAheadDayPlans = normalizeLookAheadDayPlans({
     insight,
@@ -1607,7 +2928,17 @@ function normalizeAIEnhancements({
     nativeText: safeNativeText,
     targetSet,
     genericLabelsRemoved,
+    qualityDiagnostic,
   })
+  const dailyPlanResult = getCardType(card) === 'today_schedule'
+    ? validateAndFinalizeDailyPlan({
+        rawPlan: insight?.aiDailySchedulePlan,
+        insight,
+        card,
+        targetSet,
+        scheduleBlockPlans,
+      })
+    : { plan: null, diagnostic: null }
 
   if (safeSlot === 'subtitleAddOn' && safeNativeText) {
     enhancements.subtitleAddOn = safeNativeText
@@ -1635,6 +2966,10 @@ function normalizeAIEnhancements({
     enhancements.lookAheadDayPlans = lookAheadDayPlans
   }
 
+  if (dailyPlanResult.plan) {
+    enhancements.aiDailySchedulePlan = dailyPlanResult.plan
+  }
+
   return enhancements
 }
 
@@ -1648,6 +2983,7 @@ function hasUsefulAIEnhancement(enhancements) {
       enhancements?.weatherImpactLabel ||
       enhancements?.whoopPlanningLabel ||
       enhancements?.fallbackSuggestion ||
+      enhancements?.aiDailySchedulePlan?.items?.length ||
       enhancements?.scheduleBlockPlans?.length ||
       enhancements?.lookAheadDayPlans?.length,
   )
@@ -1725,6 +3061,9 @@ function getTodayScheduleCoverage({
     const schedulePlans = Array.isArray(enhancements.scheduleBlockPlans)
       ? enhancements.scheduleBlockPlans
       : []
+    const dailyPlanItems = Array.isArray(enhancements.aiDailySchedulePlan?.items)
+      ? enhancements.aiDailySchedulePlan.items
+      : []
     const hasNativeEnhancement = Boolean(
       topLevelNativeEnhancementTargetSet.has(targetCardId) ||
         enhancements.subtitleAddOn ||
@@ -1735,13 +3074,14 @@ function getTodayScheduleCoverage({
         enhancements.weatherImpactLabel ||
         enhancements.whoopPlanningLabel ||
         enhancements.fallbackSuggestion ||
+        dailyPlanItems.length ||
         schedulePlans.length,
     )
 
     coverage.cardInsight ||= rawCardInsightTargetSet.has(targetCardId)
     coverage.nativeEnhancement ||= hasNativeEnhancement
-    coverage.schedulePlan ||= schedulePlans.length > 0
-    coverage.plannedBlocks ||= schedulePlans.some((plan) =>
+    coverage.schedulePlan ||= schedulePlans.length > 0 || dailyPlanItems.length > 0
+    coverage.plannedBlocks ||= dailyPlanItems.length > 0 || schedulePlans.some((plan) =>
       Array.isArray(plan?.subBlocks) && plan.subBlocks.length > 0,
     )
     coverage.assistant ||= Boolean(
@@ -1853,11 +3193,13 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     Math.max(1, Number(maxInlineInsights) || AI_INSIGHT_INLINE_NORMAL_LIMIT),
   )
   const invalidOutputs = []
+  const droppedEnhancements = []
   const duplicateKeys = new Set()
   const duplicateTextKeys = new Set()
   const duplicateInsightsDropped = []
   const genericLabelsRemoved = []
   const labelSanitizationDiagnostic = createLabelSanitizationDiagnostic()
+  const outputQualityDiagnostic = createOutputQualityDiagnostic()
   const schedulePlanDiagnostics = {
     overfilledBlocksDetected: [],
   }
@@ -1866,6 +3208,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     targetSet,
     labelSanitizationDiagnostic,
     targetCardMap,
+    droppedEnhancements,
   )
   const topLevelNativeEnhancementTargetSet = new Set(topLevelNativeInsights.map((insight) => insight.cardId))
   const rawCardInsights = Array.isArray(output.cardInsights) ? output.cardInsights : []
@@ -1906,12 +3249,31 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
       const targetCard = targetCardMap.get(targetCardId)
 
       if (!targetCardId || !targetSet.has(targetCardId) || !text) {
-        invalidOutputs.push({ type: 'cardInsight', index, reason: 'missing target or insight' })
+        const reason = !targetCardId
+          ? 'Card insight did not include a target card ID.'
+          : !targetSet.has(targetCardId)
+            ? `Card insight target "${targetCardId}" was not in the current deterministic card IDs.`
+            : 'Card insight text was empty after validation.'
+        invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason })
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId: targetCardId,
+          enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+          text: text || insight?.nativeText || insight?.suggestedMove || insight?.cleanupSuggestion || '',
+          dropStage: !targetCardId || !targetSet.has(targetCardId) ? 'card-match' : 'product-validation',
+          reason,
+        }))
         return null
       }
 
       if (isGenericAiText(text) && isGenericAiText(suggestedMove) && isGenericAiText(cleanupSuggestion)) {
         invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason: 'generic filler insight' })
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId: targetCardId,
+          enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+          text,
+          dropStage: 'product-validation',
+          reason: 'Generic filler insight did not pass product validation.',
+        }))
         return null
       }
 
@@ -1921,25 +3283,57 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
         !cleanupSuggestion
       ) {
         invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason: 'restates visible card fact without a next decision' })
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId: targetCardId,
+          enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+          text,
+          dropStage: 'product-validation',
+          reason: 'Insight restated visible card facts without a next decision.',
+        }))
         return null
       }
 
-      const aiEnhancements = normalizeAIEnhancements({
-        insight,
-        card: targetCard,
-        text,
-        suggestedMove,
-        cleanupSuggestion,
-        targetCards,
-        targetSet,
-        genericLabelsRemoved,
-        labelSanitizationDiagnostic,
-        targetCardMap,
-        schedulePlanDiagnostics,
-      })
+      if (isWaitingLikeCard(targetCard) && !shouldAllowWaitingAiEnhancement(targetCard)) {
+        invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason: 'waiting card skipped without a specific high-value exception' })
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId: targetCardId,
+          enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+          text: insight?.nativeText || suggestedMove || cleanupSuggestion || text,
+          dropStage: 'product-validation',
+          reason: 'Waiting is not AI-enhanced by default unless multiple stale items or a time-sensitive follow-up exists.',
+        }))
+        return null
+      }
+
+      const existingAiEnhancements = isPlainObject(insight?.aiEnhancements)
+        ? insight.aiEnhancements
+        : null
+      const aiEnhancements = existingAiEnhancements && hasUsefulAIEnhancement(existingAiEnhancements)
+        ? existingAiEnhancements
+        : normalizeAIEnhancements({
+            insight,
+            card: targetCard,
+            text,
+            suggestedMove,
+            cleanupSuggestion,
+            targetCards,
+            targetSet,
+            genericLabelsRemoved,
+            labelSanitizationDiagnostic,
+            targetCardMap,
+            schedulePlanDiagnostics,
+            qualityDiagnostic: outputQualityDiagnostic,
+          })
 
       if (!hasUsefulAIEnhancement(aiEnhancements)) {
         invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason: 'no useful native enhancement survived validation' })
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId: targetCardId,
+          enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+          text: insight?.nativeText || suggestedMove || cleanupSuggestion || text,
+          dropStage: 'product-validation',
+          reason: 'No useful native enhancement survived product validation.',
+        }))
         return null
       }
 
@@ -1947,6 +3341,13 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
 
       if (duplicateKeys.has(duplicateKey)) {
         duplicateInsightsDropped.push({ targetCardId, reason: 'duplicate insight' })
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId: targetCardId,
+          enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+          text,
+          dropStage: 'product-validation',
+          reason: 'Duplicate insight for the same card was dropped.',
+        }))
         return null
       }
 
@@ -1954,6 +3355,13 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
 
       if (duplicateTextKeys.has(duplicateTextKey)) {
         duplicateInsightsDropped.push({ targetCardId, reason: 'duplicate insight text across cards' })
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId: targetCardId,
+          enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+          text,
+          dropStage: 'product-validation',
+          reason: 'Duplicate insight text across cards was dropped.',
+        }))
         return null
       }
 
@@ -2080,6 +3488,16 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     for (const reason of outputIncompleteReasons) {
       invalidOutputs.push({ type: 'output', reason })
     }
+
+    for (const insight of cardInsights) {
+      droppedEnhancements.push(createDroppedEnhancement({
+        cardId: insight.targetCardId,
+        enhancementType: insight.nativeSlot || 'fallbackSuggestion',
+        text: insight.nativeText || insight.suggestedMove || insight.cleanupSuggestion || insight.insight,
+        dropStage: 'product-validation',
+        reason: `Overall AI output failed required coverage: ${outputIncompleteReasons.join('; ')}`,
+      }))
+    }
   }
 
   return {
@@ -2096,6 +3514,12 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     lookAheadCoverage,
     invalidOutputsDropped: invalidOutputs.length,
     invalidOutputReasons: invalidOutputs.slice(0, 10),
+    rawCounts: {
+      nativeEnhancementsReceived: Array.isArray(output.nativeEnhancements) ? output.nativeEnhancements.length : 0,
+      cardInsightsReceived: Array.isArray(output.cardInsights) ? output.cardInsights.length : 0,
+      aiCreatedCardsReceived: rawCreatedCards.length,
+    },
+    droppedEnhancements: droppedEnhancements.slice(0, 20),
     duplicateInsightsDropped: duplicateInsightsDropped.length,
     genericLabelsRemoved: [...new Set(genericLabelsRemoved)].slice(0, 12),
     labelSanitization: {
@@ -2105,6 +3529,17 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     },
     schedulePlanDiagnostics: {
       overfilledBlocksDetected: schedulePlanDiagnostics.overfilledBlocksDetected.slice(0, 12),
+    },
+    outputQualityDiagnostic: {
+      invalidScheduleBlocksDetected: outputQualityDiagnostic.invalidScheduleBlocksDetected.slice(0, 12),
+      scheduleBlocksRepaired: outputQualityDiagnostic.scheduleBlocksRepaired.slice(0, 12),
+      scheduleBlocksRejected: outputQualityDiagnostic.scheduleBlocksRejected.slice(0, 12),
+      invalidLookAheadRowsDetected: outputQualityDiagnostic.invalidLookAheadRowsDetected.slice(0, 12),
+      lookAheadRowsRepaired: outputQualityDiagnostic.lookAheadRowsRepaired.slice(0, 12),
+      lookAheadRowsRejected: outputQualityDiagnostic.lookAheadRowsRejected.slice(0, 12),
+      truncatedTextDetected: outputQualityDiagnostic.truncatedTextDetected.slice(0, 12),
+      zeroMinutePlanItemsDetected: outputQualityDiagnostic.zeroMinutePlanItemsDetected.slice(0, 12),
+      genericLabelsDetected: outputQualityDiagnostic.genericLabelsDetected.slice(0, 12),
     },
   }
 }
@@ -2124,14 +3559,65 @@ function getImmediateSchedulePlanLabelForFocus(card, schedulePlans = []) {
   return compactNativeLabel(subBlocks[0]?.label || plan?.label, 95)
 }
 
+function normalizeAttachedInsightForRender(insight = {}, card = {}, targetSet = new Set()) {
+  if (!insight || !card) {
+    return null
+  }
+
+  if (isWaitingLikeCard(card) && !shouldAllowWaitingAiEnhancement(card)) {
+    return null
+  }
+
+  const aiEnhancements = insight.aiEnhancements && typeof insight.aiEnhancements === 'object'
+    ? { ...insight.aiEnhancements }
+    : null
+
+  if (getCardType(card) === 'today_schedule' && aiEnhancements) {
+    const rawDailyPlan = Array.isArray(aiEnhancements.aiDailySchedulePlan?.items)
+      ? aiEnhancements.aiDailySchedulePlan
+      : null
+    const dailyPlanResult = validateAndFinalizeDailyPlan({
+      rawPlan: rawDailyPlan,
+      insight: {
+        ...insight,
+        aiDailySchedulePlan: rawDailyPlan || insight.aiDailySchedulePlan,
+      },
+      card,
+      targetSet,
+      scheduleBlockPlans: Array.isArray(aiEnhancements.scheduleBlockPlans) ? aiEnhancements.scheduleBlockPlans : [],
+    })
+
+    if (dailyPlanResult.plan) {
+      aiEnhancements.aiDailySchedulePlan = dailyPlanResult.plan
+    }
+  }
+
+  return {
+    ...insight,
+    aiEnhancements: aiEnhancements || insight.aiEnhancements,
+  }
+}
+
 export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
   if (!Array.isArray(cards) || !Array.isArray(cardInsights) || !cardInsights.length) {
     return Array.isArray(cards) ? cards : []
   }
 
-  const insightsByCardId = new Map(cardInsights.map((insight) => [String(insight.targetCardId), insight]))
+  const targetSet = new Set(cards.map((card) => String(card.id ?? '')).filter(Boolean))
+  const cardById = new Map(cards.map((card) => [String(card.id ?? ''), card]))
+  const renderableInsights = cardInsights
+    .map((insight) => {
+      const targetCardId = String(insight?.targetCardId ?? insight?.cardId ?? '')
+      return normalizeAttachedInsightForRender(insight, cardById.get(targetCardId), targetSet)
+    })
+    .filter(Boolean)
+  const insightsByCardId = new Map(renderableInsights.map((insight) => [String(insight.targetCardId), insight]))
   const freshnessLabel = getAiFreshnessLabel(aiState)
-  const schedulePlans = cardInsights
+  const hasDailySchedulePlan = renderableInsights.some((insight) =>
+    Array.isArray(insight.aiEnhancements?.aiDailySchedulePlan?.items) &&
+      insight.aiEnhancements.aiDailySchedulePlan.items.length > 0,
+  )
+  const schedulePlans = renderableInsights
     .flatMap((insight) => insight.aiEnhancements?.scheduleBlockPlans ?? [])
     .filter((plan) => plan?.parentBlockId && (plan.label || plan.subBlocks?.length))
 
@@ -2160,7 +3646,7 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
     }
   })
 
-  if (!schedulePlans.length) {
+  if (!schedulePlans.length || hasDailySchedulePlan) {
     return attachedCards
   }
 

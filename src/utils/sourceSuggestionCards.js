@@ -3433,6 +3433,7 @@ function getFocusBlockUseLabel(scheduleContext) {
 
 function buildCalendarSourceWarningCard(snapshot, now, options = {}) {
   const createdAt = new Date().toISOString()
+  const localDateKey = getLocalDateKey(now, APP_LOCAL_TIMEZONE)
   const sourceStatus = getSourceStatus(snapshot.status, 'Live read-only sync')
   const message = snapshot.message || snapshot.error || 'Calendar lookahead is unavailable.'
   const inclusionReason = 'Included because schedule context cannot verify today and the next 7 days without Calendar.'
@@ -3442,7 +3443,7 @@ function buildCalendarSourceWarningCard(snapshot, now, options = {}) {
   ]
 
   return buildCard({
-    id: `calendar-lookahead-warning-${now.toISOString().slice(0, 10)}`,
+    id: `calendar-lookahead-warning-${localDateKey}`,
     cardType: 'data_issue',
     category: 'Data',
     tone: 'Source warning',
@@ -3653,6 +3654,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
 
   const sourceStatus = getSourceStatus(snapshot.status, 'Live read-only sync')
   const createdAt = new Date().toISOString()
+  const localDateKey = getLocalDateKey(now, APP_LOCAL_TIMEZONE)
   const metadataOptions = { ...options, mode: snapshot.status }
   const scheduleContext = buildScheduleContext({
     calendarSnapshot: snapshot,
@@ -3735,7 +3737,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   }
   const cards = [
     buildCard({
-      id: `schedule-today-${now.toISOString().slice(0, 10)}`,
+      id: `schedule-today-${localDateKey}`,
       cardType: 'today_schedule',
       category: 'Calendar',
       tone: 'Schedule',
@@ -3909,7 +3911,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   const lookaheadDetailLines = getLookaheadDetailLines(scheduleContext)
 
   cards.push(buildCard({
-    id: `schedule-lookahead-${now.toISOString().slice(0, 10)}`,
+    id: `schedule-lookahead-${localDateKey}`,
     cardType: 'lookahead_schedule',
     category: 'Calendar',
     tone: 'Look Ahead',
@@ -4323,6 +4325,7 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
   const nearTermSummary = getWeatherNearTermSummary(weather, now, options.settings)
   const scheduleImpactSummary = getWeatherScheduleImpactSummary(weather)
   const createdAt = new Date().toISOString()
+  const localDateKey = getLocalDateKey(now, APP_LOCAL_TIMEZONE)
   const inclusionReason =
     "Included because today's weather may affect schedule, travel, or outdoor timing."
   const evidenceFields = [
@@ -4482,7 +4485,7 @@ export function buildWeatherSuggestionCards(snapshot, now, options = {}) {
 
   return [
     buildCard({
-      id: `weather-today-${now.toISOString().slice(0, 10)}`,
+      id: `weather-today-${localDateKey}`,
       cardType: 'weather',
       category: 'Weather',
       tone: 'Weather context',

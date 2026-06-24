@@ -574,6 +574,20 @@ function getTopCategory(events) {
   )
 }
 
+const APP_LOCAL_TIMEZONE = 'America/New_York'
+
+function getLocalDateKey(date, timeZone = APP_LOCAL_TIMEZONE) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const partValue = (type) => parts.find((part) => part.type === type)?.value ?? ''
+
+  return [partValue('year'), partValue('month'), partValue('day')].filter(Boolean).join('-')
+}
+
 function buildDiagnosticEventSample(event) {
   const startDate = event.start ? new Date(event.start) : null
 
@@ -581,7 +595,7 @@ function buildDiagnosticEventSample(event) {
     title: event.title || 'Brown event',
     date:
       startDate && !Number.isNaN(startDate.getTime())
-        ? startDate.toISOString().slice(0, 10)
+        ? getLocalDateKey(startDate)
         : null,
     time:
       startDate && !Number.isNaN(startDate.getTime())

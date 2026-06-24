@@ -131,10 +131,20 @@ export async function fetchNotificationInsights(context) {
 
     const error = new Error(errorMessage)
     error.diagnostic = errorDiagnostic
+      ? { ...errorDiagnostic, endpointStatus: response.status }
+      : { endpointStatus: response.status }
     throw error
   }
 
-  return response.json()
+  const body = await response.json()
+
+  return {
+    ...body,
+    endpointStatus: response.status,
+    diagnostic: body?.diagnostic && typeof body.diagnostic === 'object'
+      ? { ...body.diagnostic, endpointStatus: response.status }
+      : { endpointStatus: response.status },
+  }
 }
 
 export async function fetchWeekAheadForecast(context) {

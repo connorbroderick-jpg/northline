@@ -1,11 +1,12 @@
 const DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_MODEL = 'gpt-5-mini'
 const DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_REASONING_LEVEL = 'low'
-const NOTIFICATION_INSIGHTS_PROMPT_VERSION = 'notification-insights-v3-native-enhancements'
+const NOTIFICATION_INSIGHTS_PROMPT_VERSION = 'notification-insights-v4-daily-schedule-plan'
 const MAX_OUTPUT_TOKENS = 9000
 const MAX_OPENAI_ERROR_MESSAGE_LENGTH = 220
 const RAW_RESPONSE_PREVIEW_LENGTH = 260
 const STRUCTURED_RESPONSE_MODE_USED = true
 const AI_NATIVE_ENHANCEMENT_TYPES = [
+  'aiDailySchedulePlan',
   'subtitleAddOn',
   'nativeNextAction',
   'nativeTimingHint',
@@ -18,7 +19,7 @@ const AI_NATIVE_ENHANCEMENT_TYPES = [
   'fallbackSuggestion',
 ]
 const AI_TOP_LEVEL_NATIVE_ENHANCEMENT_TYPES = AI_NATIVE_ENHANCEMENT_TYPES.filter(
-  (type) => !['scheduleBlockPlan', 'lookAheadDayPlan'].includes(type),
+  (type) => !['aiDailySchedulePlan', 'scheduleBlockPlan', 'lookAheadDayPlan'].includes(type),
 )
 const AI_CREATED_CARD_TYPES = ['pattern', 'cleanup', 'warning', 'tradeoff']
 
@@ -349,9 +350,9 @@ function getInstructions() {
     'Avoid repeating facts already obvious from the target card. Prefer no insight over filler.',
     'Every inline insight must answer at least one practical question: what should happen first, what should be deferred, whether it is urgent or noise, or the next concrete decision.',
     'Primary goal: enrich native deterministic card fields and rows. Do not create a separate AI annotation area when a native card field can hold the value.',
-    'Put native card improvements first. Use nativeEnhancements for simple native labels and cardInsights.nativeSlot/nativeText plus scheduleBlockPlans for richer card-owned planning.',
-    'Do not use top-level nativeEnhancements for scheduleBlockPlan or lookAheadDayPlan. Today Schedule and Look Ahead planning must be cardInsights with scheduleBlockPlans/subBlocks/plannedSubBlocks or lookAheadDayPlans.',
-    'Allowed nativeSlot values: subtitleAddOn, nativeNextAction, nativeTimingHint, nativeCleanupHint, scheduleBlockPlan, lookAheadDayPlan, eventFitLabel, weatherImpactLabel, whoopPlanningLabel, fallbackSuggestion.',
+    'Put native card improvements first. Use nativeEnhancements for simple native labels and cardInsights native payloads for richer card-owned planning.',
+    'Do not use top-level nativeEnhancements for aiDailySchedulePlan, scheduleBlockPlan, or lookAheadDayPlan. Today Schedule must use cardInsights.aiDailySchedulePlan; Look Ahead must use lookAheadDayPlans.',
+    'Allowed nativeSlot values: aiDailySchedulePlan, subtitleAddOn, nativeNextAction, nativeTimingHint, nativeCleanupHint, scheduleBlockPlan, lookAheadDayPlan, eventFitLabel, weatherImpactLabel, whoopPlanningLabel, fallbackSuggestion.',
     'Use fallbackSuggestion only when the target card has no suitable native field. If the card is Today Schedule, Focus Block, Look Ahead, Topic, Exam, Project, Assignment/Admin/Task, Waiting, Brown Event, WHOOP, or Weather, it has a native slot.',
     'Primary goal is not a visible AI paragraph. The UI shows a small header marker; the useful text must live in native rows/subtitles/next-action/timing/cleanup labels.',
     'Use createdCards only for rare pattern, cleanup, warning, or tradeoff insights that no card owns.',
@@ -364,12 +365,22 @@ function getInstructions() {
     'For stale waiting items, use the actual waiting item/title and age when present. If the action would be generic, do not select Waiting; use the slot on an overdue project/topic/exam instead.',
     'For Look Ahead, summarize future week-level tradeoffs, clusters, opportunities, Brown events, shifts, deadlines, exams, or conflicts. Do not repeat Today Schedule and do not add a Today row when Today Schedule exists.',
     'Look Ahead is mandatory when present. Do not choose Waiting instead of Look Ahead unless Waiting has a specific cleanup action and Look Ahead also receives lookAheadDayPlans.',
-    'Mandatory targets: Today Schedule with workBlocks must include scheduleBlockPlans/subBlocks or plannedSubBlocks. Look Ahead must include lookAheadDayPlans for future dates. Make them specific and grounded; do not write "Review your schedule" or generic productivity advice.',
-    'Today Schedule: prefer scheduleBlockPlans with subBlocks, and also populate plannedSubBlocks when you make child rows. parentBlockId must be one of AIInsightInput.todaySchedule.workBlocks[].id. Use 2-4 source-backed child rows per usable block, group tiny admin tasks, leave buffer/open time when appropriate, and never overfill the parent block.',
-    'Today Schedule scheduleBlockPlans[].label must be a short parent summary only. Do not put semicolon-separated task lists in label. Put each planned row in subBlocks/plannedSubBlocks with start/end or durationMinutes/durationLabel plus a concrete title/label.',
+    'Mandatory targets: Today Schedule must include aiDailySchedulePlan with a brief and one chronological list for the day. Look Ahead must include lookAheadDayPlans for future dates. Make them specific and grounded; do not write "Review your schedule" or generic productivity advice.',
+    'Use AIInsightInput.localDate, AIInsightInput.localTime, and AIInsightInput.timezone for all today/tomorrow/due/look-ahead wording. UTC timestamps are transport metadata and must not define the user-facing local day.',
+    'Today Schedule aiDailySchedulePlan.brief must be 1-2 short practical sentences naming the day strategy and the main constraint/opportunity. No generic productivity fluff.',
+    'Today Schedule aiDailySchedulePlan.items must be one chronological day plan. Do not render or name separate Events, Work time, Suggested, or Also today sections.',
+    'Every factual calendar event in AIInsightInput.todaySchedule.events must appear in aiDailySchedulePlan.items as kind calendar_event, locked true, exact same title, exact same start/end. Never move, rename, shorten, hide, or make a calendar event optional.',
+    'Place AI-suggested work, due items, projects, topics, Brown events, workouts, buffers, and meals around locked calendar events. Never schedule any non-calendar item over a calendar event.',
+    'Meal windows are not meal durations. Schedule Lunch and Dinner as 30-minute kind meal items inside their windows when a free 30-minute slot exists; skip the meal if its whole window is blocked by calendar events.',
+    'Normal task/project/topic/assignment blocks should be at least 20 minutes. Group tiny admin items instead of making 10-minute rows. 10-minute rows are only acceptable for transition, buffer, or wrap blocks.',
+    'Prefer 4-8 Today Schedule rows on a normal day, not a minute-by-minute list. Use exact source-backed titles and avoid generic labels like "deep work", "focused progress", or "work block".',
+    'WHOOP may influence whether a workout appears. Do not claim a workout is completed unless healthContext.status is live and healthContext.workoutToday is true. If workoutToday is true, do not schedule another workout unless clearly justified.',
+    'When actual due items are known, use their exact source titles instead of vague labels such as "packing/admin" or "admin".',
     'Schedule labels must preserve actual source titles and English words. Do not truncate inside words, do not output garbled/non-English artifacts such as "Schedule夏", and repair to the source-backed title when the intended item is clear.',
-    'Focus Block: use nativeSlot nativeNextAction and nativeText with the immediate concrete selected item from the current/next schedule suggestion, for example "Topic 1 active recall" or "Continue numpy". Do not use scheduleBlockPlan for Focus Block.',
-    'Look Ahead: prefer lookAheadDayPlans. date must match AIInsightInput.lookAhead.days[].date. label should improve a future day row using known future items, for example "BB shift - only small admin", "lighter day - Topic 2 or Python catch-up", or "Brown event fits better than shift-heavy days". Do not output Today/Tonight rows.',
+    'Focus Block: do not enrich by default when Today Schedule has aiDailySchedulePlan. Only use nativeSlot nativeNextAction if it adds unique immediate-start value, for example "Start Topic 1 active recall". Do not use scheduleBlockPlan for Focus Block.',
+    'Focus Block nativeText is invalid if it repeats the full work block range, says only "use the block", or duplicates the Today Schedule plan. Keep it short: immediate next item only.',
+    'Look Ahead: prefer lookAheadDayPlans. date must match a future AIInsightInput.lookAhead.days[].date, not the local today row. label should add context to future rows while preserving all scheduled events, for example "lighter morning after Thesis Defense" or "Brown event fits better than shift-heavy days". Do not output Today/Tonight rows.',
+    'Look Ahead rows are invalid if they are truncated, have unmatched quotes, call the wrong local date today/tomorrow, repeat Today Schedule tasks, or lack future events/deadlines/exams/Brown events/workload context.',
     'Topic and waiting insights must be concrete: for topics set nativeNextAction; for waiting items set nativeCleanupHint with archive, date the follow-up, or stop tracking casually.',
     'Exam cards should improve topic readiness guidance or nativeNextAction. Project cards should improve nativeNextAction. Assignment/Admin/Task cards should improve nativeTimingHint or nativeNextAction.',
     'Brown Event cards should use eventFitLabel. Weather cards should use weatherImpactLabel with practical impact only. WHOOP cards should use whoopPlanningLabel and must not claim a workout happened unless healthContext says workoutToday is true and WHOOP is live.',
@@ -474,6 +485,7 @@ function getJsonSchema() {
               'cleanupSuggestion',
               'nativeSlot',
               'nativeText',
+              'aiDailySchedulePlan',
               'scheduleBlockPlans',
               'plannedSubBlocks',
               'lookAheadDayPlans',
@@ -502,6 +514,72 @@ function getJsonSchema() {
                 ],
               },
               nativeText: { type: 'string', maxLength: 120 },
+              aiDailySchedulePlan: {
+                anyOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    required: ['brief', 'items'],
+                    properties: {
+                      brief: { type: 'string', maxLength: 220 },
+                      items: {
+                        type: 'array',
+                        maxItems: 10,
+                        items: {
+                          type: 'object',
+                          additionalProperties: false,
+                          required: [
+                            'start',
+                            'end',
+                            'title',
+                            'kind',
+                            'sourceCardIds',
+                            'sourceEventId',
+                            'locked',
+                            'aiSuggested',
+                            'reason',
+                          ],
+                          properties: {
+                            start: { type: 'string', maxLength: 24 },
+                            end: { type: 'string', maxLength: 24 },
+                            title: { type: 'string', maxLength: 95 },
+                            kind: {
+                              type: 'string',
+                              enum: [
+                                'calendar_event',
+                                'task',
+                                'assignment',
+                                'project',
+                                'topic',
+                                'meal',
+                                'workout',
+                                'brown_event',
+                                'buffer',
+                                'optional',
+                              ],
+                            },
+                            sourceCardIds: {
+                              type: 'array',
+                              maxItems: 4,
+                              items: { type: 'string', maxLength: 120 },
+                            },
+                            sourceEventId: {
+                              anyOf: [
+                                { type: 'string', maxLength: 120 },
+                                { type: 'null' },
+                              ],
+                            },
+                            locked: { type: 'boolean' },
+                            aiSuggested: { type: 'boolean' },
+                            reason: { type: 'string', maxLength: 140 },
+                          },
+                        },
+                      },
+                    },
+                  },
+                  { type: 'null' },
+                ],
+              },
               scheduleBlockPlans: {
                 type: 'array',
                 maxItems: 4,

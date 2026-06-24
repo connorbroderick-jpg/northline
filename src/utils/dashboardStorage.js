@@ -99,6 +99,12 @@ const DEFAULT_AI_INSIGHT_CACHE = {
   localDate: '',
   inputSummary: null,
   generatedAt: null,
+  lastAiAttemptedAt: null,
+  lastAiEndpointCompletedAt: null,
+  lastAiValidOutputAt: null,
+  lastAiMergedAt: null,
+  lastAiRenderedAt: null,
+  lastAiSuccessfulRefreshAt: null,
   refreshReason: '',
   output: null,
   lastError: '',
@@ -913,6 +919,12 @@ function normalizeAiInsightCache(value) {
         ? value.inputSummary
         : null,
     generatedAt: normalizeIsoTimestamp(value.generatedAt),
+    lastAiAttemptedAt: normalizeIsoTimestamp(value.lastAiAttemptedAt),
+    lastAiEndpointCompletedAt: normalizeIsoTimestamp(value.lastAiEndpointCompletedAt),
+    lastAiValidOutputAt: normalizeIsoTimestamp(value.lastAiValidOutputAt),
+    lastAiMergedAt: normalizeIsoTimestamp(value.lastAiMergedAt),
+    lastAiRenderedAt: normalizeIsoTimestamp(value.lastAiRenderedAt),
+    lastAiSuccessfulRefreshAt: normalizeIsoTimestamp(value.lastAiSuccessfulRefreshAt),
     refreshReason: typeof value.refreshReason === 'string' ? value.refreshReason.slice(0, 160) : '',
     output:
       value.output && typeof value.output === 'object' && !Array.isArray(value.output)
@@ -1357,12 +1369,18 @@ export function upsertPromptResponse(suggestions, suggestion, now = new Date()) 
   return cleanupPromptResponses([suggestion, ...(Array.isArray(suggestions) ? suggestions : [])], now)
 }
 
-export function getDateKey(date = new Date()) {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
+export const APP_LOCAL_TIMEZONE = 'America/New_York'
 
-  return `${year}-${month}-${day}`
+export function getDateKey(date = new Date(), timeZone = APP_LOCAL_TIMEZONE) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const partValue = (type) => parts.find((part) => part.type === type)?.value ?? ''
+
+  return [partValue('year'), partValue('month'), partValue('day')].filter(Boolean).join('-')
 }
 
 export function loadSourceAutoRefreshState() {
