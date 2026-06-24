@@ -1361,6 +1361,7 @@ function getAiScheduleBlockPlans(suggestion) {
                         : ''),
                   ),
                   label: cleanDisplayText(subBlock?.label),
+                  isOptional: Boolean(subBlock?.isOptional),
                 }))
                 .filter((subBlock) => subBlock.label)
             : [],
@@ -1482,6 +1483,122 @@ function stripGenericWorkTimeTail(row) {
     .trim()
 }
 
+function getFactualWorkTimeRow(row, block = {}) {
+  const text = cleanDisplayText(row)
+    .replace(/\s*\/\s*Best use:\s*[^/]+$/i, '')
+    .replace(/\s+Best use:\s*[^/]+$/i, '')
+    .trim()
+  const durationMinutes = Number.isFinite(Number(block.durationMinutes))
+    ? Math.round(Number(block.durationMinutes))
+    : null
+
+  if (!durationMinutes || /\bmin(?:ute)?s?\s+usable\b/i.test(text)) {
+    return text
+  }
+
+  return `${stripGenericWorkTimeTail(text)} \u00b7 ${durationMinutes} min usable`
+}
+
+function splitTimeRangeLabel(value) {
+  const text = cleanDisplayText(value)
+  const match = text.match(/(.+?)\s*[-\u2012-\u2015]\s*(.+)$/)
+
+  return match
+    ? {
+        startLabel: cleanDisplayText(match[1]),
+        endLabel: cleanDisplayText(match[2]),
+      }
+    : null
+}
+
+function getMeridiem(value) {
+  return String(value ?? '').match(/\b(am|pm)\b/i)?.[1]?.toLowerCase() ?? ''
+}
+
+function parseClockLabelToMinutes(value, fallbackMeridiem = '') {
+  const match = String(value ?? '').trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i)
+
+  if (!match) {
+    return null
+  }
+
+  let hour = Number(match[1])
+  const minute = Number(match[2] ?? 0)
+  const meridiem = String(match[3] || fallbackMeridiem || '').toLowerCase()
+
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) {
+    return null
+  }
+
+  if (meridiem === 'pm' && hour < 12) {
+    hour += 12
+  } else if (meridiem === 'am' && hour === 12) {
+    hour = 0
+  }
+
+  return hour * 60 + minute
+}
+
+function buildScheduleSubBlockRows(plan, parentBlock = {}) {
+  const parentRange = splitTimeRangeLabel(parentBlock.localRange)
+  const parentEndMeridiem = getMeridiem(parentRange?.endLabel)
+  const parentStartMinutes = parseClockLabelToMinutes(parentRange?.startLabel, parentEndMeridiem)
+  const parentEndMinutes = parseClockLabelToMinutes(parentRange?.endLabel, parentEndMeridiem)
+  const parentDurationMinutes = Number.isFinite(Number(parentBlock.durationMinutes))
+    ? Math.max(1, Math.round(Number(parentBlock.durationMinutes)))
+    : null
+  let usedDurationMinutes = 0
+  let lastRenderedEndMinutes = null
+  let lastRenderedEndLabel = ''
+
+  const rows = (plan?.subBlocks ?? [])
+    .map((subBlock) => {
+      const timeLabel = [subBlock.startLabel, subBlock.endLabel].filter(Boolean).join('-')
+      const startMinutes = parseClockLabelToMinutes(subBlock.startLabel, parentEndMeridiem)
+      const endMinutes = parseClockLabelToMinutes(subBlock.endLabel, parentEndMeridiem)
+
+      if (
+        parentStartMinutes !== null &&
+        parentEndMinutes !== null &&
+        startMinutes !== null &&
+        endMinutes !== null &&
+        (startMinutes < parentStartMinutes - 1 || endMinutes > parentEndMinutes + 1 || endMinutes <= startMinutes)
+      ) {
+        return ''
+      }
+
+      if (endMinutes !== null) {
+        lastRenderedEndMinutes = endMinutes
+        lastRenderedEndLabel = cleanDisplayText(subBlock.endLabel)
+      }
+
+      if (Number.isFinite(Number(subBlock.durationMinutes)) && Number(subBlock.durationMinutes) > 0) {
+        usedDurationMinutes += Math.round(Number(subBlock.durationMinutes))
+      }
+
+      return `${timeLabel || subBlock.durationLabel || 'suggested'} \u00b7 ${subBlock.label}`
+    })
+    .filter(Boolean)
+
+  if (
+    parentEndMinutes !== null &&
+    lastRenderedEndMinutes !== null &&
+    parentEndMinutes - lastRenderedEndMinutes >= 15 &&
+    lastRenderedEndLabel &&
+    parentRange?.endLabel
+  ) {
+    rows.push(`${lastRenderedEndLabel}-${parentRange.endLabel} \u00b7 Open / continue if momentum is good`)
+  } else if (
+    parentDurationMinutes !== null &&
+    usedDurationMinutes > 0 &&
+    parentDurationMinutes - usedDurationMinutes >= 15
+  ) {
+    rows.push(`${parentDurationMinutes - usedDurationMinutes} min \u00b7 Open / continue if momentum is good`)
+  }
+
+  return rows
+}
+
 function getScheduleContextDayLabelByDate(suggestion) {
   const scheduleContext = suggestion.sourcePayload?.scheduleContext ?? {}
   const labels = new Map()
@@ -1517,29 +1634,30 @@ function applyTodayScheduleWorkTimeEnhancements(suggestion, section) {
       const plan = fullPlanByBlockId.get(String(block.id ?? '')) || plans[index] || null
       const label = planByBlockId.get(String(block.id ?? '')) || plan?.label || ''
       const subBlocks = plan?.subBlocks ?? []
+      const factualRow = getFactualWorkTimeRow(item, block)
 
       if (subBlocks.length) {
-        const hasExactTimes = subBlocks.some((subBlock) => subBlock.startLabel && subBlock.endLabel)
-
-        if (hasExactTimes) {
-          return subBlocks.map((subBlock) => {
-            const timeLabel = [subBlock.startLabel, subBlock.endLabel].filter(Boolean).join('-')
-            return `${timeLabel || subBlock.durationLabel} · ${subBlock.label}`
-          })
-        }
-
         return [
-          stripGenericWorkTimeTail(item),
+          factualRow,
           'Suggested:',
-          ...subBlocks.map((subBlock) => `${subBlock.durationLabel || 'suggested'} · ${subBlock.label}`),
+          ...buildScheduleSubBlockRows(plan, block),
         ]
       }
 
-      return label ? `${stripGenericWorkTimeTail(item)} · ${label}` : item
+      if (!label) {
+        return factualRow
+      }
+
+      const labelRows = label.split(/\s*;\s*/).map((part) => cleanDisplayText(part)).filter(Boolean)
+
+      return [
+        factualRow,
+        'Suggested:',
+        ...(labelRows.length ? labelRows : [label]),
+      ]
     }),
   }
 }
-
 function applyLookAheadDayEnhancements(suggestion, section) {
   const plans = getAiLookAheadDayPlans(suggestion)
 

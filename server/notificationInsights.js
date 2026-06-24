@@ -1,8 +1,26 @@
 const DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_MODEL = 'gpt-5-mini'
 const DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_REASONING_LEVEL = 'low'
 const NOTIFICATION_INSIGHTS_PROMPT_VERSION = 'notification-insights-v3-native-enhancements'
-const MAX_OUTPUT_TOKENS = 1500
+const MAX_OUTPUT_TOKENS = 9000
 const MAX_OPENAI_ERROR_MESSAGE_LENGTH = 220
+const RAW_RESPONSE_PREVIEW_LENGTH = 260
+const STRUCTURED_RESPONSE_MODE_USED = true
+const AI_NATIVE_ENHANCEMENT_TYPES = [
+  'subtitleAddOn',
+  'nativeNextAction',
+  'nativeTimingHint',
+  'nativeCleanupHint',
+  'scheduleBlockPlan',
+  'lookAheadDayPlan',
+  'eventFitLabel',
+  'weatherImpactLabel',
+  'whoopPlanningLabel',
+  'fallbackSuggestion',
+]
+const AI_TOP_LEVEL_NATIVE_ENHANCEMENT_TYPES = AI_NATIVE_ENHANCEMENT_TYPES.filter(
+  (type) => !['scheduleBlockPlan', 'lookAheadDayPlan'].includes(type),
+)
+const AI_CREATED_CARD_TYPES = ['pattern', 'cleanup', 'warning', 'tradeoff']
 
 function truncateText(value, maxLength = 240) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
@@ -46,19 +64,63 @@ function readTextCandidate(value) {
   return ''
 }
 
-function extractResponsesText(responseBody) {
-  const topLevelOutputText = readTextCandidate(responseBody?.output_text)
+function createResponseDiagnostic({
+  rawResponse = '',
+  parseAttempted = false,
+  parsePassed = false,
+  parseFailureReason = null,
+  markdownFenceStripped = false,
+  schemaValidationPassed = false,
+  schemaValidationFailureReason = null,
+  outputStoredAsValid = false,
+  previousValidOutputKept = false,
+} = {}) {
+  const rawText = typeof rawResponse === 'string' ? rawResponse : ''
+  const trimmedPreview = truncateText(rawText, RAW_RESPONSE_PREVIEW_LENGTH)
 
-  if (topLevelOutputText) {
-    return topLevelOutputText
+  return {
+    rawResponseWasEmpty: rawText.trim().length === 0,
+    rawResponseLength: rawText.length,
+    rawResponsePreview: trimmedPreview || null,
+    parseAttempted: Boolean(parseAttempted),
+    parsePassed: Boolean(parsePassed),
+    parseFailureReason,
+    markdownFenceStripped: Boolean(markdownFenceStripped),
+    structuredResponseModeUsed: STRUCTURED_RESPONSE_MODE_USED,
+    schemaValidationPassed: Boolean(schemaValidationPassed),
+    schemaValidationFailureReason,
+    outputStoredAsValid: Boolean(outputStoredAsValid),
+    previousValidOutputKept: Boolean(previousValidOutputKept),
+  }
+}
+
+function createInsightError(message, { cause, responseDiagnostic, modelCalled = true } = {}) {
+  const error = cause ? new Error(message, { cause }) : new Error(message)
+
+  error.diagnostic = {
+    endpointHandled: true,
+    modelCalled: Boolean(modelCalled),
+    cacheReused: false,
+    responseParsing: responseDiagnostic ?? createResponseDiagnostic(),
   }
 
-  for (const outputItem of responseBody?.output ?? []) {
-    const outputItemText = readTextCandidate(outputItem?.text)
+  return error
+}
 
-    if (outputItemText) {
-      return outputItemText
+function collectResponsesTextCandidates(responseBody) {
+  const candidates = []
+  const pushCandidate = (value) => {
+    const text = readTextCandidate(value)
+
+    if (text) {
+      candidates.push(text)
     }
+  }
+
+  pushCandidate(responseBody?.output_text)
+
+  for (const outputItem of responseBody?.output ?? []) {
+    pushCandidate(outputItem?.text)
 
     for (const contentItem of outputItem?.content ?? []) {
       const candidates = [
@@ -73,27 +135,182 @@ function extractResponsesText(responseBody) {
       }
 
       for (const candidate of candidates) {
-        const text = readTextCandidate(candidate)
-
-        if (text) {
-          return text
-        }
+        pushCandidate(candidate)
       }
     }
+  }
+
+  return candidates
+}
+
+function extractResponsesText(responseBody) {
+  const candidates = collectResponsesTextCandidates(responseBody)
+
+  return candidates.find((candidate) => /^\s*(?:```(?:json)?\s*)?\{/i.test(candidate)) ?? candidates[0] ?? ''
+}
+
+function stripJsonCodeFence(outputText) {
+  const trimmedOutput = String(outputText ?? '').trim()
+  const fencedMatch = trimmedOutput.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
+
+  return {
+    jsonText: fencedMatch ? fencedMatch[1].trim() : trimmedOutput,
+    markdownFenceStripped: Boolean(fencedMatch),
+  }
+}
+
+function parseJsonOutput(outputText) {
+  const { jsonText, markdownFenceStripped } = stripJsonCodeFence(outputText)
+  const baseDiagnostic = createResponseDiagnostic({
+    rawResponse: outputText,
+    parseAttempted: true,
+    markdownFenceStripped,
+  })
+
+  try {
+    return {
+      parsedOutput: JSON.parse(jsonText),
+      responseDiagnostic: {
+        ...baseDiagnostic,
+        parsePassed: true,
+        parseFailureReason: null,
+      },
+    }
+  } catch (error) {
+    return {
+      parsedOutput: null,
+      responseDiagnostic: {
+        ...baseDiagnostic,
+        parsePassed: false,
+        parseFailureReason: error instanceof Error ? truncateForError(error.message) : 'Unable to parse JSON',
+      },
+      parseError: error,
+    }
+  }
+}
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function validateStringArray(value, fieldName) {
+  if (!Array.isArray(value)) {
+    return `${fieldName} must be an array`
+  }
+
+  return value.every((item) => typeof item === 'string')
+    ? ''
+    : `${fieldName} must contain only strings`
+}
+
+function validateNativeEnhancement(value, index) {
+  if (!isPlainObject(value)) {
+    return `nativeEnhancements[${index}] must be an object`
+  }
+
+  if (typeof value.cardId !== 'string' || !value.cardId.trim()) {
+    return `nativeEnhancements[${index}].cardId must be a non-empty string`
+  }
+
+  if (!AI_TOP_LEVEL_NATIVE_ENHANCEMENT_TYPES.includes(value.enhancementType)) {
+    return `nativeEnhancements[${index}].enhancementType is not allowed`
+  }
+
+  if (typeof value.text !== 'string' || !value.text.trim()) {
+    return `nativeEnhancements[${index}].text must be a non-empty string`
+  }
+
+  return validateStringArray(value.sourceCardIds, `nativeEnhancements[${index}].sourceCardIds`)
+}
+
+function validateCardInsight(value, index) {
+  if (!isPlainObject(value)) {
+    return `cardInsights[${index}] must be an object`
+  }
+
+  if (typeof value.cardId !== 'string' || !value.cardId.trim()) {
+    return `cardInsights[${index}].cardId must be a non-empty string`
+  }
+
+  if (typeof value.insight !== 'string' || !value.insight.trim()) {
+    return `cardInsights[${index}].insight must be a non-empty string`
+  }
+
+  if (value.nativeSlot && !AI_NATIVE_ENHANCEMENT_TYPES.includes(value.nativeSlot)) {
+    return `cardInsights[${index}].nativeSlot is not allowed`
   }
 
   return ''
 }
 
-function stripJsonCodeFence(outputText) {
-  const trimmedOutput = String(outputText ?? '').trim()
-  const fencedMatch = trimmedOutput.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
+function validateCreatedCard(value, index) {
+  if (!isPlainObject(value)) {
+    return `createdCards[${index}] must be an object`
+  }
 
-  return fencedMatch ? fencedMatch[1].trim() : trimmedOutput
+  if (!AI_CREATED_CARD_TYPES.includes(value.type)) {
+    return `createdCards[${index}].type is not allowed`
+  }
+
+  if (typeof value.title !== 'string' || !value.title.trim()) {
+    return `createdCards[${index}].title must be a non-empty string`
+  }
+
+  if (typeof value.body !== 'string' || !value.body.trim()) {
+    return `createdCards[${index}].body must be a non-empty string`
+  }
+
+  return validateStringArray(value.relatedCardIds, `createdCards[${index}].relatedCardIds`)
 }
 
-function parseJsonOutput(outputText) {
-  return JSON.parse(stripJsonCodeFence(outputText))
+function validateParsedNotificationInsightOutput(output) {
+  if (!isPlainObject(output)) {
+    return 'top-level output must be a JSON object'
+  }
+
+  if (output.dailyBrief !== undefined && output.dailyBrief !== null && !isPlainObject(output.dailyBrief)) {
+    return 'dailyBrief must be null or an object'
+  }
+
+  if (output.nativeEnhancements !== undefined) {
+    if (!Array.isArray(output.nativeEnhancements)) {
+      return 'nativeEnhancements must be an array'
+    }
+
+    for (const [index, enhancement] of output.nativeEnhancements.entries()) {
+      const failureReason = validateNativeEnhancement(enhancement, index)
+
+      if (failureReason) {
+        return failureReason
+      }
+    }
+  }
+
+  if (!Array.isArray(output.cardInsights)) {
+    return 'cardInsights must be an array'
+  }
+
+  for (const [index, insight] of output.cardInsights.entries()) {
+    const failureReason = validateCardInsight(insight, index)
+
+    if (failureReason) {
+      return failureReason
+    }
+  }
+
+  if (!Array.isArray(output.createdCards)) {
+    return 'createdCards must be an array'
+  }
+
+  for (const [index, card] of output.createdCards.entries()) {
+    const failureReason = validateCreatedCard(card, index)
+
+    if (failureReason) {
+      return failureReason
+    }
+  }
+
+  return ''
 }
 
 function summarizeOpenAiError(status, errorText) {
@@ -123,7 +340,7 @@ function getInstructions() {
   return [
     'You enrich an existing deterministic notification feed for Northline.',
     'Deterministic cards are source of truth. You may only enrich or suggest. If no useful insight exists, return nothing for that card.',
-    'Return strict JSON only. No markdown. No prose outside JSON.',
+    'Return exactly one strict JSON object only. No markdown, no prose outside JSON, no code fences, and no trailing commentary.',
     'Do not invent due dates, calendar events, workouts, assignments, source data, completions, or hidden/deleted cards.',
     'Do not suggest marking a task/topic/card complete unless the deterministic card already says completion is supported. Prefer "update the source status" or "decide whether to archive" for stale/passed items.',
     'Do not give medical advice. WHOOP data is only planning context.',
@@ -132,7 +349,8 @@ function getInstructions() {
     'Avoid repeating facts already obvious from the target card. Prefer no insight over filler.',
     'Every inline insight must answer at least one practical question: what should happen first, what should be deferred, whether it is urgent or noise, or the next concrete decision.',
     'Primary goal: enrich native deterministic card fields and rows. Do not create a separate AI annotation area when a native card field can hold the value.',
-    'Use nativeSlot and nativeText to identify the native card part being improved. Use scheduleBlockPlans for Today Schedule workBlocks and lookAheadDayPlans for Look Ahead future day rows.',
+    'Put native card improvements first. Use nativeEnhancements for simple native labels and cardInsights.nativeSlot/nativeText plus scheduleBlockPlans for richer card-owned planning.',
+    'Do not use top-level nativeEnhancements for scheduleBlockPlan or lookAheadDayPlan. Today Schedule and Look Ahead planning must be cardInsights with scheduleBlockPlans/subBlocks/plannedSubBlocks or lookAheadDayPlans.',
     'Allowed nativeSlot values: subtitleAddOn, nativeNextAction, nativeTimingHint, nativeCleanupHint, scheduleBlockPlan, lookAheadDayPlan, eventFitLabel, weatherImpactLabel, whoopPlanningLabel, fallbackSuggestion.',
     'Use fallbackSuggestion only when the target card has no suitable native field. If the card is Today Schedule, Focus Block, Look Ahead, Topic, Exam, Project, Assignment/Admin/Task, Waiting, Brown Event, WHOOP, or Weather, it has a native slot.',
     'Primary goal is not a visible AI paragraph. The UI shows a small header marker; the useful text must live in native rows/subtitles/next-action/timing/cleanup labels.',
@@ -145,16 +363,19 @@ function getInstructions() {
     'For passed-but-incomplete exams or quizzes, use softer status language such as "update the status if it is actually done."',
     'For stale waiting items, use the actual waiting item/title and age when present. If the action would be generic, do not select Waiting; use the slot on an overdue project/topic/exam instead.',
     'For Look Ahead, summarize future week-level tradeoffs, clusters, opportunities, Brown events, shifts, deadlines, exams, or conflicts. Do not repeat Today Schedule and do not add a Today row when Today Schedule exists.',
-    'Mandatory targets: if AIInsightInput.mandatoryInsightTargets includes today_schedule or lookahead_schedule, cardInsights must include those cardId values. Make them specific and grounded; do not write "Review your schedule" or generic productivity advice.',
-    'Today Schedule: prefer scheduleBlockPlans with subBlocks. parentBlockId must be one of AIInsightInput.todaySchedule.workBlocks[].id. Split crammed multi-task labels into clear suggested subBlocks like "9:20-9:40 Topic 1 active recall" and "9:40-10:30 Continue Learn Python / numpy". If exact times are uncertain, use durationLabel such as "20 min" and "remaining time". Do not overfill the parent block.',
-    'Focus Block: use nativeSlot nativeNextAction and nativeText with the immediate concrete selected item from the current/next schedule suggestion, for example "Topic 1 active recall" or "Continue numpy".',
+    'Look Ahead is mandatory when present. Do not choose Waiting instead of Look Ahead unless Waiting has a specific cleanup action and Look Ahead also receives lookAheadDayPlans.',
+    'Mandatory targets: Today Schedule with workBlocks must include scheduleBlockPlans/subBlocks or plannedSubBlocks. Look Ahead must include lookAheadDayPlans for future dates. Make them specific and grounded; do not write "Review your schedule" or generic productivity advice.',
+    'Today Schedule: prefer scheduleBlockPlans with subBlocks, and also populate plannedSubBlocks when you make child rows. parentBlockId must be one of AIInsightInput.todaySchedule.workBlocks[].id. Use 2-4 source-backed child rows per usable block, group tiny admin tasks, leave buffer/open time when appropriate, and never overfill the parent block.',
+    'Today Schedule scheduleBlockPlans[].label must be a short parent summary only. Do not put semicolon-separated task lists in label. Put each planned row in subBlocks/plannedSubBlocks with start/end or durationMinutes/durationLabel plus a concrete title/label.',
+    'Schedule labels must preserve actual source titles and English words. Do not truncate inside words, do not output garbled/non-English artifacts such as "Schedule夏", and repair to the source-backed title when the intended item is clear.',
+    'Focus Block: use nativeSlot nativeNextAction and nativeText with the immediate concrete selected item from the current/next schedule suggestion, for example "Topic 1 active recall" or "Continue numpy". Do not use scheduleBlockPlan for Focus Block.',
     'Look Ahead: prefer lookAheadDayPlans. date must match AIInsightInput.lookAhead.days[].date. label should improve a future day row using known future items, for example "BB shift - only small admin", "lighter day - Topic 2 or Python catch-up", or "Brown event fits better than shift-heavy days". Do not output Today/Tonight rows.',
     'Topic and waiting insights must be concrete: for topics set nativeNextAction; for waiting items set nativeCleanupHint with archive, date the follow-up, or stop tracking casually.',
     'Exam cards should improve topic readiness guidance or nativeNextAction. Project cards should improve nativeNextAction. Assignment/Admin/Task cards should improve nativeTimingHint or nativeNextAction.',
     'Brown Event cards should use eventFitLabel. Weather cards should use weatherImpactLabel with practical impact only. WHOOP cards should use whoopPlanningLabel and must not claim a workout happened unless healthContext says workoutToday is true and WHOOP is live.',
     'Avoid generic labels: "deep work block", "focused progress", "choose one focused task", "use your time efficiently", "protect the block", "review your schedule", "review suggestion", "waiting on reply", "stay productive", and motivational filler.',
     'Use actual source-backed items: named topics, projects, assignments, Todoist tasks, waiting cleanup, admin items, Brown events, known day labels, and known weather/WHOOP facts.',
-    'If Today Schedule exists or mandatoryInsightTargets includes today_schedule, set dailyBrief to null; attach daily guidance to the Today Schedule cardInsight instead.',
+    'If Today Schedule exists or mandatoryInsightTargets includes today_schedule, set dailyBrief to null; attach daily guidance to Today Schedule nativeEnhancements, scheduleBlockPlans, or cardInsights instead.',
     'Daily brief is only allowed when there is no Today Schedule card to own day-level guidance.',
     'Do not write minute-by-minute plans unless the deterministic schedule explicitly calls for that level of detail. Prefer sequencing, tradeoffs, what not to do, and the smallest concrete next move.',
     'Do not duplicate the same sentence across title, body, insight, and bullets.',
@@ -172,8 +393,48 @@ function getJsonSchema() {
     schema: {
       type: 'object',
       additionalProperties: false,
-      required: ['dailyBrief', 'cardInsights', 'createdCards'],
+      required: ['nativeEnhancements', 'dailyBrief', 'cardInsights', 'createdCards'],
       properties: {
+        nativeEnhancements: {
+          type: 'array',
+          maxItems: 6,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['cardId', 'enhancementType', 'text', 'sourceCardIds', 'parentBlockId', 'start', 'end'],
+            properties: {
+              cardId: { type: 'string', maxLength: 120 },
+              enhancementType: {
+                type: 'string',
+                enum: AI_TOP_LEVEL_NATIVE_ENHANCEMENT_TYPES,
+              },
+              text: { type: 'string', maxLength: 120 },
+              sourceCardIds: {
+                type: 'array',
+                maxItems: 4,
+                items: { type: 'string', maxLength: 120 },
+              },
+              parentBlockId: {
+                anyOf: [
+                  { type: 'string', maxLength: 140 },
+                  { type: 'null' },
+                ],
+              },
+              start: {
+                anyOf: [
+                  { type: 'string', maxLength: 24 },
+                  { type: 'null' },
+                ],
+              },
+              end: {
+                anyOf: [
+                  { type: 'string', maxLength: 24 },
+                  { type: 'null' },
+                ],
+              },
+            },
+          },
+        },
         dailyBrief: {
           anyOf: [
             {
@@ -214,6 +475,7 @@ function getJsonSchema() {
               'nativeSlot',
               'nativeText',
               'scheduleBlockPlans',
+              'plannedSubBlocks',
               'lookAheadDayPlans',
               'priorityHint',
               'reason',
@@ -256,7 +518,7 @@ function getJsonSchema() {
                       items: {
                         type: 'object',
                         additionalProperties: false,
-                        required: ['startLabel', 'endLabel', 'durationMinutes', 'durationLabel', 'label', 'sourceCardIds'],
+                        required: ['startLabel', 'endLabel', 'durationMinutes', 'durationLabel', 'label', 'sourceCardIds', 'isOptional'],
                         properties: {
                           startLabel: { type: 'string', maxLength: 24 },
                           endLabel: { type: 'string', maxLength: 24 },
@@ -273,6 +535,7 @@ function getJsonSchema() {
                             maxItems: 4,
                             items: { type: 'string', maxLength: 120 },
                           },
+                          isOptional: { type: 'boolean' },
                         },
                       },
                     },
@@ -281,6 +544,43 @@ function getJsonSchema() {
                       maxItems: 4,
                       items: { type: 'string', maxLength: 120 },
                     },
+                  },
+                },
+              },
+              plannedSubBlocks: {
+                type: 'array',
+                maxItems: 8,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['parentBlockId', 'start', 'end', 'durationMinutes', 'title', 'sourceCardIds', 'isOptional'],
+                  properties: {
+                    parentBlockId: { type: 'string', maxLength: 140 },
+                    start: {
+                      anyOf: [
+                        { type: 'string', maxLength: 24 },
+                        { type: 'null' },
+                      ],
+                    },
+                    end: {
+                      anyOf: [
+                        { type: 'string', maxLength: 24 },
+                        { type: 'null' },
+                      ],
+                    },
+                    durationMinutes: {
+                      anyOf: [
+                        { type: 'number' },
+                        { type: 'null' },
+                      ],
+                    },
+                    title: { type: 'string', maxLength: 95 },
+                    sourceCardIds: {
+                      type: 'array',
+                      maxItems: 4,
+                      items: { type: 'string', maxLength: 120 },
+                    },
+                    isOptional: { type: 'boolean' },
                   },
                 },
               },
@@ -317,7 +617,7 @@ function getJsonSchema() {
             required: ['id', 'type', 'title', 'body', 'bullets', 'relatedCardIds', 'reason', 'confidence'],
             properties: {
               id: { type: 'string', maxLength: 80 },
-              type: { type: 'string', enum: ['pattern', 'tradeoff', 'cleanup', 'ignore', 'warning'] },
+              type: { type: 'string', enum: AI_CREATED_CARD_TYPES },
               title: { type: 'string', maxLength: 90 },
               body: { type: 'string', maxLength: 240 },
               bullets: {
@@ -397,6 +697,12 @@ async function requestOpenAiNotificationInsights(options) {
     const summary = summarizeOpenAiError(response.status, errorText)
     const error = new Error(`OpenAI notification insight request failed with ${summary.status}: ${summary.message}`)
     error.summary = summary
+    error.diagnostic = {
+      endpointHandled: true,
+      modelCalled: false,
+      cacheReused: false,
+      responseParsing: createResponseDiagnostic(),
+    }
     throw error
   }
 
@@ -404,13 +710,49 @@ async function requestOpenAiNotificationInsights(options) {
   const outputText = extractResponsesText(responseBody)
 
   if (!outputText) {
-    throw new Error('OpenAI notification insight response did not contain text output')
+    throw createInsightError(
+      'OpenAI notification insight response did not contain text output',
+      {
+        responseDiagnostic: createResponseDiagnostic({
+          rawResponse: '',
+          parseAttempted: false,
+          parseFailureReason: 'Response did not contain text output',
+        }),
+      },
+    )
   }
 
-  try {
-    return parseJsonOutput(outputText)
-  } catch (error) {
-    throw new Error('OpenAI notification insight response did not contain valid JSON', { cause: error })
+  const { parsedOutput, responseDiagnostic, parseError } = parseJsonOutput(outputText)
+
+  if (parseError) {
+    throw createInsightError(
+      'OpenAI notification insight response did not contain valid JSON',
+      {
+        cause: parseError,
+        responseDiagnostic,
+      },
+    )
+  }
+
+  const schemaValidationFailureReason = validateParsedNotificationInsightOutput(parsedOutput)
+  const validatedResponseDiagnostic = {
+    ...responseDiagnostic,
+    schemaValidationPassed: !schemaValidationFailureReason,
+    schemaValidationFailureReason: schemaValidationFailureReason || null,
+  }
+
+  if (schemaValidationFailureReason) {
+    throw createInsightError(
+      `OpenAI notification insight response failed schema validation: ${schemaValidationFailureReason}`,
+      {
+        responseDiagnostic: validatedResponseDiagnostic,
+      },
+    )
+  }
+
+  return {
+    output: parsedOutput,
+    responseDiagnostic: validatedResponseDiagnostic,
   }
 }
 
@@ -452,6 +794,7 @@ export async function generateNotificationInsights({ body = {} } = {}) {
       promptVersion: NOTIFICATION_INSIGHTS_PROMPT_VERSION,
       semanticHash: body.semanticHash ?? '',
       output: {
+        nativeEnhancements: [],
         dailyBrief: null,
         cardInsights: [],
         createdCards: [],
@@ -460,6 +803,7 @@ export async function generateNotificationInsights({ body = {} } = {}) {
         endpointHandled: true,
         modelCalled: false,
         cacheReused: false,
+        responseParsing: createResponseDiagnostic(),
       },
       message: process.env.OPENAI_API_KEY
         ? 'Notification AI insights are disabled by settings.'
@@ -467,12 +811,13 @@ export async function generateNotificationInsights({ body = {} } = {}) {
     }
   }
 
-  const output = await generateLiveNotificationInsights({
+  const liveResult = await generateLiveNotificationInsights({
     aiInsightInput: body.aiInsightInput ?? {},
     semanticHash: body.semanticHash ?? '',
     model,
     reasoningLevel,
   })
+  const output = liveResult.output
 
   return {
     mode: 'live',
@@ -485,6 +830,7 @@ export async function generateNotificationInsights({ body = {} } = {}) {
       endpointHandled: true,
       modelCalled: true,
       cacheReused: false,
+      responseParsing: liveResult.responseDiagnostic,
     },
     message: 'Notification AI insights generated from compact deterministic context.',
   }

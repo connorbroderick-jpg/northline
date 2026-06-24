@@ -463,9 +463,10 @@ function getLookAheadSummary(cards) {
     .slice(0, 5)
   const futureEventsConsidered = days.reduce((total, day) => total + Number(day.events || 0), 0)
   const deadlinesConsidered = days.reduce(
-    (total, day) => total + Number(day.assignments || 0) + Number(day.admin || 0) + Number(day.exams || 0),
+    (total, day) => total + Number(day.assignments || 0) + Number(day.admin || 0),
     0,
   )
+  const examsConsidered = days.reduce((total, day) => total + Number(day.exams || 0), 0)
 
   return {
     ...summarizeCard(card, 'Needs Review'),
@@ -473,6 +474,7 @@ function getLookAheadSummary(cards) {
     futureEventsConsidered,
     brownEventsConsidered: brownEvents.length,
     deadlinesConsidered,
+    examsConsidered,
     brownEvents,
   }
 }
@@ -1007,8 +1009,204 @@ function compactNativeLabel(value, maxLength = 95) {
     .trim()
 }
 
-function normalizeScheduleSubBlock(rawSubBlock, targetSet) {
-  const label = compactNativeLabel(rawSubBlock?.label, 95)
+function createLabelSanitizationDiagnostic() {
+  return {
+    malformedPlanLabelsDetected: [],
+    malformedPlanLabelsRepaired: [],
+    malformedPlanLabelsRejected: [],
+  }
+}
+
+function pushUniqueDiagnosticValue(list, value) {
+  const text = compactText(value, 120)
+
+  if (text && !list.includes(text)) {
+    list.push(text)
+  }
+}
+
+function hasMalformedPlanLabelCharacters(value) {
+  return /[\u3400-\u9fff\uf900-\ufaff\ufffd]/.test(String(value ?? ''))
+}
+
+function stripSourceTitlePrefix(value) {
+  return compactText(value, 120)
+    .replace(/^(?:stale task|task|todoist|admin|project|topic|overdue|assignment|review|schedule):\s*/i, '')
+    .trim()
+}
+
+function getCardTitleRepairCandidates(card) {
+  if (!card) {
+    return []
+  }
+
+  return [
+    card.title,
+    card.summary,
+    card.short,
+    card.sourcePayload?.title,
+    card.sourcePayload?.taskTitle,
+    card.sourcePayload?.name,
+    card.sourcePayload?.nextAction,
+    card.sourcePayload?.projectTitle,
+    card.sourcePayload?.topicName,
+    card.sourcePayload?.assignmentTitle,
+    card.nextAction,
+  ]
+    .map(stripSourceTitlePrefix)
+    .filter(Boolean)
+}
+
+function normalizeRepairKey(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[\u3400-\u9fff\uf900-\ufaff\ufffd]/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function getPlanLabelRepairCandidates(sourceCardIds, targetCardMap) {
+  const sourceCards = sourceCardIds
+    .map((id) => targetCardMap.get(String(id)))
+    .filter(Boolean)
+  const allCards = [...targetCardMap.values()]
+  const orderedCards = [...sourceCards, ...allCards.filter((card) => !sourceCards.includes(card))]
+
+  return orderedCards.flatMap(getCardTitleRepairCandidates)
+}
+
+function sanitizePlanLabel({ label, sourceCardIds = [], targetCardMap = new Map(), diagnostic }) {
+  const text = compactNativeLabel(label, 95)
+
+  if (!text) {
+    return { label: '', rejected: false }
+  }
+
+  if (!hasMalformedPlanLabelCharacters(text)) {
+    const textKey = normalizeRepairKey(text)
+    const prefixRepairs = getPlanLabelRepairCandidates(sourceCardIds, targetCardMap)
+      .filter((candidate) => {
+        const candidateKey = normalizeRepairKey(candidate)
+
+        return textKey &&
+          candidateKey &&
+          textKey !== candidateKey &&
+          textKey.split(' ').length >= 1 &&
+          candidateKey.startsWith(textKey)
+      })
+
+    if (prefixRepairs.length === 1) {
+      return { label: compactNativeLabel(prefixRepairs[0], 95), rejected: false }
+    }
+
+    return { label: text, rejected: false }
+  }
+
+  if (diagnostic) {
+    pushUniqueDiagnosticValue(diagnostic.malformedPlanLabelsDetected, text)
+  }
+
+  const repairKey = normalizeRepairKey(text)
+  const candidates = getPlanLabelRepairCandidates(sourceCardIds, targetCardMap)
+  const repaired = candidates.find((candidate) => {
+    const candidateKey = normalizeRepairKey(candidate)
+
+    return candidateKey &&
+      repairKey &&
+      (candidateKey.startsWith(repairKey) || repairKey.startsWith(candidateKey))
+  })
+
+  if (repaired) {
+    const repairedLabel = compactNativeLabel(repaired, 95)
+
+    diagnostic?.malformedPlanLabelsRepaired.push({
+      original: text,
+      repaired: repairedLabel,
+      reason: 'Matched malformed AI label to a source card title.',
+    })
+
+    return { label: repairedLabel, rejected: false }
+  }
+
+  if (diagnostic) {
+    pushUniqueDiagnosticValue(diagnostic.malformedPlanLabelsRejected, text)
+  }
+
+  return { label: '', rejected: true }
+}
+
+function normalizeTopLevelNativeEnhancements(rawEnhancements, targetSet, labelSanitizationDiagnostic, targetCardMap) {
+  return (Array.isArray(rawEnhancements) ? rawEnhancements : [])
+    .slice(0, 8)
+    .map((enhancement) => {
+      const cardId = String(enhancement?.cardId ?? '').trim()
+      const enhancementType = String(enhancement?.enhancementType ?? '').trim()
+      const sourceCardIds = normalizeSourceCardIds(enhancement?.sourceCardIds, targetSet)
+      const sanitizedText = sanitizePlanLabel({
+        label: enhancement?.text,
+        sourceCardIds,
+        targetCardMap,
+        diagnostic: enhancementType === 'scheduleBlockPlan' ? labelSanitizationDiagnostic : null,
+      })
+      const text = compactNativeLabel(sanitizedText.label, 120)
+      const parentBlockId = String(enhancement?.parentBlockId ?? '').trim()
+      const start = compactText(enhancement?.start, 24)
+      const end = compactText(enhancement?.end, 24)
+
+      if (!cardId || !targetSet.has(cardId) || !text || !AI_NATIVE_ENHANCEMENT_TYPES.includes(enhancementType)) {
+        return null
+      }
+
+      return {
+        cardId,
+        insight: text,
+        suggestedMove: '',
+        cleanupSuggestion: '',
+        nativeSlot: enhancementType,
+        nativeText: text,
+        scheduleBlockPlans: enhancementType === 'scheduleBlockPlan' && parentBlockId
+          ? [{
+              parentBlockId,
+              label: text,
+              subBlocks: start || end
+                ? [{
+                    startLabel: start,
+                    endLabel: end,
+                    durationMinutes: null,
+                    durationLabel: '',
+                    label: text,
+                    sourceCardIds,
+                  }]
+                : [],
+              sourceCardIds,
+            }]
+          : [],
+        lookAheadDayPlans: enhancementType === 'lookAheadDayPlan' && /^\d{4}-\d{2}-\d{2}/.test(start)
+          ? [{
+              date: start.slice(0, 10),
+              label: text,
+              sourceCardIds,
+            }]
+          : [],
+        priorityHint: 'medium',
+        reason: 'Native enhancement output.',
+        confidence: 'medium',
+        __fromTopLevelNativeEnhancement: true,
+      }
+    })
+    .filter(Boolean)
+}
+
+function normalizeScheduleSubBlock(rawSubBlock, targetSet, labelSanitizationDiagnostic, targetCardMap) {
+  const sourceCardIds = normalizeSourceCardIds(rawSubBlock?.sourceCardIds, targetSet)
+  const sanitizedLabel = sanitizePlanLabel({
+    label: rawSubBlock?.label ?? rawSubBlock?.title,
+    sourceCardIds,
+    targetCardMap,
+    diagnostic: labelSanitizationDiagnostic,
+  })
+  const label = sanitizedLabel.label
   const genericMatch = getGenericAiLabelMatch(label)
 
   if (!label || genericMatch) {
@@ -1018,21 +1216,34 @@ function normalizeScheduleSubBlock(rawSubBlock, targetSet) {
   const durationMinutes = Number.isFinite(Number(rawSubBlock?.durationMinutes))
     ? Math.max(1, Math.round(Number(rawSubBlock.durationMinutes)))
     : null
+  const rawDurationLabel = compactText(rawSubBlock?.durationLabel, 36)
+  const durationLabel = /^0+\s*m(?:in(?:ute)?s?)?$/i.test(rawDurationLabel)
+    ? (durationMinutes ? `${durationMinutes} min` : '')
+    : rawDurationLabel
 
   return {
     subBlock: {
-      startLabel: compactText(rawSubBlock?.startLabel, 24),
-      endLabel: compactText(rawSubBlock?.endLabel, 24),
+      startLabel: compactText(rawSubBlock?.startLabel ?? rawSubBlock?.start, 24),
+      endLabel: compactText(rawSubBlock?.endLabel ?? rawSubBlock?.end, 24),
       durationMinutes,
-      durationLabel: compactText(rawSubBlock?.durationLabel, 36),
+      durationLabel,
       label,
-      sourceCardIds: normalizeSourceCardIds(rawSubBlock?.sourceCardIds, targetSet),
+      sourceCardIds,
+      isOptional: Boolean(rawSubBlock?.isOptional),
     },
     genericMatch: '',
   }
 }
 
-function normalizeScheduleSubBlocks(rawSubBlocks, parentBlock, targetSet, genericLabelsRemoved) {
+function normalizeScheduleSubBlocks(
+  rawSubBlocks,
+  parentBlock,
+  targetSet,
+  genericLabelsRemoved,
+  labelSanitizationDiagnostic,
+  targetCardMap,
+  schedulePlanDiagnostics = { overfilledBlocksDetected: [] },
+) {
   const parentDuration = Number.isFinite(Number(parentBlock?.durationMinutes))
     ? Math.max(1, Math.round(Number(parentBlock.durationMinutes)))
     : null
@@ -1040,7 +1251,12 @@ function normalizeScheduleSubBlocks(rawSubBlocks, parentBlock, targetSet, generi
   const subBlocks = []
 
   for (const rawSubBlock of (Array.isArray(rawSubBlocks) ? rawSubBlocks : []).slice(0, 4)) {
-    const { subBlock, genericMatch } = normalizeScheduleSubBlock(rawSubBlock, targetSet)
+    const { subBlock, genericMatch } = normalizeScheduleSubBlock(
+      rawSubBlock,
+      targetSet,
+      labelSanitizationDiagnostic,
+      targetCardMap,
+    )
 
     if (genericMatch) {
       genericLabelsRemoved.push(genericMatch)
@@ -1052,6 +1268,10 @@ function normalizeScheduleSubBlocks(rawSubBlocks, parentBlock, targetSet, generi
 
     if (parentDuration && subBlock.durationMinutes) {
       if (usedDuration + subBlock.durationMinutes > parentDuration) {
+        pushUniqueDiagnosticValue(
+          schedulePlanDiagnostics.overfilledBlocksDetected,
+          String(parentBlock?.id ?? parentBlock?.localRange ?? 'unknown block'),
+        )
         continue
       }
 
@@ -1092,6 +1312,75 @@ function splitArrowScheduleLabel(label, targetSet) {
   }))
 }
 
+function parseDelimitedSchedulePart(part, targetSet, labelSanitizationDiagnostic, targetCardMap) {
+  const durationMatch = String(part ?? '').match(/\((\d+)\s*m(?:in)?\)/i)
+  const withoutDuration = String(part ?? '').replace(/\((\d+)\s*m(?:in)?\)/i, '').trim()
+  const timedMatch = withoutDuration.match(/^(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*[\u2012-\u2015-]\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s+(.+)$/i)
+  const leadingDurationMatch = withoutDuration.match(/^(\d+)\s*m(?:in)?\s+(.+)$/i)
+  const rawLabel = timedMatch
+    ? timedMatch[3]
+    : leadingDurationMatch
+      ? leadingDurationMatch[2]
+      : withoutDuration
+  const sanitizedLabel = sanitizePlanLabel({
+    label: rawLabel,
+    sourceCardIds: [],
+    targetCardMap,
+    diagnostic: labelSanitizationDiagnostic,
+  }).label
+
+  if (!sanitizedLabel || getGenericAiLabelMatch(sanitizedLabel)) {
+    return null
+  }
+
+  return {
+    startLabel: compactText(timedMatch?.[1], 24),
+    endLabel: compactText(timedMatch?.[2], 24),
+    durationMinutes: durationMatch || leadingDurationMatch
+      ? Math.max(1, Math.round(Number((durationMatch ?? leadingDurationMatch)[1])))
+      : null,
+    durationLabel: durationMatch || leadingDurationMatch
+      ? `${Math.round(Number((durationMatch ?? leadingDurationMatch)[1]))} min`
+      : '',
+    label: sanitizedLabel,
+    sourceCardIds: normalizeSourceCardIds([], targetSet),
+    isOptional: false,
+  }
+}
+
+function splitScheduleLabel(label, targetSet, labelSanitizationDiagnostic, targetCardMap) {
+  const text = compactNativeLabel(label, 220).replace(/^plan:\s*/i, '')
+
+  if (!/[;\u2192>]|\bthen\b|\bif time\b|,\s*\d+\s*m(?:in)?\b/i.test(text)) {
+    return []
+  }
+
+  const parts = text
+    .split(/\s*(?:;|\u2192|>|then|if time[,.:]?|,(?=\s*\d+\s*m(?:in)?\b))\s*/i)
+    .map((part) => compactNativeLabel(part, 120))
+    .filter(Boolean)
+
+  if (parts.length < 2) {
+    return []
+  }
+
+  return parts
+    .slice(0, 4)
+    .map((part, index) =>
+      parseDelimitedSchedulePart(part, targetSet, labelSanitizationDiagnostic, targetCardMap) ?? {
+        startLabel: '',
+        endLabel: '',
+        durationMinutes: null,
+        durationLabel: index === 0
+          ? (text.match(/\((\d+)\s*m(?:in)?\)/i)?.[1] ? `${text.match(/\((\d+)\s*m(?:in)?\)/i)[1]} min` : 'first')
+          : 'remaining time',
+        label: compactNativeLabel(part.replace(/\((\d+)\s*m(?:in)?\)/i, '').trim(), 95),
+        sourceCardIds: normalizeSourceCardIds([], targetSet),
+        isOptional: false,
+      })
+    .filter((subBlock) => subBlock.label && !getGenericAiLabelMatch(subBlock.label))
+}
+
 function normalizeScheduleBlockPlans({
   insight,
   card,
@@ -1100,23 +1389,57 @@ function normalizeScheduleBlockPlans({
   targetCards,
   targetSet,
   genericLabelsRemoved,
+  labelSanitizationDiagnostic,
+  targetCardMap,
+  schedulePlanDiagnostics,
 }) {
   const blocks = getScheduleBlocksForCard(card, targetCards)
   const validBlockIds = new Set(blocks.map((block) => String(block.id)))
-  const rawPlans = Array.isArray(insight?.scheduleBlockPlans) ? insight.scheduleBlockPlans : []
+  const topLevelPlannedSubBlocks = Array.isArray(insight?.plannedSubBlocks) ? insight.plannedSubBlocks : []
+  const rawScheduleBlockPlans = Array.isArray(insight?.scheduleBlockPlans) ? insight.scheduleBlockPlans : []
+  const rawPlans = rawScheduleBlockPlans.length
+    ? rawScheduleBlockPlans
+    : topLevelPlannedSubBlocks.length && blocks.length
+      ? [{
+          parentBlockId: String(blocks[0]?.id ?? ''),
+          label: '',
+          plannedSubBlocks: topLevelPlannedSubBlocks,
+          sourceCardIds: [],
+        }]
+      : []
   const plans = rawPlans
     .slice(0, 4)
     .map((plan, index) => {
       const fallbackBlock = blocks[index] ?? blocks[0] ?? {}
-      const parentBlockId = String(plan?.parentBlockId ?? fallbackBlock.id ?? '').trim()
-      const label = compactNativeLabel(plan?.label, 95)
+      const requestedParentBlockId = String(plan?.parentBlockId ?? fallbackBlock.id ?? '').trim()
+      const parentBlockId = validBlockIds.has(requestedParentBlockId)
+        ? requestedParentBlockId
+        : String(fallbackBlock.id ?? '').trim()
+      const sourceCardIds = normalizeSourceCardIds(plan?.sourceCardIds, targetSet)
+      const label = sanitizePlanLabel({
+        label: plan?.label,
+        sourceCardIds,
+        targetCardMap,
+        diagnostic: labelSanitizationDiagnostic,
+      }).label
       const genericMatch = getGenericAiLabelMatch(label)
       const parentBlock = blocks.find((block) => String(block.id) === parentBlockId) ?? fallbackBlock
+      const rawSubBlocks = [
+        ...(Array.isArray(plan?.plannedSubBlocks) ? plan.plannedSubBlocks : []),
+        ...(Array.isArray(plan?.subBlocks) ? plan.subBlocks : []),
+        ...(Array.isArray(plan?.suggestedSubBlocks) ? plan.suggestedSubBlocks : []),
+        ...topLevelPlannedSubBlocks.filter((subBlock) =>
+          String(subBlock?.parentBlockId ?? '').trim() === parentBlockId,
+        ),
+      ]
       let subBlocks = normalizeScheduleSubBlocks(
-        plan?.subBlocks ?? plan?.suggestedSubBlocks,
+        rawSubBlocks,
         parentBlock,
         targetSet,
         genericLabelsRemoved,
+        labelSanitizationDiagnostic,
+        targetCardMap,
+        schedulePlanDiagnostics,
       )
 
       if (genericMatch) {
@@ -1124,7 +1447,20 @@ function normalizeScheduleBlockPlans({
       }
 
       if (!subBlocks.length && label && !genericMatch) {
-        subBlocks = splitArrowScheduleLabel(label, targetSet)
+        subBlocks = splitScheduleLabel(label, targetSet, labelSanitizationDiagnostic, targetCardMap)
+      }
+
+      if (!subBlocks.length && !genericMatch) {
+        const fallbackScheduleText = [
+          plan?.label,
+          insight?.nativeText,
+          insight?.insight,
+          insight?.suggestedMove,
+        ].find((value) => splitScheduleLabel(value, targetSet, labelSanitizationDiagnostic, targetCardMap).length)
+
+        if (fallbackScheduleText) {
+          subBlocks = splitScheduleLabel(fallbackScheduleText, targetSet, labelSanitizationDiagnostic, targetCardMap)
+        }
       }
 
       if ((!label && !subBlocks.length) || (validBlockIds.size && !validBlockIds.has(parentBlockId))) {
@@ -1135,7 +1471,7 @@ function normalizeScheduleBlockPlans({
         parentBlockId,
         label: genericMatch && subBlocks.length ? subBlocks.map((subBlock) => subBlock.label).join(' -> ') : label,
         subBlocks,
-        sourceCardIds: normalizeSourceCardIds(plan?.sourceCardIds, targetSet),
+        sourceCardIds,
       }
     })
     .filter(Boolean)
@@ -1151,7 +1487,7 @@ function normalizeScheduleBlockPlans({
     return [{
       parentBlockId: String(blocks[0].id),
       label: nativeText,
-      subBlocks: splitArrowScheduleLabel(nativeText, targetSet),
+      subBlocks: splitScheduleLabel(nativeText, targetSet, labelSanitizationDiagnostic, targetCardMap),
       sourceCardIds: [],
     }]
   }
@@ -1160,12 +1496,14 @@ function normalizeScheduleBlockPlans({
 }
 
 function normalizeLookAheadDayPlans({ insight, card, nativeSlot, nativeText, targetSet, genericLabelsRemoved }) {
-  const validDates = new Set(getLookAheadDatesForCard(card))
+  const validDateList = getLookAheadDatesForCard(card)
+  const validDates = new Set(validDateList)
   const rawPlans = Array.isArray(insight?.lookAheadDayPlans) ? insight.lookAheadDayPlans : []
   const plans = rawPlans
     .slice(0, 8)
-    .map((plan) => {
-      const date = String(plan?.date ?? '').trim()
+    .map((plan, index) => {
+      const requestedDate = String(plan?.date ?? '').trim()
+      const date = validDates.has(requestedDate) ? requestedDate : validDateList[index] ?? requestedDate
       const label = compactNativeLabel(plan?.label, 95)
       const genericMatch = getGenericAiLabelMatch(label)
       const repeatsTodayPlan = /\b(today|tonight|this evening|use tonight)\b/i.test(`${date} ${label}`)
@@ -1224,6 +1562,9 @@ function normalizeAIEnhancements({
   targetCards,
   targetSet,
   genericLabelsRemoved,
+  labelSanitizationDiagnostic,
+  targetCardMap,
+  schedulePlanDiagnostics,
 }) {
   const explicitNativeText = compactNativeLabel(insight?.nativeText, 120)
   const slot = normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, card)
@@ -1255,6 +1596,9 @@ function normalizeAIEnhancements({
     targetCards,
     targetSet,
     genericLabelsRemoved,
+    labelSanitizationDiagnostic,
+    targetCardMap,
+    schedulePlanDiagnostics,
   })
   const lookAheadDayPlans = normalizeLookAheadDayPlans({
     insight,
@@ -1309,6 +1653,149 @@ function hasUsefulAIEnhancement(enhancements) {
   )
 }
 
+function createEmptyTodayScheduleCoverage() {
+  return {
+    cardInsight: false,
+    nativeEnhancement: false,
+    schedulePlan: false,
+    plannedBlocks: false,
+    assistant: false,
+  }
+}
+
+function hasAnyTodayScheduleCoverage(coverage = {}) {
+  return Object.values({
+    ...createEmptyTodayScheduleCoverage(),
+    ...coverage,
+  }).some(Boolean)
+}
+
+function getMandatoryTargetEntries({ mandatoryTargetIds = [], mandatoryTargets = [], targetCardMap = new Map() } = {}) {
+  const entriesById = new Map()
+
+  for (const target of Array.isArray(mandatoryTargets) ? mandatoryTargets : []) {
+    const id = String(target?.id ?? target?.cardId ?? '').trim()
+
+    if (!id) {
+      continue
+    }
+
+    entriesById.set(id, {
+      id,
+      type: String(target?.type ?? '').trim() || getCardType(targetCardMap.get(id)),
+    })
+  }
+
+  for (const idValue of Array.isArray(mandatoryTargetIds) ? mandatoryTargetIds : []) {
+    const id = String(idValue ?? '').trim()
+
+    if (!id || entriesById.has(id)) {
+      continue
+    }
+
+    entriesById.set(id, {
+      id,
+      type: getCardType(targetCardMap.get(id)),
+    })
+  }
+
+  return [...entriesById.values()]
+}
+
+function getTodayScheduleCoverage({
+  todayScheduleTargetIds = new Set(),
+  cardInsights = [],
+  rawCardInsightTargetSet = new Set(),
+  topLevelNativeEnhancementTargetSet = new Set(),
+} = {}) {
+  const coverage = createEmptyTodayScheduleCoverage()
+
+  if (!todayScheduleTargetIds.size) {
+    return coverage
+  }
+
+  for (const insight of cardInsights) {
+    const targetCardId = String(insight?.targetCardId ?? insight?.cardId ?? '').trim()
+
+    if (!todayScheduleTargetIds.has(targetCardId)) {
+      continue
+    }
+
+    const enhancements = insight.aiEnhancements ?? {}
+    const schedulePlans = Array.isArray(enhancements.scheduleBlockPlans)
+      ? enhancements.scheduleBlockPlans
+      : []
+    const hasNativeEnhancement = Boolean(
+      topLevelNativeEnhancementTargetSet.has(targetCardId) ||
+        enhancements.subtitleAddOn ||
+        enhancements.nativeNextAction ||
+        enhancements.nativeTimingHint ||
+        enhancements.nativeCleanupHint ||
+        enhancements.eventFitLabel ||
+        enhancements.weatherImpactLabel ||
+        enhancements.whoopPlanningLabel ||
+        enhancements.fallbackSuggestion ||
+        schedulePlans.length,
+    )
+
+    coverage.cardInsight ||= rawCardInsightTargetSet.has(targetCardId)
+    coverage.nativeEnhancement ||= hasNativeEnhancement
+    coverage.schedulePlan ||= schedulePlans.length > 0
+    coverage.plannedBlocks ||= schedulePlans.some((plan) =>
+      Array.isArray(plan?.subBlocks) && plan.subBlocks.length > 0,
+    )
+    coverage.assistant ||= Boolean(
+      enhancements.subtitleAddOn ||
+        enhancements.fallbackSuggestion ||
+        insight.suggestedMove ||
+        insight.cleanupSuggestion,
+    )
+  }
+
+  return coverage
+}
+
+function getLookAheadCoverage({ lookAheadTargetIds = new Set(), cardInsights = [] } = {}) {
+  const coverage = {
+    cardInsight: false,
+    nativeEnhancement: false,
+    lookAheadPlan: false,
+  }
+
+  if (!lookAheadTargetIds.size) {
+    return coverage
+  }
+
+  for (const insight of cardInsights) {
+    const targetCardId = String(insight?.targetCardId ?? insight?.cardId ?? '').trim()
+
+    if (!lookAheadTargetIds.has(targetCardId)) {
+      continue
+    }
+
+    const enhancements = insight.aiEnhancements ?? {}
+    const lookAheadPlans = Array.isArray(enhancements.lookAheadDayPlans)
+      ? enhancements.lookAheadDayPlans
+      : []
+
+    coverage.cardInsight = true
+    coverage.nativeEnhancement ||= Boolean(
+      enhancements.subtitleAddOn ||
+        enhancements.nativeNextAction ||
+        enhancements.nativeTimingHint ||
+        enhancements.nativeCleanupHint ||
+        enhancements.eventFitLabel ||
+        enhancements.weatherImpactLabel ||
+        enhancements.whoopPlanningLabel ||
+        enhancements.fallbackSuggestion ||
+        lookAheadPlans.length,
+    )
+    coverage.lookAheadPlan ||= lookAheadPlans.length > 0
+  }
+
+  return coverage
+}
+
 function normalizeVisibleFactText(value) {
   return String(value ?? '')
     .toLowerCase()
@@ -1347,7 +1834,7 @@ function isMostlyRestatingVisibleCardFact(text, card) {
   return visibleFacts.some((fact) => fact === normalizedText || fact.includes(normalizedText))
 }
 
-export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], targetCards = [], mandatoryTargetIds = [], maxInlineInsights = AI_INSIGHT_INLINE_NORMAL_LIMIT } = {}) {
+export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], targetCards = [], mandatoryTargetIds = [], mandatoryTargets = [], maxInlineInsights = AI_INSIGHT_INLINE_NORMAL_LIMIT } = {}) {
   const output = isPlainObject(rawOutput) ? rawOutput : {}
   const targetSet = new Set(targetCardIds.map(String))
   const targetCardMap = new Map(
@@ -1355,7 +1842,12 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
       .map((card) => [String(card?.id ?? ''), card])
       .filter(([id]) => id),
   )
-  const mandatorySet = new Set(mandatoryTargetIds.map(String).filter(Boolean))
+  const mandatoryEntries = getMandatoryTargetEntries({
+    mandatoryTargetIds,
+    mandatoryTargets,
+    targetCardMap,
+  })
+  const mandatorySet = new Set(mandatoryEntries.map((entry) => entry.id))
   const inlineLimit = Math.min(
     AI_INSIGHT_INLINE_MAX_LIMIT,
     Math.max(1, Number(maxInlineInsights) || AI_INSIGHT_INLINE_NORMAL_LIMIT),
@@ -1365,6 +1857,23 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
   const duplicateTextKeys = new Set()
   const duplicateInsightsDropped = []
   const genericLabelsRemoved = []
+  const labelSanitizationDiagnostic = createLabelSanitizationDiagnostic()
+  const schedulePlanDiagnostics = {
+    overfilledBlocksDetected: [],
+  }
+  const topLevelNativeInsights = normalizeTopLevelNativeEnhancements(
+    output.nativeEnhancements,
+    targetSet,
+    labelSanitizationDiagnostic,
+    targetCardMap,
+  )
+  const topLevelNativeEnhancementTargetSet = new Set(topLevelNativeInsights.map((insight) => insight.cardId))
+  const rawCardInsights = Array.isArray(output.cardInsights) ? output.cardInsights : []
+  const rawCardInsightTargetSet = new Set(
+    rawCardInsights
+      .map((insight) => String(insight?.cardId ?? insight?.targetCardId ?? '').trim())
+      .filter(Boolean),
+  )
   const dailyBriefBody = compactText(output.dailyBrief?.body ?? output.dailyBrief?.text, 420)
   const dailyBriefBullets = Array.isArray(output.dailyBrief?.bullets)
     ? output.dailyBrief.bullets.map((bullet) => compactText(bullet, 160)).filter(Boolean).slice(0, 3)
@@ -1383,7 +1892,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
         priority: output.dailyBrief?.priority === 'high' ? 'high' : 'normal',
       }
     : null
-  const cardInsights = (Array.isArray(output.cardInsights) ? output.cardInsights : [])
+  const cardInsights = [...topLevelNativeInsights, ...rawCardInsights]
     .slice(0, 12)
     .map((insight, index) => {
       const targetCardId = String(insight?.cardId ?? insight?.targetCardId ?? '').trim()
@@ -1424,6 +1933,9 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
         targetCards,
         targetSet,
         genericLabelsRemoved,
+        labelSanitizationDiagnostic,
+        targetCardMap,
+        schedulePlanDiagnostics,
       })
 
       if (!hasUsefulAIEnhancement(aiEnhancements)) {
@@ -1508,18 +2020,63 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     .filter(Boolean)
     .slice(0, AI_INSIGHT_CARD_LIMIT)
   const insightTargetSet = new Set(cardInsights.map((insight) => insight.targetCardId))
-  const missingMandatoryTargetIds = [...mandatorySet].filter((id) => !insightTargetSet.has(id))
+  const todayScheduleTargetIds = new Set(
+    mandatoryEntries
+      .filter((entry) => entry.type === 'today_schedule' || getCardType(targetCardMap.get(entry.id)) === 'today_schedule')
+      .map((entry) => entry.id),
+  )
+  const lookAheadTargetIds = new Set(
+    mandatoryEntries
+      .filter((entry) => entry.type === 'lookahead_schedule' || getCardType(targetCardMap.get(entry.id)) === 'lookahead_schedule')
+      .map((entry) => entry.id),
+  )
+  const todayScheduleCoverage = getTodayScheduleCoverage({
+    todayScheduleTargetIds,
+    cardInsights,
+    rawCardInsightTargetSet,
+    topLevelNativeEnhancementTargetSet,
+  })
+  const lookAheadCoverage = getLookAheadCoverage({
+    lookAheadTargetIds,
+    cardInsights,
+  })
+  const todayScheduleRequired = todayScheduleTargetIds.size > 0
+  const todayScheduleHasUsableBlocks = [...todayScheduleTargetIds].some((id) =>
+    getScheduleBlocksForCard(targetCardMap.get(id), targetCards).length > 0,
+  )
+  const todayScheduleNeedsPlannedBlocks = todayScheduleRequired && todayScheduleHasUsableBlocks
+  const lookAheadRequired = lookAheadTargetIds.size > 0
+  const todayScheduleCovered = !todayScheduleRequired || hasAnyTodayScheduleCoverage(todayScheduleCoverage)
+  const todaySchedulePlanned = !todayScheduleNeedsPlannedBlocks || Boolean(todayScheduleCoverage.plannedBlocks)
+  const lookAheadCovered = !lookAheadRequired || Boolean(lookAheadCoverage.lookAheadPlan)
+  const missingPreferredTargetIds = [...mandatorySet].filter((id) =>
+    !todayScheduleTargetIds.has(id) && !lookAheadTargetIds.has(id) && !insightTargetSet.has(id),
+  )
+  const missingMandatoryTargetIds = [
+    ...(todayScheduleRequired && (!todayScheduleCovered || !todaySchedulePlanned)
+      ? [...todayScheduleTargetIds]
+      : []),
+    ...(lookAheadRequired && !lookAheadCovered ? [...lookAheadTargetIds] : []),
+  ]
   const outputIncompleteReasons = [
     !cardInsights.length ? 'no valid inline cardInsights' : '',
-    ...missingMandatoryTargetIds.map((id) => `missing mandatory insight for ${id}`),
+    todayScheduleRequired && !todayScheduleCovered
+      ? `missing Today Schedule AI guidance for ${[...todayScheduleTargetIds].join(', ')}`
+      : '',
+    todayScheduleNeedsPlannedBlocks && !todayScheduleCoverage.plannedBlocks
+      ? `missing Today Schedule planned sub-blocks for ${[...todayScheduleTargetIds].join(', ')}`
+      : '',
+    lookAheadRequired && !lookAheadCoverage.lookAheadPlan
+      ? `missing Look Ahead AI week plan for ${[...lookAheadTargetIds].join(', ')}`
+      : '',
   ].filter(Boolean)
   const isValid = outputIncompleteReasons.length === 0
 
-  for (const id of missingMandatoryTargetIds) {
-    invalidOutputs.push({ type: 'output', reason: `preferred target did not receive useful insight: ${id}` })
-  }
-
   if (!isValid) {
+    for (const id of missingMandatoryTargetIds) {
+      invalidOutputs.push({ type: 'output', reason: `required target did not receive useful guidance: ${id}` })
+    }
+
     for (const reason of outputIncompleteReasons) {
       invalidOutputs.push({ type: 'output', reason })
     }
@@ -1532,10 +2089,23 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     isValid,
     outputIncompleteReasons,
     missingMandatoryTargetIds,
+    missingPreferredTargetIds,
+    todayScheduleRequired,
+    todayScheduleCoverage,
+    lookAheadRequired,
+    lookAheadCoverage,
     invalidOutputsDropped: invalidOutputs.length,
     invalidOutputReasons: invalidOutputs.slice(0, 10),
     duplicateInsightsDropped: duplicateInsightsDropped.length,
     genericLabelsRemoved: [...new Set(genericLabelsRemoved)].slice(0, 12),
+    labelSanitization: {
+      malformedPlanLabelsDetected: labelSanitizationDiagnostic.malformedPlanLabelsDetected.slice(0, 12),
+      malformedPlanLabelsRepaired: labelSanitizationDiagnostic.malformedPlanLabelsRepaired.slice(0, 12),
+      malformedPlanLabelsRejected: labelSanitizationDiagnostic.malformedPlanLabelsRejected.slice(0, 12),
+    },
+    schedulePlanDiagnostics: {
+      overfilledBlocksDetected: schedulePlanDiagnostics.overfilledBlocksDetected.slice(0, 12),
+    },
   }
 }
 

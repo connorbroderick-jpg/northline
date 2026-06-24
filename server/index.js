@@ -627,6 +627,10 @@ app.post('/api/ai/notification-insights', async (request, response) => {
         error instanceof Error
           ? sanitizeDiagnosticErrorMessage(error.message)
           : 'Unable to generate notification AI insights',
+      diagnostic:
+        error && typeof error === 'object' && error.diagnostic && typeof error.diagnostic === 'object'
+          ? error.diagnostic
+          : undefined,
     })
   }
 })

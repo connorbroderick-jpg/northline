@@ -117,15 +117,21 @@ export async function fetchNotificationInsights(context) {
 
   if (!response.ok) {
     let errorMessage = `Notification insight request failed with ${response.status}`
+    let errorDiagnostic = null
 
     try {
       const errorBody = await response.json()
       errorMessage = errorBody.error || errorMessage
+      errorDiagnostic = errorBody.diagnostic && typeof errorBody.diagnostic === 'object'
+        ? errorBody.diagnostic
+        : null
     } catch {
       // Keep the status-based message if the backend did not return JSON.
     }
 
-    throw new Error(errorMessage)
+    const error = new Error(errorMessage)
+    error.diagnostic = errorDiagnostic
+    throw error
   }
 
   return response.json()
