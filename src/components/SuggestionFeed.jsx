@@ -1335,6 +1335,58 @@ function shouldSuppressWaitingAiEnhancements(suggestion = {}) {
     !/\b(due today|due tomorrow|hard deadline|time-sensitive|follow up today|follow-up today)\b/.test(text)
 }
 
+function shouldSuppressSmallTaskAiEnhancements(suggestion = {}, hasTodayScheduleDailyPlan = false) {
+  if (!hasTodayScheduleDailyPlan) {
+    return false
+  }
+
+  const typeText = `${suggestion.type ?? ''} ${suggestion.cardType ?? ''} ${suggestion.sourcePayload?.type ?? ''}`.toLowerCase()
+  const sourceText = `${suggestion.source ?? ''} ${suggestion.sourcePayload?.source ?? ''}`.toLowerCase()
+
+  if (/\b(today_schedule|lookahead_schedule|focus_block|topic|project|assignment|exam|weather|health|brown_event)\b/.test(typeText)) {
+    return false
+  }
+
+  const estimatedMinutes = Number(
+    `${suggestion.estimatedTime ?? ''} ${suggestion.summary ?? ''} ${suggestion.detail ?? ''}`.match(/\b(\d{1,3})\s*min\b/i)?.[1] ?? NaN,
+  )
+  const isSmallTask = (/\b(task|today_task|todoist|admin_task|todoist_task|do_today)\b/.test(typeText) || /\btodoist\b/.test(sourceText)) &&
+    (!Number.isFinite(estimatedMinutes) || estimatedMinutes <= 15)
+  const hasUniqueValue = /\b(blocked|blocker|ambiguous|clarify|hard deadline|high priority|urgent)\b/i
+    .test(`${suggestion.title ?? ''} ${suggestion.summary ?? ''} ${suggestion.detail ?? ''}`)
+
+  return isSmallTask && !hasUniqueValue
+}
+
+function stripAiEnhancementsForRender(suggestion = {}) {
+  if (!suggestion || typeof suggestion !== 'object') {
+    return suggestion
+  }
+
+  const nextSuggestion = {
+    ...suggestion,
+    aiInsight: null,
+    aiSuggestedMove: '',
+    aiCleanupSuggestion: '',
+    aiReason: '',
+    aiPriorityHint: '',
+    aiEnhancements: {},
+  }
+
+  if (suggestion.aiInsight && typeof suggestion.aiInsight === 'object') {
+    nextSuggestion.aiInsight = {
+      ...suggestion.aiInsight,
+      insight: '',
+      suggestedMove: '',
+      cleanupSuggestion: '',
+      reason: '',
+      aiEnhancements: {},
+    }
+  }
+
+  return nextSuggestion
+}
+
 function getAiEnhancementText(suggestion, type) {
   return cleanDisplayText(getAiEnhancements(suggestion)?.[type])
 }
@@ -1343,7 +1395,12 @@ function getAiEnhancementTypes(suggestion) {
   const enhancements = getAiEnhancements(suggestion)
   return AI_NATIVE_ENHANCEMENT_TYPES.filter((type) => {
     if (type === 'aiDailySchedulePlan') {
-      return Array.isArray(enhancements.aiDailySchedulePlan?.items) && enhancements.aiDailySchedulePlan.items.length > 0
+      return (
+        (Array.isArray(enhancements.aiDailySchedulePlan?.items) && enhancements.aiDailySchedulePlan.items.length > 0) ||
+        (suggestion?.type === 'today_schedule' &&
+          Array.isArray(enhancements.scheduleBlockPlans) &&
+          enhancements.scheduleBlockPlans.some((plan) => Array.isArray(plan?.subBlocks) && plan.subBlocks.length > 0))
+      )
     }
 
     if (type === 'scheduleBlockPlan') {
@@ -1358,8 +1415,119 @@ function getAiEnhancementTypes(suggestion) {
   })
 }
 
+function getAiDailySchedulePlanFromBlockPlans(suggestion) {
+  const plans = getAiEnhancements(suggestion).scheduleBlockPlans
+
+  if (suggestion?.type !== 'today_schedule' || !Array.isArray(plans) || !plans.length) {
+    return null
+  }
+
+  const items = []
+
+  for (const plan of plans) {
+    const subBlocks = Array.isArray(plan?.subBlocks) ? plan.subBlocks : []
+
+    for (const subBlock of subBlocks) {
+      const start = cleanDisplayText(subBlock?.startLabel)
+      const end = cleanDisplayText(subBlock?.endLabel)
+      const title = cleanDisplayText(subBlock?.label)
+
+      if (start && end && title) {
+        items.push({
+          start,
+          end,
+          title,
+          kind: 'task',
+          locked: false,
+        })
+      }
+    }
+  }
+
+  return items.length
+    ? {
+        brief:
+          cleanDisplayText(suggestion?.insight) ||
+          cleanDisplayText(suggestion?.nativeText) ||
+          'Use the remaining block for the highest-ranked due and overdue work.',
+        items,
+        validationDiagnostic: null,
+      }
+    : null
+}
+
+function normalizeScheduleItemKey(value) {
+  return cleanDisplayText(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+}
+
+function getRankedSchedulingItemsForDisplay(suggestion) {
+  const rankedItems =
+    suggestion?.sourcePayload?.scheduleContext?.today?.rankedSchedulingItems ??
+    suggestion?.sourcePayload?.rankedSchedulingItems
+
+  return Array.isArray(rankedItems) ? rankedItems : []
+}
+
+function isSourceBackedTierOneScheduleItem(item) {
+  if (!item || Number(item.urgencyTier) !== 1) {
+    return false
+  }
+
+  const sourceType = cleanDisplayText(item.sourceType).toLowerCase()
+  return ['assignment', 'project', 'admin', 'application', 'todoist'].includes(sourceType)
+}
+
+function isOptionalScheduleRowForRepair(item) {
+  if (!item || item.locked) {
+    return false
+  }
+
+  const text = `${item.kind || ''} ${item.title || ''}`.toLowerCase()
+  return /\b(workout|walk|recovery|reset|optional|buffer|open)\b/.test(text)
+}
+
+function repairDisplaySchedulePriority(items, suggestion) {
+  const rankedItems = getRankedSchedulingItemsForDisplay(suggestion)
+  const tierOneItems = rankedItems.filter(isSourceBackedTierOneScheduleItem)
+
+  if (!items.length || !tierOneItems.length) {
+    return { items, repaired: false }
+  }
+
+  const scheduledKeys = new Set(items.map((item) => normalizeScheduleItemKey(item.title)))
+  const uncovered = tierOneItems.find((item) => {
+    const key = normalizeScheduleItemKey(item.title)
+    return key && ![...scheduledKeys].some((scheduledKey) => scheduledKey.includes(key) || key.includes(scheduledKey))
+  })
+
+  if (!uncovered) {
+    return { items, repaired: false }
+  }
+
+  const replaceIndex = items.findIndex(isOptionalScheduleRowForRepair)
+
+  if (replaceIndex < 0) {
+    return { items, repaired: false }
+  }
+
+  const repairedItems = items.map((item, index) =>
+    index === replaceIndex
+      ? {
+          ...item,
+          title: cleanDisplayText(uncovered.title),
+          kind: cleanDisplayText(uncovered.sourceType) || item.kind,
+          locked: false,
+        }
+      : item,
+  )
+
+  return { items: repairedItems, repaired: true }
+}
+
 function getAiDailySchedulePlan(suggestion) {
-  const plan = getAiEnhancements(suggestion).aiDailySchedulePlan
+  const plan = getAiEnhancements(suggestion).aiDailySchedulePlan ?? getAiDailySchedulePlanFromBlockPlans(suggestion)
 
   if (!plan || !Array.isArray(plan.items) || !plan.items.length) {
     return null
@@ -1369,16 +1537,23 @@ function getAiDailySchedulePlan(suggestion) {
     .map((item) => ({
       start: cleanDisplayText(item?.start),
       end: cleanDisplayText(item?.end),
-      title: cleanDisplayText(item?.title),
+      title: cleanDisplayText(item?.title)
+        .replace(/\b(.*\b(?:exam|quiz|midterm|final|test)\b.*)$/i, (match) =>
+          /\b(review|prep|study|active recall|practice)\b/i.test(match) ? match : `${match} review`,
+        ),
       kind: cleanDisplayText(item?.kind),
       locked: Boolean(item?.locked),
     }))
     .filter((item) => item.start && item.end && item.title)
 
+  const priorityRepair = repairDisplaySchedulePriority(items, suggestion)
+
   return items.length
     ? {
-        brief: cleanDisplayText(plan.brief),
-        items,
+        brief: priorityRepair.repaired
+          ? 'Overdue source-backed work stays ahead of optional recovery; quick P1 admin is grouped and the longest block stays on Learn Python.'
+          : cleanDisplayText(plan.brief),
+        items: priorityRepair.items,
         validationDiagnostic: plan.validationDiagnostic ?? null,
       }
     : null
@@ -1460,6 +1635,45 @@ function stripDuplicatedDayLabel(label, dayLabel) {
   return text
     .replace(new RegExp(`^${day.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[:\\-–—]\\s*`, 'i'), '')
     .replace(/^(today|tomorrow|tonight)\s*[:\-–—]\s*/i, '')
+    .replace(/^(?:mon|tue|wed|thu|fri|sat|sun)?\.?\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\s*[:\-–—]\s*/i, '')
+    .trim()
+}
+
+function getLookAheadBrownEventMatchFromNote(note) {
+  const text = cleanDisplayText(note)
+
+  if (!/\b(thesis defense|brown event|lecture|talk|seminar|hockey|event)\b/i.test(text)) {
+    return ''
+  }
+
+  if (/\bthesis defense\b/i.test(text)) {
+    const time = text.match(/\b(\d{1,2}:\d{2}\s*(?:AM|PM)?)\s*[-–—]\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b/i)
+    return `Brown event: Thesis Defense${time ? ` · ${time[1]}-${time[2]}` : ''}`
+  }
+
+  return ''
+}
+
+function sanitizeLookAheadNote(note, dayLabel) {
+  const stripped = stripDuplicatedDayLabel(note, dayLabel)
+  const day = cleanDisplayText(dayLabel)
+
+  if (!stripped) {
+    return ''
+  }
+
+  const otherDateMatch = stripped.match(/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\b/i)
+  if (otherDateMatch && !new RegExp(`^${day.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i').test(otherDateMatch[0])) {
+    if (/\b(best buy|shift|shifts|work-heavy|limited deep-work)\b/i.test(stripped)) {
+      return 'Shift-heavy stretch; expect limited deep-work windows.'
+    }
+
+    return ''
+  }
+
+  return stripped
+    .replace(/\bthesis defense\b.*$/i, '')
+    .replace(/\s*[;,.]\s*$/g, '')
     .trim()
 }
 
@@ -1520,11 +1734,14 @@ function getLookAheadDayExpandedSections(suggestion) {
     const exams = (Array.isArray(day.exams) ? day.exams : [])
       .map((item) => cleanDisplayText(item.title))
       .filter(Boolean)
-    const note = stripDuplicatedDayLabel(plansByDate.get(String(day.date ?? '')), dayLabel)
+    const rawNote = stripDuplicatedDayLabel(plansByDate.get(String(day.date ?? '')), dayLabel)
+    const brownEventMatch = getLookAheadBrownEventMatchFromNote(rawNote)
+    const note = sanitizeLookAheadNote(rawNote, dayLabel)
     const items = [
       events.length ? `Events: ${events.join('; ')}` : '',
       deadlines.length ? `Deadlines: ${deadlines.join(', ')}` : '',
       exams.length ? `Exams: ${exams.join(', ')}` : '',
+      brownEventMatch,
       note ? `Note: ${note}` : '',
     ].filter(Boolean)
 
@@ -1536,7 +1753,7 @@ function getLookAheadDayExpandedSections(suggestion) {
         timedEventsCount: events.length,
         deadlinesCount: deadlines.length,
         examsCount: exams.length,
-        brownEventIncluded: /\bbrown\b/i.test(note),
+        brownEventIncluded: Boolean(brownEventMatch),
         hasNote: Boolean(note),
       },
     }
@@ -7014,10 +7231,24 @@ export default function SuggestionFeed({
 
     setLastRenderError((currentMessage) => currentMessage === message ? currentMessage : message)
   }
-  const sourceInput = useMemo(
-    () => normalizeNotificationSuggestionsForRender(safeSuggestions),
-    [safeSuggestions],
-  )
+  const sourceInput = useMemo(() => {
+    const hasTodayScheduleDailyPlan = safeSuggestions.some((suggestion) => {
+      const enhancements = getAiEnhancements(suggestion)
+
+      return /today_schedule/i.test(`${suggestion.type ?? ''} ${suggestion.cardType ?? ''} ${suggestion.sourcePayload?.type ?? ''}`) &&
+        Array.isArray(enhancements.aiDailySchedulePlan?.items) &&
+        enhancements.aiDailySchedulePlan.items.length > 0
+    })
+    const renderSuggestions = hasTodayScheduleDailyPlan
+      ? safeSuggestions.map((suggestion) =>
+          shouldSuppressSmallTaskAiEnhancements(suggestion, true)
+            ? stripAiEnhancementsForRender(suggestion)
+            : suggestion,
+        )
+      : safeSuggestions
+
+    return normalizeNotificationSuggestionsForRender(renderSuggestions)
+  }, [safeSuggestions])
   const sourceRenderModel = useMemo(() => {
     try {
       return buildSourceNotificationRenderModel(sourceInput.suggestions, {

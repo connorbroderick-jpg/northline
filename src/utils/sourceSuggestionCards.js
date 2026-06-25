@@ -3330,6 +3330,7 @@ function getDaySignalLabels(day) {
     ...day.assignmentsDue.map((assignment) => [assignment.title, assignment.timing].filter(Boolean).join(' · ')),
     ...day.adminDeadlines.map((deadline) => `${deadline.title} due`),
     ...day.projectDeadlines.map((project) => `${project.title} deadline`),
+    ...(day.applications ?? []).map((application) => `${application.title} deadline`),
     ...(day.todoistTasks ?? []).map((task) => `${task.title} due`),
   ].filter(Boolean)
 }
@@ -3343,7 +3344,8 @@ function getLookaheadTemplateDays(scheduleContext) {
     assignmentsDue: (today.deadlines ?? []).filter((item) => item.type === 'assignment'),
     exams: today.exams ?? [],
     adminDeadlines: (today.deadlines ?? []).filter((item) => item.type === 'admin'),
-    projectDeadlines: [],
+    projectDeadlines: today.projectDeadlines ?? [],
+    applications: today.applications ?? [],
     todoistTasks: today.todoistDueToday ?? today.todoistActionableToday ?? [],
   }
 
@@ -3705,8 +3707,10 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   const alsoTodayLines = withOverflow([
     ...todaySchedule.exams.map((exam) => cleanText(exam.title, 80)),
     ...todaySchedule.deadlines.map((deadline) => `${cleanText(deadline.title, 80)} ${deadline.timing}`),
+    ...(todaySchedule.projectDeadlines ?? []).map((project) => `${cleanText(project.title, 80)} ${project.timing}`),
+    ...(todaySchedule.applications ?? []).map((application) => `${cleanText(application.title, 80)} ${application.timing}`),
     ...(todaySchedule.todoistDueToday ?? []).map((task) =>
-      `${cleanText(task.title, 80)} ${task.timing === 'today' ? 'due today' : task.timing}`,
+      `${cleanText(task.title, 80)} ${task.priority ? `P${task.priority}` : task.timing}`,
     ),
     workoutLoggedToday ? 'Workout logged' : '',
     ...relevantMealWindows.map((meal) => `${meal.label}: ${meal.localRange}`),
@@ -3791,6 +3795,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
         },
         workoutTrustDiagnostic,
         scheduleContextDebug: scheduleContext.debug,
+        rankedSchedulingItems: todaySchedule.rankedSchedulingItems ?? [],
         calendarRuntimeDiagnostic,
         calendarEventDisplayDiagnostic,
         scheduleBlockDiagnostic,

@@ -553,6 +553,26 @@ function getTodayScheduleSummary(cards) {
       isBeforeSleepCutoff: block.isBeforeSleepCutoff !== false,
       overlapsMeal: Boolean(block.overlapsMeal),
     })).filter((block) => block.id || block.localRange),
+    rankedSchedulingItems: (Array.isArray(today.rankedSchedulingItems)
+      ? today.rankedSchedulingItems
+      : Array.isArray(card.sourcePayload?.rankedSchedulingItems)
+        ? card.sourcePayload.rankedSchedulingItems
+        : []
+    ).slice(0, 16).map((item) => ({
+      id: String(item.id ?? ''),
+      title: compactPlanningText(item.title, 90),
+      sourceType: compactPlanningText(item.sourceType, 30),
+      urgencyTier: Number.isFinite(Number(item.urgencyTier)) ? Number(item.urgencyTier) : null,
+      dueDate: item.dueDate ?? null,
+      daysUntilDue: item.daysUntilDue ?? null,
+      overdueDays: item.overdueDays ?? null,
+      estimateMinutes: item.estimateMinutes ?? null,
+      todoistDurationLabel: item.todoistDurationLabel ?? null,
+      urgentTodoist: Boolean(item.urgentTodoist),
+      priority: item.priority ?? null,
+      scheduledMinutes: Number.isFinite(Number(item.scheduledMinutes)) ? Number(item.scheduledMinutes) : 0,
+      reason: compactPlanningText(item.reason, 180),
+    })),
     events: Array.isArray(today.fixedEvents)
       ? today.fixedEvents.slice(0, 4).map((event) => ({
           title: compactPlanningText(event.title, 80),
@@ -730,6 +750,29 @@ function shouldAllowWaitingAiEnhancement(card = {}) {
     /\b(due today|due tomorrow|hard deadline|time-sensitive|follow up today|follow-up today)\b/i.test(searchText)
 }
 
+function shouldSkipSmallTaskAiEnhancement(card = {}, hasTodaySchedulePlan = false) {
+  if (!hasTodaySchedulePlan || !card) {
+    return false
+  }
+
+  const type = getCardType(card)
+  const searchText = getCardSearchText(card)
+  const estimatedMinutes = parseDurationMinutesFromLabel(`${card.estimatedTime ?? ''} ${card.summary ?? ''} ${card.detail ?? ''}`)
+  const priority = Number(card.priority ?? card.urgency ?? card.sourcePayload?.priority)
+  const explicitTypeText = `${type} ${card.cardType ?? ''} ${card.type ?? ''} ${card.sourcePayload?.type ?? ''}`
+  const isProtectedNonTaskCard = /\b(today_schedule|lookahead_schedule|focus_block|topic|project|assignment|exam|weather|health|brown_event)\b/i.test(explicitTypeText)
+  const isTaskLikeCard = !isProtectedNonTaskCard && (
+    /\b(task|today_task|todoist|admin_task|todoist_task|do_today)\b/i.test(explicitTypeText) ||
+    /\btodoist\b/i.test(String(card.source ?? card.sourcePayload?.source ?? ''))
+  )
+  const isSmallTask = isTaskLikeCard &&
+    (estimatedMinutes === null || estimatedMinutes <= 15)
+  const hasUniqueValue = Number.isFinite(priority) && priority >= 4 ||
+    /\b(blocked|blocker|ambiguous|clarify|hard deadline|high priority|urgent)\b/i.test(searchText)
+
+  return isSmallTask && !hasUniqueValue
+}
+
 function getStaleWaitingItems(waitingSummary) {
   return (waitingSummary?.items ?? [])
     .filter((item) => Number(item.waitingAgeDays) >= 14)
@@ -833,7 +876,7 @@ export function buildAIInsightInput({
           id: todaySchedule.id,
           title: todaySchedule.title,
           type: 'today_schedule',
-          requirement: 'Include aiDailySchedulePlan with a brief and one chronological list. Preserve every factual calendar event unchanged and place meals/tasks around those locked events.',
+          requirement: 'Include aiDailySchedulePlan with a brief and one chronological list. Preserve every factual calendar event unchanged, place 30-minute meals in meal windows, and schedule from rankedSchedulingItems by urgency tier and estimate before optional work.',
         }
       : null,
     lookAhead
@@ -911,8 +954,28 @@ export function buildAIInsightInput({
         'Today Schedule daily plan if present and useful',
         'Look Ahead future day rows if upcoming events, deadlines, Brown events, or shifts change planning',
         'one highest-value overdue project/assignment/topic/exam',
+        'optional second project/topic only if it directly supports Today Schedule',
         'Waiting only if there is a specific concrete action for the actual waiting item or multiple stale waiting items require cleanup',
         'one pattern/cleanup standalone card only if no deterministic card owns it',
+      ],
+    },
+    schedulingPriorityModel: {
+      tiers: [
+        'Tier 0 locked: calendar events, shifts, timed exams/events, appointments; preserve exact source time/title.',
+        'Tier 1 must schedule: overdue/due-today assignments/projects/admin/applications, Todoist P1, imminent low-readiness exam review, hard due dates within 24h.',
+        'Tier 2 should schedule soon: due next 2-3 days, Todoist P2, overdue topic reviews, weekly-minimum projects, approaching applications/admin.',
+        'Tier 3 useful if time allows: Todoist P3, later high-priority projects, portfolio/resume, Brown Events, workout/recovery, cleanup.',
+        'Tier 4 extra time only: far-future/low-priority projects, Todoist P4, vague/waiting items without a concrete action.',
+      ],
+      rules: [
+        'Overdue or due-today source-backed work gets meaningful time before far-future projects or optional buffers.',
+        'Use estimateMinutes and scheduledMinutes. <=120 min urgent work should usually be completed in one day if feasible; larger work gets 60-120 min blocks.',
+        'Long work may use multiple blocks with a different 30-60 min task between blocks; avoid excessive context switching.',
+        'Todoist P1 is must-schedule when feasible; P2 comes after source-backed overdue/due-today work; P3/P4 are optional filler only.',
+        'Use Todoist duration labels for sizing: Very Quick 10-15, Quick 15-30, Moderate 30-60, Long 60-180, Very Long 180+.',
+        'Do not schedule an ambiguous exam as a work block. Timed in-person exams appear only as locked calendar events; schedule review/prep only when backed by topics/study tasks.',
+        'Optional buffer appears only after urgent/due work has meaningful coverage.',
+        'Daily brief must explain why the final schedule gives time to the highest-ranked work and what waits.',
       ],
     },
   }
@@ -1328,14 +1391,54 @@ function getMealWindowsForDailyPlan(card = {}) {
 
 function getTodayDueItemTitlesForDailyPlan(card = {}) {
   const today = getScheduleContextForCard(card)?.today ?? {}
+  const rankedItems = Array.isArray(today.rankedSchedulingItems) ? today.rankedSchedulingItems : []
+  const rankedDueTitles = rankedItems
+    .filter((item) =>
+      Number(item?.urgencyTier) <= 1 &&
+        !['calendar', 'exam'].includes(String(item?.sourceType ?? '').toLowerCase()),
+    )
+    .map((item) => compactText(item?.title, 80))
+    .filter(Boolean)
+
+  if (rankedDueTitles.length) {
+    return rankedDueTitles
+  }
 
   return [
     ...(Array.isArray(today.deadlines) ? today.deadlines : []),
-    ...(Array.isArray(today.exams) ? today.exams : []),
     ...(Array.isArray(today.todoistDueToday) ? today.todoistDueToday : []),
   ]
     .map((item) => compactText(item?.title, 80))
     .filter(Boolean)
+}
+
+function getTodayDueItemsForDailyPlan(card = {}) {
+  const today = getScheduleContextForCard(card)?.today ?? {}
+  const rankedItems = Array.isArray(today.rankedSchedulingItems) ? today.rankedSchedulingItems : []
+  const rankedDueItems = rankedItems
+    .filter((item) =>
+      Number(item?.urgencyTier) <= 1 &&
+        !['calendar', 'exam'].includes(String(item?.sourceType ?? '').toLowerCase()),
+    )
+    .map((item) => ({
+      title: compactText(item?.title, 80),
+      id: String(item?.id ?? '').trim(),
+    }))
+    .filter((item) => item.title)
+
+  if (rankedDueItems.length) {
+    return rankedDueItems
+  }
+
+  return [
+    ...(Array.isArray(today.deadlines) ? today.deadlines : []),
+    ...(Array.isArray(today.todoistDueToday) ? today.todoistDueToday : []),
+  ]
+    .map((item) => ({
+      title: compactText(item?.title, 80),
+      id: String(item?.id ?? item?.cardId ?? item?.sourceCardId ?? '').trim(),
+    }))
+    .filter((item) => item.title)
 }
 
 function intervalsOverlap(left = {}, right = {}) {
@@ -1353,6 +1456,184 @@ function dailyPlanItemDurationMinutes(item = {}) {
   return item.startMinutes !== null && item.endMinutes !== null && item.endMinutes > item.startMinutes
     ? item.endMinutes - item.startMinutes
     : null
+}
+
+function planTitleMatchesRankedItem(planTitle, rankedTitle) {
+  const planKey = normalizePlanTitleKey(planTitle)
+  const rankedKey = normalizePlanTitleKey(rankedTitle)
+  const rankedTokens = rankedKey.split(' ').filter((token) => token.length >= 4)
+
+  return Boolean(
+    planKey &&
+      rankedKey &&
+      (planKey.includes(rankedKey) ||
+        rankedKey.includes(planKey) ||
+        rankedTokens.some((token) => planKey.includes(token))),
+  )
+}
+
+function getScheduledMinutesForRankedItem(item = {}, planItems = []) {
+  return planItems.reduce((total, planItem) => {
+    if (!planTitleMatchesRankedItem(planItem.title, item.title)) {
+      return total
+    }
+
+    return total + (dailyPlanItemDurationMinutes(planItem) ?? 0)
+  }, 0)
+}
+
+function buildSchedulingDecisionsForDailyPlan(card = {}, planItems = []) {
+  const rankedItems = getScheduleContextForCard(card)?.today?.rankedSchedulingItems ?? []
+
+  return (Array.isArray(rankedItems) ? rankedItems : [])
+    .filter((item) => Number(item?.urgencyTier) >= 1)
+    .slice(0, 16)
+    .map((item) => {
+      const scheduledMinutes = getScheduledMinutesForRankedItem(item, planItems)
+
+      return {
+        title: compactText(item.title, 100),
+        scheduled: scheduledMinutes > 0,
+        scheduledMinutes,
+        reason: compactText(item.reason, 180),
+        skippedReason: scheduledMinutes > 0
+          ? ''
+          : Number(item.urgencyTier) <= 2
+            ? 'No matching Today Schedule row after repair.'
+            : 'Lower-tier item left for extra time only.',
+      }
+    })
+}
+
+function getPriorityViolationsForDailyPlan(card = {}, planItems = []) {
+  const rankedItems = getScheduleContextForCard(card)?.today?.rankedSchedulingItems ?? []
+  const scheduledItems = (Array.isArray(rankedItems) ? rankedItems : []).map((item) => ({
+    ...item,
+    renderedMinutes: getScheduledMinutesForRankedItem(item, planItems),
+  }))
+  const urgentUnderAllocated = scheduledItems.filter((item) =>
+    Number(item.urgencyTier) <= 1 &&
+      !['calendar', 'exam'].includes(String(item.sourceType ?? '').toLowerCase()) &&
+      item.renderedMinutes < Math.min(Number(item.scheduledMinutes) || Number(item.estimateMinutes) || 60, 60),
+  )
+  const overdueUnderAllocated = scheduledItems.filter((item) =>
+    Number(item.overdueDays) > 0 &&
+      !['calendar', 'exam'].includes(String(item.sourceType ?? '').toLowerCase()) &&
+      item.renderedMinutes < Math.min(Number(item.estimateMinutes) || 60, 60),
+  )
+  const violations = []
+  const farFutureScheduled = scheduledItems.find((item) =>
+    Number(item.urgencyTier) >= 4 && item.renderedMinutes > 0,
+  )
+  const overdueItem = overdueUnderAllocated[0]
+
+  if (farFutureScheduled && overdueItem) {
+    violations.push({
+      type: 'far_future_over_overdue',
+      details: `${farFutureScheduled.title} received time while overdue ${overdueItem.title} was under-allocated.`,
+      repaired: false,
+    })
+  }
+
+  const optionalBeforeUrgent = planItems.find((item, index) =>
+    !item.locked &&
+      /\b(optional|buffer|open|free)\b/i.test(item.title) &&
+      urgentUnderAllocated.some((urgentItem) =>
+        !planItems.slice(0, index + 1).some((priorItem) => planTitleMatchesRankedItem(priorItem.title, urgentItem.title)),
+      ),
+  )
+  if (optionalBeforeUrgent) {
+    violations.push({
+      type: 'buffer_before_urgent',
+      details: `${optionalBeforeUrgent.title} appeared before urgent work had meaningful coverage.`,
+      repaired: false,
+    })
+  }
+
+  const nonP1TodoistScheduled = scheduledItems.find((item) =>
+    String(item.sourceType).toLowerCase() === 'todoist' &&
+      Number(item.urgencyTier) > 1 &&
+      item.renderedMinutes > 0 &&
+      urgentUnderAllocated.length,
+  )
+  if (nonP1TodoistScheduled) {
+    violations.push({
+      type: 'nonurgent_todoist_over_deadline',
+      details: `${nonP1TodoistScheduled.title} was scheduled while stronger deadline work was under-allocated.`,
+      repaired: false,
+    })
+  }
+
+  const ignoredEstimate = scheduledItems.find((item) =>
+    Number(item.urgencyTier) <= 2 &&
+      Number(item.estimateMinutes) > 0 &&
+      Number(item.estimateMinutes) <= 120 &&
+      item.renderedMinutes > 0 &&
+      item.renderedMinutes < Math.min(45, Number(item.estimateMinutes)),
+  )
+  if (ignoredEstimate) {
+    violations.push({
+      type: 'estimate_ignored',
+      details: `${ignoredEstimate.title} has a ${ignoredEstimate.estimateMinutes} min estimate but only ${ignoredEstimate.renderedMinutes} min scheduled.`,
+      repaired: false,
+    })
+  }
+
+  const tokenLargeOverdue = scheduledItems.find((item) =>
+    Number(item.overdueDays) > 0 &&
+      Number(item.estimateMinutes) > 120 &&
+      item.renderedMinutes > 0 &&
+      item.renderedMinutes < 60,
+  )
+  if (tokenLargeOverdue) {
+    violations.push({
+      type: 'token_time_for_large_overdue',
+      details: `${tokenLargeOverdue.title} is large and overdue but received only ${tokenLargeOverdue.renderedMinutes} min.`,
+      repaired: false,
+    })
+  }
+
+  const ambiguousExamBlock = planItems.find((item) =>
+    item.kind !== 'calendar_event' &&
+      /\b(exam|quiz|midterm|final|test)\b/i.test(item.title) &&
+      !/\b(review|prep|study|active recall|practice)\b/i.test(item.title),
+  )
+  if (ambiguousExamBlock) {
+    violations.push({
+      type: 'ambiguous_exam_scheduled',
+      details: `${ambiguousExamBlock.title} was scheduled as a work block instead of review/prep.`,
+      repaired: false,
+    })
+  }
+
+  return violations.slice(0, 8)
+}
+
+function isAmbiguousExamWorkBlock(item = {}) {
+  return item.kind !== 'calendar_event' &&
+    /\b(exam|quiz|midterm|final|test)\b/i.test(item.title) &&
+    !/\b(review|prep|study|active recall|practice)\b/i.test(item.title)
+}
+
+function repairAmbiguousExamWorkBlocks(items = [], diagnostic = createDailyPlanValidationDiagnostic()) {
+  return items.map((item) => {
+    if (!isAmbiguousExamWorkBlock(item)) {
+      return item
+    }
+
+    const repairedTitle = `${item.title} review`
+    diagnostic.priorityViolationsDetected.push({
+      type: 'ambiguous_exam_scheduled',
+      details: `${item.title} was rewritten as review/prep instead of scheduling the exam itself.`,
+      repaired: true,
+    })
+
+    return {
+      ...item,
+      title: repairedTitle,
+      reason: [item.reason, 'Repaired ambiguous exam block into review/prep.'].filter(Boolean).join(' '),
+    }
+  })
 }
 
 function getDailyPlanItemKind(rawKind, title = '') {
@@ -1383,8 +1664,16 @@ function createDailyPlanValidationDiagnostic() {
     renderedCalendarEvents: [],
     omittedCalendarEvents: [],
     aiSuggestedItems: [],
+    mealWindowsSeen: [],
     mealsScheduled: [],
+    freeTimeInsideMealWindowsUsed: [],
+    workoutStatus: 'unknown',
+    workoutScheduled: false,
+    workoutScheduleReason: null,
+    largeVagueBlocksDetected: [],
     shortTaskBlocksDetected: [],
+    priorityViolationsDetected: [],
+    schedulingDecisions: [],
     usableBlocksSeen: [],
     usableBlocksCovered: [],
     omittedMajorBlocks: [],
@@ -1703,6 +1992,485 @@ function ensureMealsInDailyPlan(items = [], card = {}) {
   return nextItems
 }
 
+function getWorkoutStatusForDailyPlan(targetCards = []) {
+  const healthCard = (Array.isArray(targetCards) ? targetCards : [])
+    .find((card) => getCardType(card) === 'health' || /\b(whoop|workout|recovery|strain)\b/i.test(getCardSearchText(card)))
+  const payload = healthCard?.sourcePayload ?? {}
+  const healthDiagnostic = payload.healthDiagnostic ?? {}
+  const workoutToday = Boolean(
+    healthDiagnostic.workoutToday ??
+      payload.workoutTrustDiagnostic?.workoutTodayDerivedFromExplicitWorkout ??
+      payload.workouts?.latestWorkoutToday,
+  )
+  const hasLiveWhoop = Boolean(
+    healthCard &&
+      !payload.reauthRequired &&
+      !/reauth|unavailable|not connected/i.test(`${payload.status ?? ''} ${payload.mode ?? ''} ${healthCard.summary ?? ''}`),
+  )
+
+  if (workoutToday) {
+    return 'completed'
+  }
+
+  if (hasLiveWhoop) {
+    return 'not_completed'
+  }
+
+  return healthCard ? 'unknown' : 'not_available'
+}
+
+function shouldAvoidWorkoutForDailyPlan(targetCards = []) {
+  const searchText = (Array.isArray(targetCards) ? targetCards : [])
+    .map((card) => `${card.title ?? ''} ${card.summary ?? ''} ${card.detail ?? ''} ${stableStringify(card.sourcePayload ?? {})}`)
+    .join(' ')
+    .toLowerCase()
+
+  return /\b(recovery low|strain high|avoid workout|rest day|injury|too late for a normal workout)\b/i.test(searchText)
+}
+
+function getAvailableSegmentsWithinWindow(windowEntry = {}, items = []) {
+  const blockers = items
+    .filter((item) => item.startMinutes !== null && item.endMinutes !== null)
+    .filter((item) => intervalsOverlap(windowEntry, item))
+    .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+  const segments = []
+  let cursor = windowEntry.startMinutes
+
+  for (const blocker of blockers) {
+    const blockerStart = Math.max(windowEntry.startMinutes, blocker.startMinutes)
+    const blockerEnd = Math.min(windowEntry.endMinutes, blocker.endMinutes)
+
+    if (blockerStart > cursor) {
+      segments.push({
+        startMinutes: cursor,
+        endMinutes: blockerStart,
+      })
+    }
+
+    if (blockerEnd > cursor) {
+      cursor = blockerEnd
+    }
+  }
+
+  if (windowEntry.endMinutes > cursor) {
+    segments.push({
+      startMinutes: cursor,
+      endMinutes: windowEntry.endMinutes,
+    })
+  }
+
+  return segments.filter((segment) => segment.endMinutes - segment.startMinutes >= 20)
+}
+
+function getUnplannedDueItems(card = {}, items = []) {
+  const plannedText = items.map((item) => normalizePlanTitleKey(item.title)).join(' ')
+
+  return getTodayDueItemsForDailyPlan(card)
+    .filter((dueItem) => !plannedText.includes(normalizePlanTitleKey(dueItem.title)))
+}
+
+function getRankedSchedulingItemsForDailyPlan(targetCards = []) {
+  const scheduleCard = (Array.isArray(targetCards) ? targetCards : [])
+    .find((card) => getCardType(card) === 'today_schedule' && Array.isArray(card?.sourcePayload?.scheduleContext?.today?.rankedSchedulingItems))
+  const rankedItems = scheduleCard?.sourcePayload?.scheduleContext?.today?.rankedSchedulingItems ?? []
+
+  return (Array.isArray(rankedItems) ? rankedItems : [])
+    .filter((item) => Number(item?.urgencyTier) >= 1 && Number(item?.urgencyTier) <= 2)
+    .filter((item) => !['calendar', 'exam', 'brown_event', 'whoop', 'weather'].includes(String(item?.sourceType ?? '').toLowerCase()))
+    .slice(0, 8)
+}
+
+function getDailyPlanKindForRankedSource(sourceType) {
+  const type = String(sourceType ?? '').toLowerCase()
+  if (type === 'project') {
+    return 'project'
+  }
+  if (type === 'topic') {
+    return 'topic'
+  }
+  if (type === 'assignment' || type === 'admin' || type === 'application') {
+    return 'assignment'
+  }
+  return 'task'
+}
+
+function getPriorityWorkItemsForDailyPlan(targetCards = []) {
+  const rankedItems = getRankedSchedulingItemsForDailyPlan(targetCards)
+
+  if (rankedItems.length) {
+    return rankedItems.map((item) => ({
+      title: compactText(item.title, 80),
+      kind: getDailyPlanKindForRankedSource(item.sourceType),
+      sourceCardIds: [String(item.id ?? '')].filter(Boolean),
+      durationMinutes: Math.max(
+        Number(item.urgencyTier) <= 1 ? 60 : 30,
+        Math.min(Number(item.scheduledMinutes) || Number(item.estimateMinutes) || 45, 120),
+      ),
+      urgencyTier: Number(item.urgencyTier),
+      reason: item.reason,
+    }))
+  }
+
+  return (Array.isArray(targetCards) ? targetCards : [])
+    .map((card) => {
+      const type = getCardType(card)
+      const title = compactText(card?.title, 80)
+      const searchText = getCardSearchText(card)
+
+      if (!title || !/\b(topic|project|assignment|exam)\b/i.test(type)) {
+        return null
+      }
+
+      if (/^topic\b/i.test(type)) {
+        return {
+          title: /\bactive recall\b/i.test(searchText) ? title : `${title} active recall`,
+          kind: 'topic',
+          sourceCardIds: [String(card.id ?? '')].filter(Boolean),
+          durationMinutes: 20,
+        }
+      }
+
+      if (/^project\b/i.test(type)) {
+        const projectLabel = /\bnumpy\b/i.test(searchText)
+          ? `${title} / numpy`
+          : title
+
+        return {
+          title: projectLabel,
+          kind: 'project',
+          sourceCardIds: [String(card.id ?? '')].filter(Boolean),
+          durationMinutes: 90,
+        }
+      }
+
+      return {
+        title,
+        kind: /^exam\b/i.test(type) ? 'assignment' : 'assignment',
+        sourceCardIds: [String(card.id ?? '')].filter(Boolean),
+        durationMinutes: 45,
+      }
+    })
+    .filter(Boolean)
+}
+
+function getUnplannedPriorityWorkItems(targetCards = [], items = []) {
+  const plannedText = items.map((item) => normalizePlanTitleKey(item.title)).join(' ')
+
+  return getPriorityWorkItemsForDailyPlan(targetCards)
+    .filter((workItem) => {
+      const key = normalizePlanTitleKey(workItem.title)
+      const baseTitle = normalizePlanTitleKey(String(workItem.title).split('/')[0])
+
+      return key && !plannedText.includes(key) && !plannedText.includes(baseTitle)
+    })
+}
+
+function getUsableBlockGapsForDailyPlan(items = [], card = {}) {
+  const blocks = getUsableBlocksForDailyPlan(card)
+  const gaps = []
+
+  for (const block of blocks) {
+    const blockers = items
+      .filter((item) => item.startMinutes !== null && item.endMinutes !== null)
+      .filter((item) => intervalsOverlap(block, item))
+      .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+    let cursor = block.startMinutes
+
+    for (const blocker of blockers) {
+      const blockerStart = Math.max(block.startMinutes, blocker.startMinutes)
+      const blockerEnd = Math.min(block.endMinutes, blocker.endMinutes)
+
+      if (blockerStart - cursor >= 20) {
+        gaps.push({
+          block,
+          startMinutes: cursor,
+          endMinutes: blockerStart,
+        })
+      }
+
+      if (blockerEnd > cursor) {
+        cursor = blockerEnd
+      }
+    }
+
+    if (block.endMinutes - cursor >= 20) {
+      gaps.push({
+        block,
+        startMinutes: cursor,
+        endMinutes: block.endMinutes,
+      })
+    }
+  }
+
+  return gaps.sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+}
+
+function addPlanItem(items, { startMinutes, endMinutes, title, kind = 'task', reason = '', sourceCardIds = [] }) {
+  if (endMinutes <= startMinutes) {
+    return items
+  }
+
+  return [
+    ...items,
+    {
+      start: formatMinutesAsClockLabel(startMinutes),
+      end: formatMinutesAsClockLabel(endMinutes),
+      title,
+      kind,
+      sourceCardIds,
+      sourceEventId: '',
+      locked: false,
+      aiSuggested: true,
+      reason,
+      startMinutes,
+      endMinutes,
+    },
+  ]
+}
+
+function ensureMealWindowFreeTimeUsed(items = [], card = {}, targetCards = [], diagnostic = createDailyPlanValidationDiagnostic()) {
+  const mealWindows = getMealWindowsForDailyPlan(card)
+  let nextItems = [...items]
+  const workoutStatus = getWorkoutStatusForDailyPlan(targetCards)
+  const avoidWorkout = shouldAvoidWorkoutForDailyPlan(targetCards)
+
+  diagnostic.mealWindowsSeen = mealWindows.map((windowEntry) => ({
+    meal: windowEntry.meal,
+    windowStart: windowEntry.start,
+    windowEnd: windowEntry.end,
+  }))
+  diagnostic.workoutStatus = workoutStatus
+
+  for (const mealWindow of mealWindows) {
+    const freeSegments = getAvailableSegmentsWithinWindow(mealWindow, nextItems)
+      .sort((left, right) => (right.endMinutes - right.startMinutes) - (left.endMinutes - left.startMinutes))
+
+    for (const segment of freeSegments) {
+      const duration = segment.endMinutes - segment.startMinutes
+      const dueItems = getUnplannedDueItems(card, nextItems)
+      const isDinnerReset = mealWindow.meal === 'dinner' && segment.startMinutes >= 18 * 60
+
+      if (isDinnerReset && duration >= 45 && !nextItems.some((item) => item.kind === 'workout')) {
+        if (workoutStatus === 'completed') {
+          nextItems = addPlanItem(nextItems, {
+            startMinutes: segment.startMinutes,
+            endMinutes: Math.min(segment.startMinutes + 60, segment.endMinutes),
+            title: 'Recovery / open reset',
+            kind: 'optional',
+            reason: 'Workout already appears covered; used remaining dinner-window time as recovery/reset.',
+          })
+          diagnostic.workoutScheduleReason = 'Workout already completed; scheduled recovery/reset instead.'
+        } else if (!avoidWorkout) {
+          nextItems = addPlanItem(nextItems, {
+            startMinutes: segment.startMinutes,
+            endMinutes: Math.min(segment.startMinutes + 60, segment.endMinutes),
+            title: workoutStatus === 'not_available' || workoutStatus === 'unknown' ? 'Workout / walk' : 'Workout',
+            kind: 'workout',
+            reason: 'Used open time remaining inside the dinner window for movement without crowding due work.',
+          })
+          diagnostic.workoutScheduled = true
+          diagnostic.workoutScheduleReason = workoutStatus === 'not_completed'
+            ? 'WHOOP/source context does not show a completed workout, and the post-dinner window fits.'
+            : 'Workout status is not confirmed, but the post-dinner window fits a neutral workout/walk.'
+        }
+      } else if (duration >= 20 && dueItems.length) {
+        const plannedDueItems = dueItems.slice(0, 2)
+        const adminDuration = Math.min(duration, plannedDueItems.length > 1 ? 40 : 30)
+        nextItems = addPlanItem(nextItems, {
+          startMinutes: segment.startMinutes,
+          endMinutes: segment.startMinutes + adminDuration,
+          title: plannedDueItems.length > 1
+            ? `Quick admin: ${plannedDueItems.map((item) => item.title).join(' + ')}`
+            : plannedDueItems[0].title,
+          kind: 'task',
+          sourceCardIds: plannedDueItems.map((item) => item.id).filter(Boolean),
+          reason: 'Used open time remaining inside a meal window for due work.',
+        })
+      }
+    }
+  }
+
+  diagnostic.freeTimeInsideMealWindowsUsed = nextItems
+    .filter((item) => item.kind !== 'meal')
+    .flatMap((item) =>
+      mealWindows
+        .filter((windowEntry) => intervalsOverlap(item, windowEntry))
+        .map((windowEntry) => ({
+          window: windowEntry.meal,
+          start: item.start,
+          end: item.end,
+          plannedUse: item.title,
+        })),
+    )
+
+  if (!diagnostic.workoutScheduleReason && avoidWorkout) {
+    diagnostic.workoutScheduleReason = 'Workout avoided because source context suggests light/recovery only.'
+  }
+
+  return nextItems
+}
+
+function isLargeVagueDailyPlanItem(item = {}) {
+  const duration = dailyPlanItemDurationMinutes(item)
+
+  return duration !== null &&
+    duration > 90 &&
+    !item.locked &&
+    /\b(open buffer|clear due items|admin sweep|buffer)\b/i.test(item.title) &&
+    !/\b(optional|free|if finished|if work is done)\b/i.test(item.title)
+}
+
+function splitLargeVagueDailyPlanBlocks(items = [], card = {}, diagnostic = createDailyPlanValidationDiagnostic()) {
+  const nextItems = []
+
+  for (const item of items) {
+    if (!isLargeVagueDailyPlanItem(item)) {
+      nextItems.push(item)
+      continue
+    }
+
+    const dueItems = getUnplannedDueItems(card, nextItems)
+    const duration = dailyPlanItemDurationMinutes(item)
+
+    diagnostic.largeVagueBlocksDetected.push({
+      start: item.start,
+      end: item.end,
+      title: item.title,
+      durationMinutes: duration,
+      reason: 'Large vague buffer was split into named blocks.',
+    })
+
+    let cursor = item.startMinutes
+    const adminItems = dueItems.slice(0, 2)
+
+    if (adminItems.length) {
+      const adminEnd = Math.min(cursor + (adminItems.length > 1 ? 40 : 30), item.endMinutes)
+      nextItems.push({
+        ...item,
+        start: formatMinutesAsClockLabel(cursor),
+        end: formatMinutesAsClockLabel(adminEnd),
+        title: adminItems.length > 1
+          ? `Quick admin: ${adminItems.map((dueItem) => dueItem.title).join(' + ')}`
+          : adminItems[0].title,
+        kind: 'task',
+        sourceCardIds: adminItems.map((dueItem) => dueItem.id).filter(Boolean),
+        reason: 'Split from vague large buffer into concrete due work.',
+        startMinutes: cursor,
+        endMinutes: adminEnd,
+      })
+      cursor = adminEnd
+    }
+
+    const remainingDueItems = getUnplannedDueItems(card, nextItems)
+    if (remainingDueItems.length && item.endMinutes - cursor >= 30) {
+      const dueEnd = Math.min(cursor + 50, item.endMinutes)
+      nextItems.push({
+        ...item,
+        start: formatMinutesAsClockLabel(cursor),
+        end: formatMinutesAsClockLabel(dueEnd),
+        title: remainingDueItems[0].title,
+        kind: 'task',
+        sourceCardIds: remainingDueItems[0].id ? [remainingDueItems[0].id] : [],
+        reason: 'Split from vague large buffer into a named due item.',
+        startMinutes: cursor,
+        endMinutes: dueEnd,
+      })
+      cursor = dueEnd
+    }
+
+    if (item.endMinutes - cursor >= 30) {
+      nextItems.push({
+        ...item,
+        start: formatMinutesAsClockLabel(cursor),
+        end: item.end,
+        title: /\bpython|numpy/i.test(stableStringify(getScheduleContextForCard(card)))
+          ? 'Continue Python or buffer'
+          : 'Optional buffer after due items',
+        kind: 'optional',
+        reason: 'Remaining large block is explicitly optional after named work.',
+        startMinutes: cursor,
+        endMinutes: item.endMinutes,
+      })
+    }
+  }
+
+  return nextItems
+}
+
+function ensurePriorityWorkItemsPlanned(items = [], card = {}, targetCards = []) {
+  let nextItems = [...items]
+  const plannedPriorityItems = (workItem) => ({
+    title: workItem.title,
+    kind: workItem.kind,
+    sourceCardIds: workItem.sourceCardIds,
+    reason: 'Added source-backed priority work that was missing from the daily plan.',
+  })
+
+  for (const workItem of getUnplannedPriorityWorkItems(targetCards, nextItems)) {
+    const gaps = getUsableBlockGapsForDailyPlan(nextItems, card)
+    const fittingGap = gaps.find((gap) => gap.endMinutes - gap.startMinutes >= Math.min(workItem.durationMinutes, 30))
+
+    if (fittingGap) {
+      const duration = Math.min(workItem.durationMinutes, fittingGap.endMinutes - fittingGap.startMinutes)
+      nextItems = addPlanItem(nextItems, {
+        ...plannedPriorityItems(workItem),
+        startMinutes: fittingGap.startMinutes,
+        endMinutes: fittingGap.startMinutes + Math.max(20, duration),
+      })
+      continue
+    }
+
+    const largeOptionalIndex = nextItems.findIndex((item) =>
+      dailyPlanItemDurationMinutes(item) !== null &&
+        dailyPlanItemDurationMinutes(item) > 60 &&
+        !item.locked &&
+        /\b(open|optional|buffer|free)\b/i.test(item.title),
+    )
+
+    if (largeOptionalIndex === -1) {
+      continue
+    }
+
+    const optionalItem = nextItems[largeOptionalIndex]
+    const duration = Math.min(workItem.durationMinutes, Math.max(20, optionalItem.endMinutes - optionalItem.startMinutes - 30))
+    const workEnd = optionalItem.startMinutes + duration
+    const replacementItems = [
+      {
+        ...optionalItem,
+        ...plannedPriorityItems(workItem),
+        start: optionalItem.start,
+        end: formatMinutesAsClockLabel(workEnd),
+        startMinutes: optionalItem.startMinutes,
+        endMinutes: workEnd,
+        aiSuggested: true,
+        locked: false,
+      },
+    ]
+
+    if (optionalItem.endMinutes - workEnd >= 20) {
+      replacementItems.push({
+        ...optionalItem,
+        start: formatMinutesAsClockLabel(workEnd),
+        end: optionalItem.end,
+        startMinutes: workEnd,
+        endMinutes: optionalItem.endMinutes,
+        title: optionalItem.endMinutes - workEnd > 90 ? 'Optional buffer after named work' : optionalItem.title,
+        kind: 'optional',
+        sourceCardIds: [],
+        reason: 'Remaining time after source-backed priority work.',
+      })
+    }
+
+    nextItems = [
+      ...nextItems.slice(0, largeOptionalIndex),
+      ...replacementItems,
+      ...nextItems.slice(largeOptionalIndex + 1),
+    ]
+  }
+
+  return nextItems
+}
+
 function buildDailyPlanItemsFromScheduleBlocks(scheduleBlockPlans = [], card = {}, targetSet = new Set()) {
   const blocks = getScheduleBlocksForCard(card, [card])
   const blockById = new Map(blocks.map((block) => [String(block.id ?? ''), block]))
@@ -1754,6 +2522,15 @@ function buildFallbackDailyBrief(insight = {}, card = {}) {
 
   const eventCount = getSourceCalendarEventsForDailyPlan(card).length
   const dueTitles = getTodayDueItemTitlesForDailyPlan(card)
+  const rankedItems = getScheduleContextForCard(card)?.today?.rankedSchedulingItems ?? []
+  const topOverdue = rankedItems.find((item) => Number(item.urgencyTier) <= 1)
+  const topLater = rankedItems.find((item) => Number(item.urgencyTier) >= 3)
+
+  if (topOverdue?.title) {
+    return topLater?.title
+      ? `${topOverdue.title} gets the first meaningful work time; lower-priority items like ${topLater.title} wait until urgent work has coverage.`
+      : `${topOverdue.title} gets the first meaningful work time because it is the highest-ranked urgent item today.`
+  }
 
   if (eventCount) {
     return dueTitles.length
@@ -1774,7 +2551,7 @@ function isGenericDailyBrief(value) {
     /\b(planned tasks|today's usable blocks|productive day|stay focused|make the most|protect your deep work)\b/i.test(text)
 }
 
-function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, scheduleBlockPlans = [] }) {
+function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, scheduleBlockPlans = [], targetCards = [] }) {
   const diagnostic = createDailyPlanValidationDiagnostic()
   const sourceEvents = getSourceCalendarEventsForDailyPlan(card)
   diagnostic.sourceCalendarEvents = sourceEvents.map((event) => ({
@@ -1812,10 +2589,19 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
   }
 
   items = ensureMealsInDailyPlan(items, card)
+  items = ensureMealWindowFreeTimeUsed(items, card, targetCards, diagnostic)
   items = ensureMajorUsableBlockCoverage(items, card, diagnostic)
+  items = splitLargeVagueDailyPlanBlocks(items, card, diagnostic)
+  items = ensurePriorityWorkItemsPlanned(items, card, targetCards)
   items = coalesceShortDailyPlanItems(items)
     .filter((item) => item.title && item.startMinutes !== null && item.endMinutes !== null && item.endMinutes > item.startMinutes)
     .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+  items = repairAmbiguousExamWorkBlocks(items, diagnostic)
+  diagnostic.schedulingDecisions = buildSchedulingDecisionsForDailyPlan(card, items)
+  diagnostic.priorityViolationsDetected = [
+    ...diagnostic.priorityViolationsDetected,
+    ...getPriorityViolationsForDailyPlan(card, items),
+  ]
 
   const validationFailureReasons = []
   const oldSectionPattern = /\b(events|work time|suggested|also today)\b/i
@@ -1836,6 +2622,11 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
 
   if (diagnostic.omittedMajorBlocks.length) {
     validationFailureReasons.push('one or more major usable blocks were omitted')
+  }
+
+  const unrepairedPriorityViolations = diagnostic.priorityViolationsDetected.filter((violation) => !violation.repaired)
+  if (unrepairedPriorityViolations.length) {
+    validationFailureReasons.push(...unrepairedPriorityViolations.map((violation) => violation.details))
   }
 
   for (const item of items) {
@@ -1861,8 +2652,10 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
         meal: mealName,
         start: item.start,
         end: item.end,
+        durationMinutes: duration,
         withinWindow,
         overlappedEvent,
+        overlappedLockedEvent: overlappedEvent,
       })
       if (duration !== 30) {
         validationFailureReasons.push(`${item.title} is not 30 minutes`)
@@ -1890,6 +2683,17 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
         reason: 'normal task block below 20 minutes',
       })
       validationFailureReasons.push(`normal task block under 20 minutes: ${item.title}`)
+    }
+
+    if (isLargeVagueDailyPlanItem(item)) {
+      diagnostic.largeVagueBlocksDetected.push({
+        title: item.title,
+        start: item.start,
+        end: item.end,
+        durationMinutes: duration,
+        reason: 'Large vague block remained after repair.',
+      })
+      validationFailureReasons.push(`large vague block remains: ${item.title}`)
     }
   }
 
@@ -1928,6 +2732,11 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
       kind: item.kind,
       sourceCardIds: item.sourceCardIds,
     }))
+  diagnostic.workoutScheduled = diagnostic.workoutScheduled ||
+    items.some((item) => item.kind === 'workout' || /\bworkout\b/i.test(item.title))
+  if (diagnostic.workoutScheduled && !diagnostic.workoutScheduleReason) {
+    diagnostic.workoutScheduleReason = 'Workout appears in the rendered daily plan.'
+  }
   diagnostic.chronological = chronological
   diagnostic.validationFailureReasons = [...new Set(validationFailureReasons)]
   diagnostic.validationPassed = diagnostic.validationFailureReasons.length === 0
@@ -2937,6 +3746,7 @@ function normalizeAIEnhancements({
         card,
         targetSet,
         scheduleBlockPlans,
+        targetCards,
       })
     : { plan: null, diagnostic: null }
 
@@ -3212,6 +4022,15 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
   )
   const topLevelNativeEnhancementTargetSet = new Set(topLevelNativeInsights.map((insight) => insight.cardId))
   const rawCardInsights = Array.isArray(output.cardInsights) ? output.cardInsights : []
+  const todayScheduleTargetIdSetForSelection = new Set(
+    [...targetCardMap.entries()]
+      .filter(([, card]) => getCardType(card) === 'today_schedule')
+      .map(([id]) => id),
+  )
+  const hasTodaySchedulePlanForSelection = [...topLevelNativeInsights, ...rawCardInsights].some((insight) => {
+    const targetId = String(insight?.cardId ?? insight?.targetCardId ?? '').trim()
+    return todayScheduleTargetIdSetForSelection.has(targetId)
+  })
   const rawCardInsightTargetSet = new Set(
     rawCardInsights
       .map((insight) => String(insight?.cardId ?? insight?.targetCardId ?? '').trim())
@@ -3301,6 +4120,21 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
           text: insight?.nativeText || suggestedMove || cleanupSuggestion || text,
           dropStage: 'product-validation',
           reason: 'Waiting is not AI-enhanced by default unless multiple stale items or a time-sensitive follow-up exists.',
+        }))
+        return null
+      }
+
+      if (
+        shouldSkipSmallTaskAiEnhancement(targetCard, hasTodaySchedulePlanForSelection) ||
+        (hasTodaySchedulePlanForSelection && /^todoist-do-today-/i.test(targetCardId))
+      ) {
+        invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason: 'small task skipped because Today Schedule owns timing' })
+        droppedEnhancements.push(createDroppedEnhancement({
+          cardId: targetCardId,
+          enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
+          text: insight?.nativeText || suggestedMove || cleanupSuggestion || text,
+          dropStage: 'product-validation',
+          reason: 'Small due tasks are not AI-enhanced by default when Today Schedule has the daily plan.',
         }))
         return null
       }
@@ -3559,7 +4393,7 @@ function getImmediateSchedulePlanLabelForFocus(card, schedulePlans = []) {
   return compactNativeLabel(subBlocks[0]?.label || plan?.label, 95)
 }
 
-function normalizeAttachedInsightForRender(insight = {}, card = {}, targetSet = new Set()) {
+function normalizeAttachedInsightForRender(insight = {}, card = {}, targetSet = new Set(), targetCards = []) {
   if (!insight || !card) {
     return null
   }
@@ -3585,6 +4419,7 @@ function normalizeAttachedInsightForRender(insight = {}, card = {}, targetSet = 
       card,
       targetSet,
       scheduleBlockPlans: Array.isArray(aiEnhancements.scheduleBlockPlans) ? aiEnhancements.scheduleBlockPlans : [],
+      targetCards,
     })
 
     if (dailyPlanResult.plan) {
@@ -3605,18 +4440,28 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
 
   const targetSet = new Set(cards.map((card) => String(card.id ?? '')).filter(Boolean))
   const cardById = new Map(cards.map((card) => [String(card.id ?? ''), card]))
-  const renderableInsights = cardInsights
+  let renderableInsights = cardInsights
     .map((insight) => {
       const targetCardId = String(insight?.targetCardId ?? insight?.cardId ?? '')
-      return normalizeAttachedInsightForRender(insight, cardById.get(targetCardId), targetSet)
+      return normalizeAttachedInsightForRender(insight, cardById.get(targetCardId), targetSet, cards)
     })
     .filter(Boolean)
-  const insightsByCardId = new Map(renderableInsights.map((insight) => [String(insight.targetCardId), insight]))
   const freshnessLabel = getAiFreshnessLabel(aiState)
   const hasDailySchedulePlan = renderableInsights.some((insight) =>
     Array.isArray(insight.aiEnhancements?.aiDailySchedulePlan?.items) &&
       insight.aiEnhancements.aiDailySchedulePlan.items.length > 0,
   )
+  if (hasDailySchedulePlan) {
+    renderableInsights = renderableInsights.filter((insight) => {
+      const targetCardId = String(insight.targetCardId ?? insight.cardId ?? '')
+      const targetCard = cardById.get(targetCardId)
+
+      return !shouldSkipSmallTaskAiEnhancement(targetCard, true) &&
+        !/^todoist-do-today-/i.test(targetCardId) &&
+        getCardType(targetCard) !== 'focus_block'
+    })
+  }
+  const insightsByCardId = new Map(renderableInsights.map((insight) => [String(insight.targetCardId), insight]))
   const schedulePlans = renderableInsights
     .flatMap((insight) => insight.aiEnhancements?.scheduleBlockPlans ?? [])
     .filter((plan) => plan?.parentBlockId && (plan.label || plan.subBlocks?.length))

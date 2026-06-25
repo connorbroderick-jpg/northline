@@ -747,6 +747,16 @@ function normalizeProjects(tabs = {}, now = new Date()) {
       daysUntilDeadline: item.daysUntilDeadline ?? getDaysUntil(item.deadline, now),
       priority: getPriorityValue(item),
       nextStep: cleanText(item.nextStep, 120) || null,
+      estimatedMinutes: inferMinutes(
+        item.estimatedHours ??
+          item.estimatedTimeCommitment ??
+          item.estimatedTime ??
+          item.timeLeft ??
+          item.weeklyMinimum ??
+          item.weeklyMinimumHours,
+        120,
+      ),
+      weeklyMinimumMinutes: inferMinutes(item.weeklyMinimum ?? item.weeklyMinimumHours, 0),
       source: 'Projects',
     }))
 }
@@ -761,6 +771,7 @@ function normalizeAdmin(tabs = {}, now = new Date()) {
       deadline: item.deadline || null,
       daysUntilDeadline: item.daysUntilDeadline ?? getDaysUntil(item.deadline, now),
       priority: getPriorityValue(item),
+      estimatedMinutes: inferMinutes(item.estimatedTimeCommitment || item.estimatedTime || item.timeLeft, 30),
       source: 'Admin',
     }))
 }
@@ -776,6 +787,8 @@ function normalizeApplications(tabs = {}, now = new Date()) {
       status: cleanText(item.status, 60) || null,
       deadline: item.deadline || null,
       daysUntilDeadline: item.daysUntilDeadline ?? getDaysUntil(item.deadline, now),
+      priority: getPriorityValue(item),
+      estimatedMinutes: inferMinutes(item.estimatedTimeCommitment || item.estimatedTime || item.timeLeft, 45),
       source: 'Applications',
     }))
 }
@@ -798,6 +811,38 @@ function isWaitingTodoistTask(task) {
   )
 }
 
+function getTodoistDurationLabel(task) {
+  const labels = normalizeTodoistLabels(task)
+  const durationLabel = labels.find((label) =>
+    /^(very quick|quick|moderate|long|very long)$/i.test(label),
+  )
+
+  if (!durationLabel) {
+    return null
+  }
+
+  return durationLabel
+    .toLowerCase()
+    .replace(/\b\w/g, (character) => character.toUpperCase())
+}
+
+function getTodoistDurationMinutes(label) {
+  switch (label) {
+    case 'Very Quick':
+      return 15
+    case 'Quick':
+      return 30
+    case 'Moderate':
+      return 60
+    case 'Long':
+      return 120
+    case 'Very Long':
+      return 180
+    default:
+      return 30
+  }
+}
+
 function normalizeTodoistTasks(todoistSnapshot = {}, now = new Date()) {
   return (Array.isArray(todoistSnapshot.tasks) ? todoistSnapshot.tasks : [])
     .map((task) => {
@@ -805,6 +850,7 @@ function normalizeTodoistTasks(todoistSnapshot = {}, now = new Date()) {
       const dueDate = getTodoistDueDate(task)
       const daysUntilDue = dueDate ? getDaysUntil(dueDate, now) : null
       const labels = normalizeTodoistLabels(task)
+      const durationLabel = getTodoistDurationLabel(task)
       const isWaiting = isWaitingTodoistTask(task)
       const isDueToday = daysUntilDue === 0
       const isOverdue = daysUntilDue !== null && daysUntilDue < 0
@@ -822,6 +868,8 @@ function normalizeTodoistTasks(todoistSnapshot = {}, now = new Date()) {
         isOverdue,
         isWaiting,
         labels,
+        todoistDurationLabel: durationLabel,
+        estimatedMinutes: getTodoistDurationMinutes(durationLabel),
         projectName: cleanText(task.projectName, 80) || null,
         priority: Number(task.priority ?? 1) || 1,
         status: cleanText(task.status ?? 'open', 60) || 'open',
@@ -833,7 +881,8 @@ function normalizeTodoistTasks(todoistSnapshot = {}, now = new Date()) {
 
 function inferMinutes(value, fallback = 60) {
   const text = cleanText(value, 80).toLowerCase()
-  const number = Number(text.match(/\d+/)?.[0])
+  const decimalMatch = text.match(/\d+(?:\.\d+)?/)
+  const number = Number(decimalMatch?.[0])
   if (!Number.isFinite(number) || number <= 0) {
     return fallback
   }
@@ -1272,6 +1321,200 @@ function itemTimingLabel(days) {
   return `in ${days} days`
 }
 
+function getPriorityLabel(value) {
+  return value === null || value === undefined ? null : String(value)
+}
+
+function getDueDateForRankedItem(item, sourceType) {
+  if (sourceType === 'assignment') {
+    return item.dueDate ?? item.rawDueDate ?? null
+  }
+  if (['project', 'admin', 'application'].includes(sourceType)) {
+    return item.deadline ?? null
+  }
+  if (sourceType === 'exam' || sourceType === 'topic') {
+    return item.date ?? item.dueDate ?? item.studyBy ?? null
+  }
+  if (sourceType === 'todoist') {
+    return item.dueDate ?? null
+  }
+  return null
+}
+
+function getDaysUntilForRankedItem(item, sourceType) {
+  if (sourceType === 'assignment') {
+    return item.daysUntilDue ?? item.lookAheadDayOffset ?? null
+  }
+  if (['project', 'admin', 'application'].includes(sourceType)) {
+    return item.daysUntilDeadline ?? null
+  }
+  if (sourceType === 'exam') {
+    return item.daysUntilExam ?? null
+  }
+  if (sourceType === 'topic') {
+    return item.daysUntilReview ?? item.daysUntilDue ?? null
+  }
+  if (sourceType === 'todoist') {
+    return item.daysUntilDue ?? null
+  }
+  return null
+}
+
+function getUrgencyTier({ item, sourceType }) {
+  const daysUntilDue = getDaysUntilForRankedItem(item, sourceType)
+  const priority = Number(item.priority ?? 0)
+
+  if (sourceType === 'calendar') {
+    return 0
+  }
+
+  if (sourceType === 'todoist') {
+    if (priority <= 1) {
+      return 1
+    }
+    if (priority === 2) {
+      return 2
+    }
+    if (priority === 3) {
+      return 3
+    }
+    return 4
+  }
+
+  if (sourceType === 'exam') {
+    return daysUntilDue !== null && daysUntilDue >= 0 && daysUntilDue <= 1 ? 1 : 2
+  }
+
+  if (daysUntilDue !== null && daysUntilDue <= 0) {
+    return 1
+  }
+  if (daysUntilDue !== null && daysUntilDue <= 3) {
+    return 2
+  }
+  if (sourceType === 'project' && Number(item.weeklyMinimumMinutes) >= 60) {
+    return 2
+  }
+  if (daysUntilDue !== null && daysUntilDue <= 14) {
+    return 3
+  }
+  if (priority >= 3) {
+    return 3
+  }
+  return 4
+}
+
+function getRecommendedMinutesForRankedItem(item, sourceType, urgencyTier) {
+  const estimate = Number(item.estimatedMinutes)
+  const safeEstimate = Number.isFinite(estimate) && estimate > 0 ? estimate : null
+
+  if (sourceType === 'calendar') {
+    return Number(item.durationMinutes) || 0
+  }
+  if (sourceType === 'exam') {
+    return 30
+  }
+  if (sourceType === 'todoist') {
+    return getTodoistDurationMinutes(item.todoistDurationLabel)
+  }
+  if (sourceType === 'topic') {
+    return 20
+  }
+  if (safeEstimate !== null && safeEstimate <= 30) {
+    return Math.max(20, safeEstimate)
+  }
+  if (safeEstimate !== null && safeEstimate <= 120) {
+    return urgencyTier <= 2 ? safeEstimate : Math.min(safeEstimate, 60)
+  }
+  if (safeEstimate !== null) {
+    return urgencyTier <= 1 ? 120 : urgencyTier === 2 ? 90 : 60
+  }
+  return urgencyTier <= 1 ? 60 : 45
+}
+
+function getRankReason({ item, sourceType, urgencyTier, scheduledMinutes }) {
+  const daysUntilDue = getDaysUntilForRankedItem(item, sourceType)
+  const estimate = Number(item.estimatedMinutes)
+  const parts = []
+
+  if (urgencyTier === 0) {
+    parts.push('Locked calendar time.')
+  } else if (daysUntilDue !== null && daysUntilDue < 0) {
+    parts.push(`${Math.abs(daysUntilDue)} day${Math.abs(daysUntilDue) === 1 ? '' : 's'} overdue.`)
+  } else if (daysUntilDue === 0) {
+    parts.push('Due today.')
+  } else if (daysUntilDue !== null && daysUntilDue <= 3) {
+    parts.push(`Due in ${daysUntilDue} day${daysUntilDue === 1 ? '' : 's'}.`)
+  } else if (sourceType === 'todoist') {
+    parts.push(`Todoist P${item.priority}; ${urgencyTier === 1 ? 'must schedule if feasible' : 'schedule only after stronger source-backed work'}.`)
+  } else {
+    parts.push(urgencyTier >= 4 ? 'Can wait unless extra time remains.' : 'Useful after urgent work has coverage.')
+  }
+
+  if (Number.isFinite(estimate) && estimate > 0) {
+    parts.push(`${Math.round(estimate)} min estimate informs a ${scheduledMinutes} min target.`)
+  }
+
+  if (sourceType === 'exam') {
+    parts.push('Schedule review/prep only unless a timed Calendar event locks the exam.')
+  }
+
+  return parts.join(' ')
+}
+
+function buildRankedSchedulingItems({ events, assignments, projects, adminDeadlines, applications, exams, todoistTasks }) {
+  const sourceItems = [
+    ...events
+      .filter((event) => !event.isAllDay)
+      .map((event) => ({ item: event, sourceType: 'calendar' })),
+    ...assignments.map((item) => ({ item, sourceType: 'assignment' })),
+    ...projects.map((item) => ({ item, sourceType: 'project' })),
+    ...adminDeadlines.map((item) => ({ item, sourceType: 'admin' })),
+    ...applications.map((item) => ({ item, sourceType: 'application' })),
+    ...exams.map((item) => ({ item, sourceType: 'exam' })),
+    ...todoistTasks
+      .filter((item) => !item.isWaiting)
+      .map((item) => ({ item, sourceType: 'todoist' })),
+  ]
+
+  return sourceItems
+    .map(({ item, sourceType }) => {
+      const daysUntilDue = getDaysUntilForRankedItem(item, sourceType)
+      const urgencyTier = getUrgencyTier({ item, sourceType })
+      const scheduledMinutes = getRecommendedMinutesForRankedItem(item, sourceType, urgencyTier)
+      const overdueDays = daysUntilDue !== null && daysUntilDue < 0 ? Math.abs(daysUntilDue) : null
+
+      return {
+        id: String(item.id ?? item.title ?? item.project ?? ''),
+        title: cleanText(item.title || item.project || item.item || item.company || 'Untitled', 100),
+        sourceType,
+        urgencyTier,
+        dueDate: getDueDateForRankedItem(item, sourceType),
+        daysUntilDue,
+        overdueDays,
+        estimateMinutes: Number.isFinite(Number(item.estimatedMinutes)) ? Math.round(Number(item.estimatedMinutes)) : null,
+        todoistDurationLabel: item.todoistDurationLabel ?? null,
+        urgentTodoist: sourceType === 'todoist' && Number(item.priority) <= 1,
+        priority: getPriorityLabel(sourceType === 'todoist' ? `P${item.priority}` : item.priority),
+        scheduledMinutes,
+        reason: getRankReason({ item, sourceType, urgencyTier, scheduledMinutes }),
+        nextStep: item.nextStep ?? null,
+      }
+    })
+    .filter((item) => item.id && item.title)
+    .sort((left, right) => {
+      if (left.urgencyTier !== right.urgencyTier) {
+        return left.urgencyTier - right.urgencyTier
+      }
+      if ((left.daysUntilDue ?? 999) !== (right.daysUntilDue ?? 999)) {
+        return (left.daysUntilDue ?? 999) - (right.daysUntilDue ?? 999)
+      }
+      if ((right.estimateMinutes ?? 0) !== (left.estimateMinutes ?? 0)) {
+        return (right.estimateMinutes ?? 0) - (left.estimateMinutes ?? 0)
+      }
+      return String(left.title).localeCompare(String(right.title))
+    })
+}
+
 function getWorkoutStatus(whoopSnapshot = {}, now = new Date()) {
   const workouts = whoopSnapshot.workouts ?? {}
   const todayKey = getLocalDateKey(now)
@@ -1462,6 +1705,7 @@ export function buildScheduleContext({
   const exams = normalizeExams(sheetsTabs, now)
   const projects = normalizeProjects(sheetsTabs, now)
   const adminDeadlines = normalizeAdmin(sheetsTabs, now)
+  const applications = normalizeApplications(sheetsTabs, now)
   const todoistTasks = normalizeTodoistTasks(todoistSnapshot, now)
   const sourceWarnings = buildSourceWarnings(calendarSnapshot, sheetsTabs)
   const todayEvents = contextEvents
@@ -1476,6 +1720,21 @@ export function buildScheduleContext({
   const todayExams = exams
     .filter((item) => item.daysUntilExam === 0)
     .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilExam), type: 'exam' }))
+  const todayProjectDeadlines = projects
+    .filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline <= 1)
+    .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDeadline), type: 'project' }))
+  const todayApplications = applications
+    .filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline <= 1)
+    .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDeadline), type: 'application' }))
+  const rankedSchedulingItems = buildRankedSchedulingItems({
+    events: todayEvents,
+    assignments,
+    projects,
+    adminDeadlines,
+    applications,
+    exams,
+    todoistTasks,
+  })
   const openBlocks = (engine.todaySchedule?.candidateWorkBlocks ?? []).map(normalizeOpenBlockForContext)
   const lookaheadDays = Array.from({ length: 7 }, (_, offset) => {
     const daysUntil = offset + 1
@@ -1527,9 +1786,12 @@ export function buildScheduleContext({
       fixedEvents: todayEvents,
       openBlocks,
       deadlines: [...todayAssignments, ...todayAdminDeadlines].slice(0, 6),
+      projectDeadlines: todayProjectDeadlines.slice(0, 4),
+      applications: todayApplications.slice(0, 4),
       exams: todayExams.slice(0, 4),
       todoistDueToday: engine.todaySchedule?.todoistDueToday ?? [],
       todoistActionableToday: engine.todaySchedule?.todoistActionableToday ?? [],
+      rankedSchedulingItems,
       mealWindows: engine.todaySchedule?.mealWindows ?? [],
       workoutStatus: engine.todaySchedule?.workoutStatus ?? getWorkoutStatus(whoopSnapshot, now),
       workloadLevel: engine.todaySchedule?.workloadLevel ?? 'normal',
@@ -1563,6 +1825,7 @@ export function buildScheduleContext({
       assignmentsIncludedCount: assignments.filter((item) => item.daysUntilDue !== null && item.daysUntilDue <= 7).length,
       examsIncludedCount: exams.filter((item) => item.daysUntilExam !== null && item.daysUntilExam >= 0 && item.daysUntilExam <= 7).length,
       todoistDueTodayCount: todoistTasks.filter((item) => item.isDueToday).length,
+      rankedSchedulingItems: rankedSchedulingItems.slice(0, 16),
       sourceWarnings,
     },
   }
@@ -1676,14 +1939,14 @@ export function buildScheduleEngine({
     .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilExam), type: 'exam' }))
     .slice(0, 6)
   const todoistDueToday = todoistTasks
-    .filter((item) => item.isDueToday)
+    .filter((item) => item.isDueToday && Number(item.priority) <= 1)
     .map((item) => ({ ...item, timing: 'today', type: 'todoist' }))
     .slice(0, 6)
   const todoistActionableToday = todoistTasks
-    .filter((item) => item.isDueToday || item.isOverdue || item.isWaiting)
+    .filter((item) => Number(item.priority) <= 1 || item.isWaiting)
     .map((item) => ({
       ...item,
-      timing: item.isOverdue ? 'overdue' : item.isDueToday ? 'today' : 'waiting',
+      timing: item.isWaiting ? 'waiting' : `P${item.priority}`,
       type: 'todoist',
     }))
     .slice(0, 8)

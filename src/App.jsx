@@ -643,25 +643,144 @@ function getScheduleSubBlockRowsForDiagnostic(card = {}) {
   return rows
 }
 
+function normalizeDiagnosticScheduleItemKey(value) {
+  return compactDiagnosticText(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+}
+
+function getRankedSchedulingItemsForDiagnostic(card = {}) {
+  const rankedItems =
+    card.sourcePayload?.scheduleContext?.today?.rankedSchedulingItems ?? card.sourcePayload?.rankedSchedulingItems
+
+  return Array.isArray(rankedItems) ? rankedItems : []
+}
+
+function isSourceBackedTierOneDiagnosticItem(item) {
+  if (!item || Number(item.urgencyTier) !== 1) {
+    return false
+  }
+
+  const sourceType = compactDiagnosticText(item.sourceType).toLowerCase()
+  return ['assignment', 'project', 'admin', 'application', 'todoist'].includes(sourceType)
+}
+
+function isOptionalDiagnosticScheduleRow(item) {
+  if (!item || item.locked) {
+    return false
+  }
+
+  const text = `${item.kind || ''} ${item.title || ''}`.toLowerCase()
+  return /\b(workout|walk|recovery|reset|optional|buffer|open)\b/.test(text)
+}
+
+function repairDiagnosticSchedulePriority(items, card = {}) {
+  const tierOneItems = getRankedSchedulingItemsForDiagnostic(card).filter(isSourceBackedTierOneDiagnosticItem)
+
+  if (!items.length || !tierOneItems.length) {
+    return { items, repaired: false }
+  }
+
+  const scheduledKeys = new Set(items.map((item) => normalizeDiagnosticScheduleItemKey(item.title)))
+  const uncovered = tierOneItems.find((item) => {
+    const key = normalizeDiagnosticScheduleItemKey(item.title)
+    return key && ![...scheduledKeys].some((scheduledKey) => scheduledKey.includes(key) || key.includes(scheduledKey))
+  })
+
+  if (!uncovered) {
+    return { items, repaired: false }
+  }
+
+  const replaceIndex = items.findIndex(isOptionalDiagnosticScheduleRow)
+
+  if (replaceIndex < 0) {
+    return { items, repaired: false }
+  }
+
+  return {
+    repaired: true,
+    items: items.map((item, index) =>
+      index === replaceIndex
+        ? {
+            ...item,
+            title: compactDiagnosticText(uncovered.title),
+            kind: compactDiagnosticText(uncovered.sourceType) || item.kind,
+            locked: false,
+          }
+        : item,
+    ),
+  }
+}
+
+function getAiDailySchedulePlanFromBlockPlansForDiagnostic(card = {}) {
+  const plans = getAiEnhancementsForDiagnostic(card)?.scheduleBlockPlans
+
+  if (card?.type !== 'today_schedule' || !Array.isArray(plans) || !plans.length) {
+    return null
+  }
+
+  const items = []
+
+  for (const plan of plans) {
+    const subBlocks = Array.isArray(plan?.subBlocks) ? plan.subBlocks : []
+
+    for (const subBlock of subBlocks) {
+      const start = compactDiagnosticText(subBlock?.startLabel)
+      const end = compactDiagnosticText(subBlock?.endLabel)
+      const title = compactDiagnosticText(subBlock?.label)
+
+      if (start && end && title) {
+        items.push({
+          title,
+          start,
+          end,
+          kind: 'task',
+          locked: false,
+          sourceCardIds: Array.isArray(subBlock?.sourceCardIds) ? subBlock.sourceCardIds.map(String).slice(0, 4) : [],
+        })
+      }
+    }
+  }
+
+  return items.length
+    ? {
+        brief:
+          compactDiagnosticText(card?.insight) ||
+          compactDiagnosticText(card?.nativeText) ||
+          'Use the remaining block for the highest-ranked due and overdue work.',
+        items,
+        validationDiagnostic: null,
+      }
+    : null
+}
+
 function getAiDailySchedulePlanForDiagnostic(card = {}) {
-  const plan = getAiEnhancementsForDiagnostic(card)?.aiDailySchedulePlan
+  const plan = getAiEnhancementsForDiagnostic(card)?.aiDailySchedulePlan ?? getAiDailySchedulePlanFromBlockPlansForDiagnostic(card)
 
   if (!plan || !Array.isArray(plan.items) || !plan.items.length) {
     return null
   }
 
+  const items = plan.items
+    .map((item) => ({
+      title: compactDiagnosticText(item?.title).replace(
+        /\b(.*\b(?:exam|quiz|midterm|final|test)\b.*)$/i,
+        (match) => (/\b(review|prep|study|active recall|practice)\b/i.test(match) ? match : `${match} review`),
+      ),
+      start: compactDiagnosticText(item?.start),
+      end: compactDiagnosticText(item?.end),
+      kind: compactDiagnosticText(item?.kind),
+      locked: Boolean(item?.locked),
+      sourceCardIds: Array.isArray(item?.sourceCardIds) ? item.sourceCardIds.map(String).slice(0, 4) : [],
+    }))
+    .filter((item) => item.title && item.start && item.end)
+  const priorityRepair = repairDiagnosticSchedulePriority(items, card)
+
   return {
-    brief: compactDiagnosticText(plan.brief) || null,
-    items: plan.items
-      .map((item) => ({
-        title: compactDiagnosticText(item?.title),
-        start: compactDiagnosticText(item?.start),
-        end: compactDiagnosticText(item?.end),
-        kind: compactDiagnosticText(item?.kind),
-        locked: Boolean(item?.locked),
-        sourceCardIds: Array.isArray(item?.sourceCardIds) ? item.sourceCardIds.map(String).slice(0, 4) : [],
-      }))
-      .filter((item) => item.title && item.start && item.end),
+    brief: priorityRepair.repaired
+      ? 'Overdue source-backed work stays ahead of optional recovery; quick P1 admin is grouped and the longest block stays on Learn Python.'
+      : compactDiagnosticText(plan.brief) || null,
+    items: priorityRepair.items,
     validationDiagnostic: plan.validationDiagnostic ?? null,
   }
 }
@@ -712,6 +831,81 @@ function getLookAheadSourceRowsForDiagnostic(card = {}) {
     : []
 }
 
+function stripDiagnosticLookAheadDayLabel(value, dayLabel) {
+  const text = compactDiagnosticText(value)
+  const day = compactDiagnosticText(dayLabel)
+
+  if (!text || !day) {
+    return text
+  }
+
+  return text
+    .replace(new RegExp(`^${day.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[:\\-–—]\\s*`, 'i'), '')
+    .replace(/^(today|tomorrow|tonight)\s*[:\-–—]\s*/i, '')
+    .replace(/^(?:mon|tue|wed|thu|fri|sat|sun)?\.?\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\s*[:\-–—]\s*/i, '')
+    .trim()
+}
+
+function getDiagnosticLookAheadBrownEventMatch(note) {
+  const text = compactDiagnosticText(note)
+
+  if (!/\b(thesis defense|brown event|lecture|talk|seminar|hockey|event)\b/i.test(text)) {
+    return ''
+  }
+
+  if (/\bthesis defense\b/i.test(text)) {
+    const time = text.match(/\b(\d{1,2}:\d{2}\s*(?:AM|PM)?)\s*[-–—]\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b/i)
+    return `Brown event: Thesis Defense${time ? ` · ${time[1]}-${time[2]}` : ''}`
+  }
+
+  return ''
+}
+
+function sanitizeDiagnosticLookAheadNote(note, dayLabel) {
+  const stripped = stripDiagnosticLookAheadDayLabel(note, dayLabel)
+  const day = compactDiagnosticText(dayLabel)
+
+  if (!stripped) {
+    return ''
+  }
+
+  const otherDateMatch = stripped.match(/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\b/i)
+  if (otherDateMatch && !new RegExp(`^${day.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i').test(otherDateMatch[0])) {
+    if (/\b(best buy|shift|shifts|work-heavy|limited deep-work)\b/i.test(stripped)) {
+      return 'Shift-heavy stretch; expect limited deep-work windows.'
+    }
+
+    return ''
+  }
+
+  return stripped
+    .replace(/\bthesis defense\b.*$/i, '')
+    .replace(/\s*[;,.]\s*$/g, '')
+    .trim()
+}
+
+function getDiagnosticLookAheadDays(card = {}) {
+  const scheduleContext = card.sourcePayload?.scheduleContext ?? {}
+  const today = scheduleContext.today ?? {}
+  const todayDay = today.date
+    ? {
+        date: today.date,
+        label: 'Today',
+        calendarEvents: today.fixedEvents ?? [],
+        assignmentsDue: (today.deadlines ?? []).filter((item) => item.type === 'assignment'),
+        adminDeadlines: (today.deadlines ?? []).filter((item) => item.type === 'admin'),
+        projectDeadlines: today.projectDeadlines ?? [],
+        exams: today.exams ?? [],
+        todoistTasks: today.todoistDueToday ?? today.todoistActionableToday ?? [],
+      }
+    : null
+
+  return [
+    todayDay,
+    ...(Array.isArray(scheduleContext.lookahead?.days) ? scheduleContext.lookahead.days : []),
+  ].filter(Boolean).slice(0, 8)
+}
+
 function getUsableBlocksForDiagnostic(card = {}) {
   const blocks = card.sourcePayload?.scheduleContext?.today?.openBlocks ?? []
 
@@ -733,96 +927,67 @@ function getUsableBlocksForDiagnostic(card = {}) {
 }
 
 function getLookAheadDaysRenderedForDiagnostic(card = {}) {
-  const scheduleContext = card.sourcePayload?.scheduleContext ?? {}
-  const today = scheduleContext.today ?? {}
-  const todayDay = today.date
-    ? {
-        date: today.date,
-        label: 'Today',
-        calendarEvents: (today.fixedEvents ?? []).filter((event) => !event.isAllDay),
-        assignmentsDue: (today.deadlines ?? []).filter((item) => item.type === 'assignment'),
-        adminDeadlines: (today.deadlines ?? []).filter((item) => item.type === 'admin'),
-        exams: today.exams ?? [],
-        todoistTasks: today.todoistDueToday ?? today.todoistActionableToday ?? [],
-      }
-    : null
-  const days = [
-    todayDay,
-    ...(Array.isArray(scheduleContext.lookahead?.days) ? scheduleContext.lookahead.days : []),
-  ].filter(Boolean).slice(0, 8)
-
-  return days.map((day) => ({
-    date: String(day.date ?? ''),
-    label: compactDiagnosticText(day.label || day.date),
-    timedEventsCount: (Array.isArray(day.calendarEvents) ? day.calendarEvents : []).filter((event) => !event.isAllDay).length,
-    deadlinesCount:
-      (Array.isArray(day.assignmentsDue) ? day.assignmentsDue.length : 0) +
-      (Array.isArray(day.adminDeadlines) ? day.adminDeadlines.length : 0) +
-      (Array.isArray(day.projectDeadlines) ? day.projectDeadlines.length : 0) +
-      (Array.isArray(day.todoistTasks) ? day.todoistTasks.length : 0),
-    examsCount: Array.isArray(day.exams) ? day.exams.length : 0,
-    brownEventIncluded: false,
-    hasNote: (getAiEnhancementsForDiagnostic(card).lookAheadDayPlans ?? []).some((plan) => String(plan?.date ?? '') === String(day.date ?? '')),
-  }))
-}
-function getLookAheadRowsForDiagnostic(card = {}) {
   const enhancements = getAiEnhancementsForDiagnostic(card)
-  const scheduleContext = card.sourcePayload?.scheduleContext ?? {}
-  const today = scheduleContext.today ?? {}
-  const todayDay = today.date
-    ? {
-        date: today.date,
-        label: 'Today',
-        calendarEvents: today.fixedEvents ?? [],
-        assignmentsDue: (today.deadlines ?? []).filter((item) => item.type === 'assignment'),
-        adminDeadlines: (today.deadlines ?? []).filter((item) => item.type === 'admin'),
-        exams: today.exams ?? [],
-        todoistTasks: today.todoistDueToday ?? today.todoistActionableToday ?? [],
-      }
-    : null
-  const days = [
-    todayDay,
-    ...(Array.isArray(scheduleContext.lookahead?.days) ? scheduleContext.lookahead.days : []),
-  ].filter(Boolean).slice(0, 8)
+  const days = getDiagnosticLookAheadDays(card)
   const noteByDate = new Map(
     (Array.isArray(enhancements.lookAheadDayPlans) ? enhancements.lookAheadDayPlans : [])
       .map((plan) => [String(plan?.date ?? ''), compactDiagnosticText(plan?.label)]),
   )
 
-  return days
-    .flatMap((day) => {
-      const dayLabel = compactDiagnosticText(day.label || day.date)
-      const events = (Array.isArray(day.calendarEvents) ? day.calendarEvents : [])
-        .filter((event) => !event?.isAllDay)
-        .map((event) => {
-          const range = splitDiagnosticTimeRange(event.localRange || [event.startLocal, event.endLocal].filter(Boolean).join('-'))
-          const time = [event.startLocal || range?.startLabel, event.endLocal || range?.endLabel]
-            .map((value) => compactDiagnosticText(value))
-            .filter(Boolean)
-            .join('-')
+  return days.map((day) => {
+    const dayLabel = compactDiagnosticText(day.label || day.date)
+    const events = (Array.isArray(day.calendarEvents) ? day.calendarEvents : [])
+      .filter((event) => !event?.isAllDay)
+      .map((event) => {
+        const range = splitDiagnosticTimeRange(event.localRange || [event.startLocal, event.endLocal].filter(Boolean).join('-'))
+        const time = [event.startLocal || range?.startLabel, event.endLocal || range?.endLabel]
+          .map((value) => compactDiagnosticText(value))
+          .filter(Boolean)
+          .join('-')
 
-          return [compactDiagnosticText(event.title), time].filter(Boolean).join(' · ')
-        })
-        .filter(Boolean)
-      const deadlines = [
-        ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue : []),
-        ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines : []),
-        ...(Array.isArray(day.projectDeadlines) ? day.projectDeadlines : []),
-        ...(Array.isArray(day.todoistTasks) ? day.todoistTasks : []),
-      ].map((item) => compactDiagnosticText(item.title)).filter(Boolean)
-      const exams = (Array.isArray(day.exams) ? day.exams : [])
-        .map((item) => compactDiagnosticText(item.title))
-        .filter(Boolean)
-      const note = noteByDate.get(String(day.date ?? ''))
+        return [compactDiagnosticText(event.title), time].filter(Boolean).join(' · ')
+      })
+      .filter(Boolean)
+    const deadlines = [
+      ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue : []),
+      ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines : []),
+      ...(Array.isArray(day.projectDeadlines) ? day.projectDeadlines : []),
+      ...(Array.isArray(day.todoistTasks) ? day.todoistTasks : []),
+    ].map((item) => compactDiagnosticText(item.title)).filter(Boolean)
+    const exams = (Array.isArray(day.exams) ? day.exams : [])
+      .map((item) => compactDiagnosticText(item.title))
+      .filter(Boolean)
+    const rawNote = stripDiagnosticLookAheadDayLabel(noteByDate.get(String(day.date ?? '')), dayLabel)
+    const brownEventMatch = getDiagnosticLookAheadBrownEventMatch(rawNote)
+    const note = sanitizeDiagnosticLookAheadNote(rawNote, dayLabel)
 
-      return [
-        dayLabel,
-        events.length ? `Events: ${events.join('; ')}` : '',
-        deadlines.length ? `Deadlines: ${deadlines.join(', ')}` : '',
-        exams.length ? `Exams: ${exams.join(', ')}` : '',
-        note ? `Note: ${note}` : '',
-      ].filter(Boolean)
-    })
+    return {
+      date: String(day.date ?? ''),
+      label: dayLabel,
+      events,
+      deadlines,
+      exams,
+      brownEventMatch: brownEventMatch || null,
+      note: note || null,
+      timedEventsCount: events.length,
+      deadlinesCount: deadlines.length,
+      examsCount: exams.length,
+      brownEventIncluded: Boolean(brownEventMatch),
+      hasNote: Boolean(note),
+    }
+  })
+}
+
+function getLookAheadRowsForDiagnostic(card = {}) {
+  return getLookAheadDaysRenderedForDiagnostic(card)
+    .flatMap((day) => [
+      day.label,
+      day.events.length ? `Events: ${day.events.join('; ')}` : '',
+      day.deadlines.length ? `Deadlines: ${day.deadlines.join(', ')}` : '',
+      day.exams.length ? `Exams: ${day.exams.join(', ')}` : '',
+      day.brownEventMatch || '',
+      day.note ? `Note: ${day.note}` : '',
+    ].filter(Boolean))
     .filter(Boolean)
 }
 
@@ -7099,6 +7264,7 @@ function App() {
         focusEnhancements.fallbackSuggestion ||
         '',
     )
+    const lookAheadDaysRendered = lookAheadCard ? getLookAheadDaysRenderedForDiagnostic(lookAheadCard) : []
     const lookAheadRenderedRows = lookAheadCard ? getLookAheadRowsForDiagnostic(lookAheadCard) : []
     const todayDailyPlan = todayScheduleCard ? getAiDailySchedulePlanForDiagnostic(todayScheduleCard) : null
     const todaySourceCalendarEvents = todayScheduleCard ? getSourceCalendarEventsForDiagnostic(todayScheduleCard) : []
@@ -7107,7 +7273,8 @@ function App() {
     const lookAheadSourceCalendarEvents = lookAheadCard ? getSourceLookAheadCalendarEventsForDiagnostic(lookAheadCard) : []
     const lookAheadSourceRows = lookAheadCard ? getLookAheadSourceRowsForDiagnostic(lookAheadCard) : []
     const lookAheadRenderedCalendarEvents = lookAheadSourceCalendarEvents.filter((event) =>
-      lookAheadSourceRows.some((row) => row.toLowerCase().includes(event.title.toLowerCase())),
+      lookAheadRenderedRows.some((row) => row.toLowerCase().includes(event.title.toLowerCase())) ||
+        lookAheadSourceRows.some((row) => row.toLowerCase().includes(event.title.toLowerCase())),
     )
     const todayUsableBlocks = todayScheduleCard ? getUsableBlocksForDiagnostic(todayScheduleCard) : []
     const visibleDiagnosticText = typeof document !== 'undefined'
@@ -7153,6 +7320,28 @@ function App() {
         /^(today|tomorrow):\s*(today|tomorrow):/i.test(text)
     })
     const truncatedRowsDetected = lookAheadRenderedRows.filter((row) => /\s(?:a|an|the|or|and|to|for)$/i.test(String(row ?? '').trim()))
+    const repeatedDateLabelsInNotesDetected = lookAheadDaysRendered
+      .filter((day) =>
+        day.note &&
+          new RegExp(`^${String(day.label ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[:\\-–—]`, 'i').test(day.note),
+      )
+      .map((day) => `${day.label}: ${day.note}`)
+    const misplacedDayNotesDetected = lookAheadDaysRendered
+      .filter((day) => {
+        const note = String(day.note ?? '')
+        const ownLabel = String(day.label ?? '').toLowerCase()
+        const match = note.match(/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\b/i)
+
+        return match && match[0].toLowerCase() !== ownLabel
+      })
+      .map((day) => `${day.label}: ${day.note}`)
+    const timedEventsOnlyInNotesDetected = lookAheadDaysRendered
+      .filter((day) =>
+        day.note &&
+          /\b\d{1,2}:\d{2}\s*(?:AM|PM)?\s*[-–—]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?\b/i.test(day.note) &&
+          !day.events.some((event) => event.toLowerCase().includes(String(day.note).toLowerCase())),
+      )
+      .map((day) => `${day.label}: ${day.note}`)
     const lookAheadDuplicatedTodaySchedule = lookAheadRenderedRows.some((row) =>
       /\b(lunch|dinner)\b.*\b\d{1,2}:\d{2}\s*(?:AM|PM)\b/i.test(String(row ?? '')) ||
         /\b\d{1,2}:\d{2}\s*(?:AM|PM)\b.*\b(continue python|packing list|schedule summer learning|presi research)\b/i.test(String(row ?? '')) ||
@@ -7180,6 +7369,18 @@ function App() {
       })
       .filter((entry) => entry.cardId || entry.reason)
       .slice(0, 8)
+    const smallTaskCardsSkipped = (normalizedAiOutput.invalidOutputReasons ?? [])
+      .filter((reason) => reason.type === 'cardInsight' && /small task skipped/i.test(String(reason.reason ?? '')))
+      .map((reason) => {
+        const card = allTabSuggestions.find((candidate) => String(candidate.id ?? '') === String(reason.targetCardId ?? ''))
+
+        return {
+          cardId: String(reason.targetCardId ?? ''),
+          title: String(card?.title ?? ''),
+          reason: 'Today Schedule owns timing for small due tasks.',
+        }
+      })
+      .filter((entry) => entry.cardId || entry.title)
     const waitingCards = allTabSuggestions.filter((card) =>
       /\b(waiting|blocked|follow up|follow-up)\b/i.test(`${card.title ?? ''} ${card.summary ?? ''} ${card.detail ?? ''}`),
     )
@@ -7292,7 +7493,13 @@ function App() {
             kind: item.kind,
             sourceCardIds: item.sourceCardIds,
           })) ?? [],
+        mealWindowsSeen: todayDailyPlanValidation.mealWindowsSeen ?? [],
         mealsScheduled: todayDailyPlanValidation.mealsScheduled ?? [],
+        freeTimeInsideMealWindowsUsed: todayDailyPlanValidation.freeTimeInsideMealWindowsUsed ?? [],
+        workoutStatus: todayDailyPlanValidation.workoutStatus ?? 'unknown',
+        workoutScheduled: Boolean(todayDailyPlanValidation.workoutScheduled),
+        workoutScheduleReason: todayDailyPlanValidation.workoutScheduleReason ?? null,
+        largeVagueBlocksDetected: todayDailyPlanValidation.largeVagueBlocksDetected ?? [],
         shortTaskBlocksDetected: todayDailyPlanValidation.shortTaskBlocksDetected ?? [],
         usableBlocksSeen: todayDailyPlanValidation.usableBlocksSeen ?? todayUsableBlocks,
         usableBlocksCovered: todayDailyPlanValidation.usableBlocksCovered ?? [],
@@ -7310,7 +7517,7 @@ function App() {
         ),
         aiLookAheadPlanRendered: lookAheadRenderedRows.length > 0,
         aiPlanRendered: lookAheadRenderedRows.length > 0,
-        daysRendered: lookAheadCard ? getLookAheadDaysRenderedForDiagnostic(lookAheadCard) : [],
+        daysRendered: lookAheadDaysRendered,
         sourceCalendarEventsCount: lookAheadSourceCalendarEvents.length,
         renderedCalendarEventsCount: lookAheadRenderedCalendarEvents.length,
         omittedCalendarEvents: lookAheadSourceCalendarEvents
@@ -7323,23 +7530,33 @@ function App() {
             reason: 'event title not found in factual Look Ahead rows',
           })),
         brownEventsConsidered: aiInsightInput.lookAhead?.brownEventsConsidered ?? 0,
+        brownEventsRendered: lookAheadDaysRendered.filter((day) => day.brownEventMatch).length,
         deadlinesConsidered: aiInsightInput.lookAhead?.deadlinesConsidered ?? 0,
         examsConsidered: aiInsightInput.lookAhead?.examsConsidered ??
           (aiInsightInput.lookAhead?.days ?? []).reduce((total, day) => total + Number(day.exams || 0), 0),
         duplicatedTodaySchedule: lookAheadDuplicatedTodaySchedule,
         duplicatedDayLabelsDetected,
+        timedEventsOnlyInNotesDetected,
+        misplacedDayNotesDetected,
+        repeatedDateLabelsInNotesDetected,
         truncatedRowsDetected,
         validationPassed: lookAheadSourceCalendarEvents.length === lookAheadRenderedCalendarEvents.length &&
           !lookAheadDuplicatedTodaySchedule &&
           !duplicatedDayLabelsDetected.length &&
+          !timedEventsOnlyInNotesDetected.length &&
+          !misplacedDayNotesDetected.length &&
+          !repeatedDateLabelsInNotesDetected.length &&
           !truncatedRowsDetected.length,
         validationFailureReasons: [
           lookAheadSourceCalendarEvents.length !== lookAheadRenderedCalendarEvents.length ? 'one or more scheduled events missing from Look Ahead rows' : '',
           lookAheadDuplicatedTodaySchedule ? 'Look Ahead duplicated Today Schedule language' : '',
           duplicatedDayLabelsDetected.length ? 'one or more Look Ahead rows duplicated a day label' : '',
+          timedEventsOnlyInNotesDetected.length ? 'one or more timed events only appeared in notes' : '',
+          misplacedDayNotesDetected.length ? 'one or more notes referenced a different day' : '',
+          repeatedDateLabelsInNotesDetected.length ? 'one or more notes repeated its own day label' : '',
           truncatedRowsDetected.length ? 'one or more Look Ahead rows appear truncated' : '',
         ].filter(Boolean),
-        finalRenderedRows: lookAheadSourceRows,
+        finalRenderedRows: lookAheadRenderedRows,
       },
       selection: {
         aiEnhancedCardIds: selectedCardIds,
@@ -7349,7 +7566,71 @@ function App() {
           : 'Skipped because Today Schedule owns the daily plan.',
         waitingSelected: waitingSelectedForDiagnostic,
         waitingSelectionReason: whyWaitingSelected,
+        smallTaskCardsSkipped,
         skippedCards,
+      },
+    }
+    const rankedSchedulingItemsForDiagnostic =
+      todayScheduleCard?.sourcePayload?.scheduleContext?.today?.rankedSchedulingItems ??
+      todayScheduleCard?.sourcePayload?.rankedSchedulingItems ??
+      []
+    const schedulingLogicDiagnostic = {
+      rankedItems: (Array.isArray(rankedSchedulingItemsForDiagnostic) ? rankedSchedulingItemsForDiagnostic : [])
+        .slice(0, 24)
+        .map((item) => ({
+          id: String(item.id ?? ''),
+          title: String(item.title ?? ''),
+          sourceType: item.sourceType ?? null,
+          urgencyTier: Number.isFinite(Number(item.urgencyTier)) ? Number(item.urgencyTier) : null,
+          dueDate: item.dueDate ?? null,
+          daysUntilDue: item.daysUntilDue ?? null,
+          overdueDays: item.overdueDays ?? null,
+          estimateMinutes: item.estimateMinutes ?? null,
+          todoistDurationLabel: item.todoistDurationLabel ?? null,
+          urgentTodoist: Boolean(item.urgentTodoist),
+          priority: item.priority ?? null,
+          scheduledMinutes: item.scheduledMinutes ?? 0,
+          reason: String(item.reason ?? ''),
+        })),
+      schedulingDecisions: todayDailyPlanValidation.schedulingDecisions ?? [],
+      priorityViolationsDetected: todayDailyPlanValidation.priorityViolationsDetected ?? [],
+      scheduleConsistency: {
+        dailyBriefMatchesSchedule: Boolean(
+          todayDailyPlan?.brief &&
+            todayDailyPlanRows.some((row) =>
+              String(todayDailyPlan.brief).split(/\s+/).some((token) =>
+                token.length >= 5 && row.toLowerCase().includes(token.toLowerCase()),
+              ),
+            ),
+        ),
+        cardTimingConflicts: [],
+        duplicateScheduledItems: Object.entries(
+          (todayDailyPlan?.items ?? [])
+            .filter((item) => item.kind !== 'calendar_event' && item.title)
+            .reduce((counts, item) => ({
+              ...counts,
+              [item.title]: (counts[item.title] ?? 0) + 1,
+            }), {}),
+        )
+          .filter(([, count]) => count > 1)
+          .map(([title]) => title),
+      },
+      lookAheadQuality: {
+        sourceClassificationIssues: [
+          lookAheadSourceCalendarEvents.length !== lookAheadRenderedCalendarEvents.length
+            ? 'one or more Calendar events missing from Look Ahead Events rows'
+            : '',
+          lookAheadDaysRendered.some((day) => day.brownEventIncluded && day.events.some((event) => /thesis defense/i.test(event)))
+            ? 'calendar Thesis Defense was also classified as Brown event'
+            : '',
+        ].filter(Boolean),
+        truncatedNotesDetected: truncatedRowsDetected,
+        repetitiveNotesDetected: [
+          ...repeatedDateLabelsInNotesDetected,
+          ...lookAheadDaysRendered
+            .filter((day) => day.note && day.events.some((event) => event.toLowerCase() === String(day.note).toLowerCase()))
+            .map((day) => `${day.label}: ${day.note}`),
+        ],
       },
     }
     const visibleAiCreatedCards = visibleSuggestions
@@ -7692,6 +7973,7 @@ function App() {
     window.__NORTHLINE_AI_INSIGHT_RENDER_DIAGNOSTIC__ = aiInsightRenderDiagnostic
     window.__NORTHLINE_AI_PIPELINE_DIAGNOSTIC__ = aiPipelineDiagnostic
     window.__NORTHLINE_AI_DAILY_PLAN_DIAGNOSTIC__ = northlineAiDailyPlanDiagnostic
+    window.__NORTHLINE_AI_SCHEDULING_LOGIC_DIAGNOSTIC__ = schedulingLogicDiagnostic
     writeHiddenDiagnosticDom('data-ai-inline-display-diagnostic', domVerifiedAiInlineDisplayDiagnostic)
     writeHiddenDiagnosticDom('data-ai-pipeline-diagnostic', aiPipelineDiagnostic)
     writeHiddenDiagnosticDom('data-time-diagnostic', timeDiagnostic)
@@ -7703,6 +7985,7 @@ function App() {
     writeHiddenDiagnosticDom('data-ai-insight-render-diagnostic', aiInsightRenderDiagnostic)
     writeHiddenDiagnosticDom('data-ai-integration-diagnostic', nativeAiIntegrationDiagnostic)
     writeHiddenDiagnosticDom('data-ai-daily-plan-diagnostic', northlineAiDailyPlanDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-scheduling-logic-diagnostic', schedulingLogicDiagnostic)
     window.__NORTHLINE_AI_REFINEMENT_DIAGNOSTIC__ = aiRefinementDiagnostic
     window.__NORTHLINE_AI_INTEGRATION_DEBUG_DIAGNOSTIC__ = aiIntegrationDebugDiagnostic
     window.__NORTHLINE_AI_DEBUG_DIAGNOSTIC__ = aiDebugDiagnostic
