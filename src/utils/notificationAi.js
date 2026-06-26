@@ -421,6 +421,9 @@ function summarizeCard(card, section = getCardSection(card)) {
   const estimateItems = getDetailItems(card, /^(estimate|estimated time|time)$/i)
   const priorityItems = getDetailItems(card, /^(priority|urgency)$/i)
   const cardType = getCardType(card)
+  const sourceMetadata = card?.sourceMetadata && typeof card.sourceMetadata === 'object'
+    ? card.sourceMetadata
+    : {}
   const scheduleLikeCard =
     cardType === 'today_schedule' ||
     cardType === 'focus_block' ||
@@ -433,6 +436,17 @@ function summarizeCard(card, section = getCardSection(card)) {
     type: cardType || compactPlanningText(card?.category, 40),
     section,
     source: compactPlanningText(card?.source, 60),
+    sourceFreshness: {
+      sourceName: compactPlanningText(sourceMetadata.sourceName || card?.source, 60),
+      sourceType: compactPlanningText(sourceMetadata.sourceType, 40),
+      sourceHealth: compactPlanningText(sourceMetadata.sourceHealth, 40),
+      lastRefreshedAt: sourceMetadata.lastRefreshedAt ?? null,
+      staleReason: sourceMetadata.sourceHealth === 'stale'
+        ? 'source snapshot is older than the freshness window'
+        : sourceMetadata.sourceHealth === 'error'
+          ? 'source refresh failed'
+          : '',
+    },
     sourceSummary: compactPlanningText(card?.summary || card?.short || card?.detail, 180),
     status: compactPlanningText(statusItems[0] || card?.decisionLabel || card?.summary || card?.short, 140),
     dueDate: scheduleLikeCard ? null : card?.dueDate ?? null,
@@ -895,6 +909,40 @@ export function buildAIInsightInput({
   const waitingSummary = getWaitingSummary(safeCards)
   const staleWaitingItems = getStaleWaitingItems(waitingSummary)
   const aiEligibleStaleWaitingItems = staleWaitingItems.length >= 2 ? staleWaitingItems : []
+  const staleSourcesIncludedInPrompt = safeCards
+    .map((card) => {
+      const metadata = card?.sourceMetadata && typeof card.sourceMetadata === 'object'
+        ? card.sourceMetadata
+        : null
+
+      if (!metadata || !['stale', 'error'].includes(String(metadata.sourceHealth ?? '').toLowerCase())) {
+        return null
+      }
+
+      return {
+        source: compactText(metadata.sourceName || card.source || 'Unknown source', 60),
+        sourceType: compactText(metadata.sourceType, 40),
+        cardId: String(card.id ?? ''),
+        title: compactText(card.title, 90),
+        staleReason: metadata.sourceHealth === 'error'
+          ? 'source refresh failed'
+          : 'source snapshot is older than the freshness window',
+        lastRefreshedAt: metadata.lastRefreshedAt ?? null,
+      }
+    })
+    .filter(Boolean)
+    .slice(0, 12)
+  const sheetsStaleSources = staleSourcesIncludedInPrompt
+    .filter((entry) => entry.source === 'Google Sheets' || entry.sourceType === 'sheets')
+    .slice(0, 8)
+  const sourceFreshness = {
+    googleSheets: {
+      fresh: sheetsStaleSources.length === 0,
+      staleCardsInContext: sheetsStaleSources.length,
+      staleSources: sheetsStaleSources,
+    },
+    staleSourcesIncludedInPrompt,
+  }
   const overdueItems = getOverdueItems(safeCards, now)
   const passedButIncompleteExams = getPassedButIncompleteExams(safeCards, now)
   const highPressureSignalCount = [
@@ -931,6 +979,7 @@ export function buildAIInsightInput({
     weatherImpacts,
     examTopicReadiness,
     waitingSummary,
+    sourceFreshness,
     staleWaitingItems: aiEligibleStaleWaitingItems,
     overdueItems,
     passedButIncompleteExams,
@@ -997,6 +1046,8 @@ export function buildAIInsightInput({
       cardHistoryPatternsCount: cardHistory.length,
       whoopStatusIncluded: healthContext?.status ?? 'unavailable',
       estimatedTokenCount,
+      sheetsStaleCardsInContext: sourceFreshness.googleSheets.staleCardsInContext,
+      staleSourcesIncludedInPrompt,
       hasTodaySchedule: Boolean(todaySchedule),
       hasLookAhead: Boolean(lookAhead),
       mandatoryInsightTargets,
@@ -1018,6 +1069,7 @@ export function buildAIInsightInput({
         overdueItems: overdueItems.map((card) => card.title),
         passedButIncompleteExams: passedButIncompleteExams.map((card) => card.title),
         staleWaitingItems: aiEligibleStaleWaitingItems.map((card) => card.title),
+        sourceFreshness,
         weatherImpacts,
         cardHistory,
       },
@@ -2471,42 +2523,6 @@ function ensurePriorityWorkItemsPlanned(items = [], card = {}, targetCards = [])
   return nextItems
 }
 
-function buildDailyPlanItemsFromScheduleBlocks(scheduleBlockPlans = [], card = {}, targetSet = new Set()) {
-  const blocks = getScheduleBlocksForCard(card, [card])
-  const blockById = new Map(blocks.map((block) => [String(block.id ?? ''), block]))
-
-  return scheduleBlockPlans.flatMap((plan) => {
-    const block = blockById.get(String(plan?.parentBlockId ?? '')) ?? blocks[0] ?? {}
-    const blockRange = splitTimeRangeLabel(block.localRange)
-    const blockEndMeridiem = getMeridiem(blockRange?.endLabel)
-    let cursorMinutes = parseClockLabelToMinutes(blockRange?.startLabel, getMeridiem(blockRange?.startLabel) || blockEndMeridiem)
-
-    return (Array.isArray(plan?.subBlocks) ? plan.subBlocks : []).map((subBlock) => {
-      const explicitStart = compactText(subBlock.startLabel || subBlock.start, 24)
-      const explicitEnd = compactText(subBlock.endLabel || subBlock.end, 24)
-      const duration = Number.isFinite(Number(subBlock.durationMinutes)) ? Math.round(Number(subBlock.durationMinutes)) : null
-      const start = explicitStart || (cursorMinutes !== null ? formatMinutesAsClockLabel(cursorMinutes) : '')
-      const startMinutes = parseClockLabelToMinutes(start, getMeridiem(start) || blockEndMeridiem)
-      const end = explicitEnd || (startMinutes !== null && duration ? formatMinutesAsClockLabel(startMinutes + duration) : '')
-      const item = normalizeDailyPlanItem({
-        start,
-        end,
-        title: subBlock.label || subBlock.title,
-        kind: subBlock.isOptional ? 'optional' : '',
-        sourceCardIds: subBlock.sourceCardIds,
-        aiSuggested: true,
-        reason: 'Adapted from AI schedule block plan.',
-      }, targetSet)
-
-      if (item?.endMinutes !== null) {
-        cursorMinutes = item.endMinutes
-      }
-
-      return item
-    }).filter(Boolean)
-  })
-}
-
 function buildFallbackDailyBrief(insight = {}, card = {}) {
   const sourceText = compactAiSentence(
     insight?.aiDailySchedulePlan?.brief ||
@@ -2565,10 +2581,14 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
     .slice(0, 12)
     .map((item) => normalizeDailyPlanItem(item, targetSet))
     .filter(Boolean)
-  const fallbackItems = normalizedRawItems.length
-    ? []
-    : buildDailyPlanItemsFromScheduleBlocks(scheduleBlockPlans, card, targetSet)
-  let items = [...normalizedRawItems, ...fallbackItems]
+  let items = [...normalizedRawItems]
+  if (!normalizedRawItems.length && scheduleBlockPlans.length) {
+    diagnostic.priorityViolationsDetected.push({
+      type: 'schedule_block_plan_without_daily_plan',
+      details: 'Today Schedule received block-level AI output but no valid chronological aiDailySchedulePlan.',
+      repaired: false,
+    })
+  }
   const exactCalendarItems = items.filter((item) => item.kind === 'calendar_event')
   const calendarItemKeys = new Set(exactCalendarItems.map((item) =>
     `${normalizePlanTitleKey(item.title)}|${normalizeTimeRangeText(item.start)}|${normalizeTimeRangeText(item.end)}`,
@@ -3768,7 +3788,7 @@ function normalizeAIEnhancements({
     enhancements.fallbackSuggestion = safeNativeText
   }
 
-  if (scheduleBlockPlans.length) {
+  if (scheduleBlockPlans.length && getCardType(card) !== 'today_schedule') {
     enhancements.scheduleBlockPlans = scheduleBlockPlans
   }
 
@@ -4424,6 +4444,9 @@ function normalizeAttachedInsightForRender(insight = {}, card = {}, targetSet = 
 
     if (dailyPlanResult.plan) {
       aiEnhancements.aiDailySchedulePlan = dailyPlanResult.plan
+    } else {
+      delete aiEnhancements.aiDailySchedulePlan
+      delete aiEnhancements.scheduleBlockPlans
     }
   }
 

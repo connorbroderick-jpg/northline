@@ -207,7 +207,12 @@ export async function fetchGoogleSheetsSnapshot() {
     throw new Error(errorMessage)
   }
 
-  return response.json()
+  const body = await response.json()
+
+  return {
+    ...body,
+    __httpStatus: response.status,
+  }
 }
 
 export async function fetchGoogleCalendarSnapshot() {

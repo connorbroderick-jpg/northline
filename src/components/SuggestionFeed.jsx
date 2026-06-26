@@ -1395,12 +1395,7 @@ function getAiEnhancementTypes(suggestion) {
   const enhancements = getAiEnhancements(suggestion)
   return AI_NATIVE_ENHANCEMENT_TYPES.filter((type) => {
     if (type === 'aiDailySchedulePlan') {
-      return (
-        (Array.isArray(enhancements.aiDailySchedulePlan?.items) && enhancements.aiDailySchedulePlan.items.length > 0) ||
-        (suggestion?.type === 'today_schedule' &&
-          Array.isArray(enhancements.scheduleBlockPlans) &&
-          enhancements.scheduleBlockPlans.some((plan) => Array.isArray(plan?.subBlocks) && plan.subBlocks.length > 0))
-      )
+      return Array.isArray(enhancements.aiDailySchedulePlan?.items) && enhancements.aiDailySchedulePlan.items.length > 0
     }
 
     if (type === 'scheduleBlockPlan') {
@@ -1413,47 +1408,6 @@ function getAiEnhancementTypes(suggestion) {
 
     return Boolean(cleanDisplayText(enhancements[type]))
   })
-}
-
-function getAiDailySchedulePlanFromBlockPlans(suggestion) {
-  const plans = getAiEnhancements(suggestion).scheduleBlockPlans
-
-  if (suggestion?.type !== 'today_schedule' || !Array.isArray(plans) || !plans.length) {
-    return null
-  }
-
-  const items = []
-
-  for (const plan of plans) {
-    const subBlocks = Array.isArray(plan?.subBlocks) ? plan.subBlocks : []
-
-    for (const subBlock of subBlocks) {
-      const start = cleanDisplayText(subBlock?.startLabel)
-      const end = cleanDisplayText(subBlock?.endLabel)
-      const title = cleanDisplayText(subBlock?.label)
-
-      if (start && end && title) {
-        items.push({
-          start,
-          end,
-          title,
-          kind: 'task',
-          locked: false,
-        })
-      }
-    }
-  }
-
-  return items.length
-    ? {
-        brief:
-          cleanDisplayText(suggestion?.insight) ||
-          cleanDisplayText(suggestion?.nativeText) ||
-          'Use the remaining block for the highest-ranked due and overdue work.',
-        items,
-        validationDiagnostic: null,
-      }
-    : null
 }
 
 function normalizeScheduleItemKey(value) {
@@ -1527,7 +1481,7 @@ function repairDisplaySchedulePriority(items, suggestion) {
 }
 
 function getAiDailySchedulePlan(suggestion) {
-  const plan = getAiEnhancements(suggestion).aiDailySchedulePlan ?? getAiDailySchedulePlanFromBlockPlans(suggestion)
+  const plan = getAiEnhancements(suggestion).aiDailySchedulePlan
 
   if (!plan || !Array.isArray(plan.items) || !plan.items.length) {
     return null

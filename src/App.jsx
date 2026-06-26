@@ -150,6 +150,12 @@ const SOURCE_AUTO_REFRESH_INTERVAL_MS = 10 * 60 * 1000
 const SOURCE_REFRESH_DEBOUNCE_MS = 30 * 1000
 const AI_AUTO_REFRESH_COOLDOWN_MINUTES = Math.round(AI_AUTO_REFRESH_COOLDOWN_MS / 60000)
 const AI_AUTO_REFRESH_ENABLED = false
+/** @typedef {'automatic_watcher' | 'integration_refresh' | 'manual_ai_button'} AiRefreshTrigger */
+const AI_REFRESH_TRIGGER_SOURCES = Object.freeze({
+  automaticWatcher: 'automatic_watcher',
+  integrationRefresh: 'integration_refresh',
+  manualAiButton: 'manual_ai_button',
+})
 const DEFAULT_FOCUS_GOAL_MINUTES = 240
 const DEFAULT_PROMPT_TEXT = 'Ask Northline what to do next...'
 const WORDMARK_SRC = '/brand/northline-wordmark.svg'
@@ -1897,6 +1903,7 @@ const SOURCE_DIAGNOSTIC_LABELS = {
   whoop: 'WHOOP',
   weather: 'Weather',
 }
+const SOURCE_STALE_AFTER_MS = 6 * 60 * 60 * 1000
 
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
@@ -1910,6 +1917,118 @@ function sanitizeDiagnosticMessage(value, fallbackMessage = '') {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 220)
+}
+
+function normalizeAiRefreshTrigger(value, manual = false) {
+  if (value === AI_REFRESH_TRIGGER_SOURCES.manualAiButton) {
+    return AI_REFRESH_TRIGGER_SOURCES.manualAiButton
+  }
+
+  if (value === AI_REFRESH_TRIGGER_SOURCES.integrationRefresh) {
+    return AI_REFRESH_TRIGGER_SOURCES.integrationRefresh
+  }
+
+  if (manual) {
+    return AI_REFRESH_TRIGGER_SOURCES.manualAiButton
+  }
+
+  return AI_REFRESH_TRIGGER_SOURCES.automaticWatcher
+}
+
+function createInitialSheetsRefreshDiagnostic() {
+  return {
+    manualSourceRefreshRequested: false,
+    manualSourceRefreshAt: null,
+    sheetsRefreshRequested: false,
+    sheetsRefreshStartedAt: null,
+    sheetsRefreshCompletedAt: null,
+    sheetsRefreshSucceeded: false,
+    sheetsRefreshFailureReason: null,
+    sheetsApiStatus: null,
+    sheetsAuthOk: null,
+    cacheBypassed: false,
+    backendCacheHit: null,
+    frontendSnapshotReplaced: false,
+    previousSheetsSnapshotAt: null,
+    newSheetsSnapshotAt: null,
+    sheetsCardsBeforeRefresh: 0,
+    sheetsCardsAfterRefresh: 0,
+    staleSheetsCards: [],
+    cardsRebuiltAfterSheetsRefresh: false,
+    aiSemanticHashUpdatedAfterSheetsRefresh: false,
+  }
+}
+
+function isSheetsBackedCard(card = {}) {
+  const metadata = card.sourceMetadata ?? {}
+  return metadata.sourceType === 'sheets' ||
+    metadata.sourceName === 'Google Sheets' ||
+    card.source === 'Google Sheets'
+}
+
+function getSheetsCardStaleReason(card = {}, now = new Date()) {
+  const metadata = card.sourceMetadata ?? {}
+  const health = String(metadata.sourceHealth ?? '').toLowerCase()
+
+  if (health === 'error') {
+    return 'source refresh failed'
+  }
+
+  if (health === 'stale') {
+    return 'source snapshot is older than the freshness window'
+  }
+
+  const lastRefreshedAt = metadata.lastRefreshedAt ?? null
+  const refreshedAtMs = lastRefreshedAt ? new Date(lastRefreshedAt).getTime() : 0
+
+  if (!refreshedAtMs || Number.isNaN(refreshedAtMs)) {
+    return 'missing source refresh timestamp'
+  }
+
+  if (now.getTime() - refreshedAtMs > SOURCE_STALE_AFTER_MS) {
+    return 'source snapshot is older than the freshness window'
+  }
+
+  return ''
+}
+
+function getSheetsCardDiagnostics(cards = [], now = new Date()) {
+  return (Array.isArray(cards) ? cards : [])
+    .filter(isSheetsBackedCard)
+    .map((card) => {
+      const staleReason = getSheetsCardStaleReason(card, now)
+
+      return staleReason
+        ? {
+            cardId: String(card.id ?? ''),
+            title: String(card.title ?? ''),
+            sourceType: String(card.sourceMetadata?.sourceType ?? card.source ?? ''),
+            lastRefreshedAt: card.sourceMetadata?.lastRefreshedAt ?? null,
+            staleReason,
+          }
+        : null
+    })
+    .filter(Boolean)
+}
+
+function getSheetsRefreshResultDiagnostic(result) {
+  const snapshot = result?.status === 'fulfilled' ? result.value : null
+  const mode = String(snapshot?.mode ?? '')
+  const succeeded = result?.status === 'fulfilled' && mode === 'live'
+  const failureReason = succeeded
+    ? null
+    : result?.status === 'rejected'
+      ? buildSourceRefreshErrorMessage(result.reason, 'Unable to load Google Sheets data.')
+      : sanitizeDiagnosticMessage(snapshot?.message || `Google Sheets returned ${mode || 'an unknown status'}.`)
+
+  return {
+    succeeded,
+    failureReason,
+    apiStatus: Number.isFinite(Number(snapshot?.__httpStatus)) ? Number(snapshot.__httpStatus) : null,
+    authOk: mode ? mode !== 'not_connected' : null,
+    backendCacheHit: snapshot?.__backendCacheHit ?? null,
+    snapshotAt: snapshot?.syncedAt ?? null,
+  }
 }
 
 function getMinutesSinceIso(value, now = Date.now()) {
@@ -1973,6 +2092,7 @@ function createInitialAiResponseDiagnostic() {
 
 function createInitialAiPipelineAttempt() {
   return {
+    triggerSource: null,
     manualRefreshClicked: false,
     manualRefreshStartedAt: null,
     manualRefreshFinishedAt: null,
@@ -1985,6 +2105,7 @@ function createInitialAiPipelineAttempt() {
     productValidationPassed: false,
     validationFailureReason: null,
     outputStoredAsValid: false,
+    successfulRefreshTimeUpdated: false,
     manualRefreshResult: null,
     failureReason: null,
   }
@@ -2042,6 +2163,7 @@ function createInitialAiRefreshDiagnosticCounters() {
     lastEndpointCallAt: null,
     lastSuccessfulModelCallAt: null,
     lastFailedModelCallAt: null,
+    lastFailedRefreshAt: null,
     lastUiMergeAt: null,
     lastDecision: 'skipped-no-semantic-change',
     currentRefreshDecision: {
@@ -2094,6 +2216,7 @@ function createInitialAiRefreshCallerTrace() {
       'The previous automatic AI effect could be reached by minute-level app clock and remaining-time updates; the current refresh key uses source/planning signatures and coarse local time only.',
     lastTriggerSource: null,
     lastBlockedReason: null,
+    inFlightDuplicateBlocked: false,
   }
 }
 
@@ -2137,6 +2260,11 @@ function recordAiRefreshCallerTrace(traceRef, event = {}) {
     nonAiRefreshReason: event.nonAiRefreshReason || '',
     blockedReason: event.blockedReason || '',
     apiCallHappened: Boolean(event.apiCallHappened),
+    forceRefresh: Boolean(event.forceRefresh),
+    bypassedSemanticHash: Boolean(event.bypassedSemanticHash),
+    bypassedCooldown: Boolean(event.bypassedCooldown),
+    semanticHashRequiredForThisTrigger: Boolean(event.semanticHashRequiredForThisTrigger),
+    inFlightDuplicateBlocked: Boolean(event.inFlightDuplicateBlocked),
   }
   const lastAttemptedRefreshes = pruneAiRefreshEvents(
     [...(traceRef.current.lastAttemptedRefreshes ?? []), nextEvent],
@@ -2148,6 +2276,7 @@ function recordAiRefreshCallerTrace(traceRef, event = {}) {
     lastAttemptedRefreshes,
     lastTriggerSource: nextEvent.triggerSource,
     lastBlockedReason: nextEvent.blockedReason || null,
+    inFlightDuplicateBlocked: Boolean(nextEvent.inFlightDuplicateBlocked || traceRef.current.inFlightDuplicateBlocked),
   }, now.getTime())
 
   return nextEvent
@@ -2168,14 +2297,24 @@ function getRefreshTraceBase({
     hashChanged: Boolean(previousSemanticHash && previousSemanticHash !== currentSemanticHash),
     aiRefreshTriggered: false,
     aiRefreshReason: '',
-    triggerSource: manualRefresh ? 'manual' : 'automatic',
+    triggerSource: manualRefresh
+      ? AI_REFRESH_TRIGGER_SOURCES.manualAiButton
+      : AI_REFRESH_TRIGGER_SOURCES.automaticWatcher,
     lastAiRefreshAt,
     minutesSinceLastAiRefresh,
     cooldownBlocked: false,
     manualRefresh,
+    forceRefresh: Boolean(manualRefresh),
+    bypassedSemanticHash: Boolean(manualRefresh),
+    bypassedCooldown: Boolean(manualRefresh),
+    semanticHashRequiredForThisTrigger: !manualRefresh,
+    refreshAllowed: false,
+    blockedReason: null,
+    aiEndpointCallHappened: false,
+    inFlightDuplicateBlocked: false,
     volatileFieldsExcluded: true,
     aiOutputExcludedFromHash: true,
-    sourceTimestampsExcludedFromHash: true,
+    sourceTimestampsExcludedFromHash: false,
     currentTimePrecisionUsed: 'localDate + coarse localTimePeriod',
     aiModelCalled: false,
     semanticDiffSummary: previousSemanticHash === currentSemanticHash
@@ -2223,6 +2362,7 @@ function summarizeAIInsightInputForRefresh(input = {}) {
     overdueItemSignatures: overdueItems.map(getCardSummarySignature).sort(),
     passedButIncompleteExamSignatures: (input.passedButIncompleteExams ?? []).map(getCardSummarySignature).sort(),
     staleWaitingItemSignatures: (input.staleWaitingItems ?? []).map(getCardSummarySignature).sort(),
+    sourceFreshnessSignature: stableStringify(input.sourceFreshness ?? {}),
     healthContextSignature: stableStringify(stripVolatileFields(input.healthContext ?? {})),
     weatherImpactSignatures: (input.weatherImpacts ?? []).map((impact) => stableStringify(stripVolatileFields(impact))).sort(),
     examTopicReadinessSignatures: (input.examTopicReadiness ?? []).map((topic) => stableStringify(stripVolatileFields(topic))).sort(),
@@ -2249,6 +2389,7 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     arrayChanged(previousSummary.passedButIncompleteExamSignatures, currentSummary.passedButIncompleteExamSignatures) ||
     arrayChanged(previousSummary.examTopicReadinessSignatures, currentSummary.examTopicReadinessSignatures)
   const waitingItemsChanged = arrayChanged(previousSummary.staleWaitingItemSignatures, currentSummary.staleWaitingItemSignatures)
+  const sourceFreshnessChanged = (previousSummary.sourceFreshnessSignature ?? '') !== (currentSummary.sourceFreshnessSignature ?? '')
   const healthContextChanged = (previousSummary.healthContextSignature ?? '') !== (currentSummary.healthContextSignature ?? '')
   const weatherImpactsChanged = arrayChanged(previousSummary.weatherImpactSignatures, currentSummary.weatherImpactSignatures)
   const changedLabels = [
@@ -2261,6 +2402,7 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     overdueItemsChanged ? 'overdue/due items' : '',
     examContextChanged ? 'exam readiness/status' : '',
     waitingItemsChanged ? 'stale waiting items' : '',
+    sourceFreshnessChanged ? 'source freshness' : '',
     healthContextChanged ? 'WHOOP planning context' : '',
     weatherImpactsChanged ? 'weather impacts' : '',
   ].filter(Boolean)
@@ -2275,6 +2417,7 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     overdueItemsChanged,
     examContextChanged,
     waitingItemsChanged,
+    sourceFreshnessChanged,
     healthContextChanged,
     weatherImpactsChanged,
     hasMajorSemanticChange: changedLabels.length > 0,
@@ -2346,6 +2489,18 @@ function getSourceSnapshotFromRefreshResult(sourceKey, result, fallbackState) {
   }
 
   if (sourceKey === 'googleSheets') {
+    if (result.value?.mode !== 'live') {
+      return {
+        ...(fallbackState ?? {}),
+        status: fallbackState?.status === 'live' ? 'live' : 'error',
+        error: sanitizeDiagnosticMessage(
+          result.value?.message,
+          `Google Sheets returned ${result.value?.mode || 'an unknown status'}.`,
+        ),
+        message: '',
+      }
+    }
+
     return getGoogleSheetsStateFromSnapshot(result.value)
   }
 
@@ -3694,6 +3849,8 @@ function App() {
     nonAiCardsChanged: false,
     sourceSemanticDiffSummary: 'Initial source hash baseline.',
   }))
+  const [sheetsRefreshDiagnostic, setSheetsRefreshDiagnostic] = useState(createInitialSheetsRefreshDiagnostic)
+  const [integrationRefreshCheckToken, setIntegrationRefreshCheckToken] = useState(0)
   const pinnedWallpaper = useMemo(
     () =>
       getSavedWallpaperById(
@@ -3740,6 +3897,7 @@ function App() {
   const lastAiPipelineAttemptRef = useRef(createInitialAiPipelineAttempt())
   const refreshNotificationAiInsightsRef = useRef(null)
   const currentAIInsightInputSummaryRef = useRef(null)
+  const currentSemanticHashRef = useRef('')
   const aiSemanticDiffRef = useRef(null)
   const cardHistoryStoreRef = useRef(cardHistoryStore)
   const sourceHashesRef = useRef({})
@@ -3747,6 +3905,7 @@ function App() {
   const nonAiCardsHashRef = useRef('')
   const cardHistoryUpdateKeyRef = useRef('')
   const lastSourceRefreshRequestAtRef = useRef(0)
+  const lastSheetsSnapshotAtRef = useRef(googleSheetsState.syncedAt ?? null)
   const sourceSnapshotCacheInvalidatedRef = useRef(Boolean(sourceSnapshotCache.invalidated))
   const initialSourceSnapshotCacheUsedRef = useRef(
     Boolean(
@@ -3756,6 +3915,7 @@ function App() {
     ),
   )
   const latestSourceRefreshSummaryRef = useRef(null)
+  const pendingIntegrationAiRefreshRef = useRef(null)
   const sourceRefreshAttemptedThisLoadRef = useRef(false)
   const sourceAutoRefreshOpenCheckScheduledRef = useRef(false)
   const startupAiRefreshAttemptedRef = useRef(false)
@@ -4705,6 +4865,10 @@ function App() {
   }, [sourceAutoRefreshState])
 
   useEffect(() => {
+    lastSheetsSnapshotAtRef.current = googleSheetsState.syncedAt ?? null
+  }, [googleSheetsState.syncedAt])
+
+  useEffect(() => {
     sourceHashesRef.current = sourceHashes
     snapshotHashRef.current = snapshotHash
     setRefreshDiagnostic((currentDiagnostic) => ({
@@ -5176,8 +5340,66 @@ function App() {
   )
   useEffect(() => {
     currentAIInsightInputSummaryRef.current = currentAIInsightInputSummary
+    currentSemanticHashRef.current = semanticHash
     aiSemanticDiffRef.current = aiSemanticDiff
-  }, [aiSemanticDiff, currentAIInsightInputSummary])
+  }, [aiSemanticDiff, currentAIInsightInputSummary, semanticHash])
+
+  useEffect(() => {
+    setSheetsRefreshDiagnostic((currentDiagnostic) => {
+      if (!currentDiagnostic.sheetsRefreshRequested) {
+        return currentDiagnostic
+      }
+
+      const sheetsCardsAfterRefresh = allTabSuggestions.filter(isSheetsBackedCard).length
+      const newSheetsSnapshotAt = googleSheetsState.syncedAt ?? currentDiagnostic.newSheetsSnapshotAt
+      const frontendSnapshotReplaced = Boolean(
+        currentDiagnostic.sheetsRefreshSucceeded &&
+          newSheetsSnapshotAt &&
+          newSheetsSnapshotAt !== currentDiagnostic.previousSheetsSnapshotAt,
+      )
+      const nextDiagnostic = {
+        ...currentDiagnostic,
+        frontendSnapshotReplaced,
+        newSheetsSnapshotAt,
+        sheetsCardsAfterRefresh,
+        staleSheetsCards: getSheetsCardDiagnostics(allTabSuggestions, now),
+        cardsRebuiltAfterSheetsRefresh: Boolean(
+          currentDiagnostic.sheetsRefreshSucceeded &&
+            currentDiagnostic.sheetsRefreshCompletedAt &&
+            sheetsCardsAfterRefresh > 0 &&
+            allTabSuggestions.some((card) =>
+              isSheetsBackedCard(card) &&
+                card.sourceMetadata?.lastRefreshedAt === newSheetsSnapshotAt,
+            ),
+        ),
+        aiSemanticHashUpdatedAfterSheetsRefresh: Boolean(
+          currentDiagnostic.sheetsRefreshSucceeded &&
+            currentDiagnostic.sheetsRefreshCompletedAt &&
+            (
+              aiSemanticDiff.sourceFreshnessChanged ||
+              aiSemanticDiff.activeCardsChanged ||
+              aiSemanticDiff.needsReviewCardsChanged ||
+              aiSemanticDiff.todayScheduleChanged ||
+              aiSemanticDiff.overdueItemsChanged
+            )
+        ),
+      }
+
+      return stableStringify(nextDiagnostic) === stableStringify(currentDiagnostic)
+        ? currentDiagnostic
+        : nextDiagnostic
+    })
+  }, [
+    aiSemanticDiff.activeCardsChanged,
+    aiSemanticDiff.needsReviewCardsChanged,
+    aiSemanticDiff.overdueItemsChanged,
+    aiSemanticDiff.sourceFreshnessChanged,
+    aiSemanticDiff.todayScheduleChanged,
+    allTabSuggestions,
+    googleSheetsState.syncedAt,
+    now,
+  ])
+
   const cachedAiOutput = aiInsightCache.output
   const cachedAiSemanticHash = aiInsightCache.semanticHash || semanticHash
   const aiCacheMatchesCurrentSemanticHash = Boolean(
@@ -5365,40 +5587,66 @@ function App() {
   }, [allTabSuggestions, cardActionState, deterministicCardsHash])
 
   const refreshNotificationAiInsights = useCallback(
-    async ({ manual = false, reason = 'semantic_change' } = {}) => {
+    async ({
+      manual = false,
+      reason = 'semantic_change',
+      triggerSource = null,
+      previousSemanticHashOverride = '',
+    } = {}) => {
       const currentCache = aiInsightCacheRef.current
       const nowMs = Date.now()
       const refreshCheckAt = new Date(nowMs).toISOString()
       const lastAiRefreshAt = lastAutomaticAiRefreshAtRef.current || currentCache.generatedAt || null
+      const normalizedTriggerSource = normalizeAiRefreshTrigger(triggerSource, manual)
+      const manualAiButtonClicked = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.manualAiButton
+      const integrationRefreshTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.integrationRefresh
+      const automaticWatcherTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticWatcher
+      const forceRefresh = manualAiButtonClicked
+      const bypassSemanticHash = manualAiButtonClicked
+      const bypassCooldown = manualAiButtonClicked
+      const requireSemanticHashChange = !manualAiButtonClicked
+      const previousSemanticHashForDecision =
+        previousSemanticHashOverride ||
+        currentCache.semanticHash ||
+        currentCache.previousSemanticHash ||
+        ''
       lastAiPipelineAttemptRef.current = {
         ...createInitialAiPipelineAttempt(),
-        manualRefreshClicked: Boolean(manual),
+        triggerSource: normalizedTriggerSource,
+        manualRefreshClicked: manualAiButtonClicked,
         manualRefreshStartedAt: refreshCheckAt,
-        endpointRequested: true,
       }
       const cacheLocalDate = currentCache.localDate ||
         (currentCache.generatedAt ? getDateKey(new Date(currentCache.generatedAt)) : '')
-      const semanticHashChanged = Boolean(currentCache.semanticHash && currentCache.semanticHash !== semanticHash)
+      const semanticHashChanged = Boolean(
+        previousSemanticHashForDecision &&
+          previousSemanticHashForDecision !== semanticHash,
+      )
       const isNewLocalDay = Boolean(
         cacheLocalDate &&
           aiInsightInput.localDate &&
           cacheLocalDate !== aiInsightInput.localDate,
       )
-      const triggerReason = isNewLocalDay && !manual ? 'new_day' : reason
+      const triggerReason = isNewLocalDay && !manualAiButtonClicked ? 'new_day' : reason
       const recordRefreshAttempt = (details = {}) =>
         recordAiRefreshCallerTrace(aiRefreshCallerTraceRef, {
-          triggerSource: manual ? 'manual' : details.triggerSource || 'refresh_function',
+          triggerSource: details.triggerSource || normalizedTriggerSource,
           caller: details.caller || 'src/App.jsx:refreshNotificationAiInsights',
           reason: details.reason || triggerReason,
           semanticHash,
-          previousSemanticHash: currentCache.semanticHash || currentCache.previousSemanticHash || '',
+          previousSemanticHash: previousSemanticHashForDecision,
           hashChanged: semanticHashChanged,
           cooldownBlocked: Boolean(details.cooldownBlocked),
-          manualRefresh: manual,
+          manualRefresh: manualAiButtonClicked,
           nonAiRefreshReason: details.nonAiRefreshReason || '',
           allowed: Boolean(details.allowed),
           blockedReason: details.blockedReason || '',
           apiCallHappened: Boolean(details.apiCallHappened),
+          forceRefresh,
+          bypassedSemanticHash: bypassSemanticHash,
+          bypassedCooldown: bypassCooldown,
+          semanticHashRequiredForThisTrigger: requireSemanticHashChange,
+          inFlightDuplicateBlocked: Boolean(details.inFlightDuplicateBlocked),
         })
       aiRefreshDiagnosticCountersRef.current = {
         ...aiRefreshDiagnosticCountersRef.current,
@@ -5407,10 +5655,10 @@ function App() {
         aiEligibilityCheckCountSinceLoad:
           aiRefreshDiagnosticCountersRef.current.aiEligibilityCheckCountSinceLoad + 1,
         lastRefreshCheckAt: refreshCheckAt,
-        lastDecision: manual ? 'manual-refresh' : aiRefreshDiagnosticCountersRef.current.lastDecision,
+        lastDecision: manualAiButtonClicked ? 'manual-refresh' : aiRefreshDiagnosticCountersRef.current.lastDecision,
         currentRefreshDecision: {
           checkedAt: refreshCheckAt,
-          triggerSource: manual ? 'manual' : 'automatic_watcher',
+          triggerSource: normalizedTriggerSource,
           allowed: false,
           blockedReason: null,
           apiCallHappened: false,
@@ -5420,15 +5668,24 @@ function App() {
         const nextTrace = {
           ...getRefreshTraceBase({
             currentSemanticHash: semanticHash,
-            previousSemanticHash: currentCache.semanticHash || currentCache.previousSemanticHash || '',
+            previousSemanticHash: previousSemanticHashForDecision,
             lastAiRefreshAt,
-            manualRefresh: manual,
+            manualRefresh: manualAiButtonClicked,
             nowMs,
           }),
           aiRefreshReason: triggerReason,
           previousAIInsightInputSummary: currentCache.inputSummary ?? null,
           currentAIInsightInputSummary,
           ...aiSemanticDiff,
+          triggerSource: normalizedTriggerSource,
+          manualAiButtonClicked,
+          integrationRefreshTriggered,
+          automaticWatcherTriggered,
+          forceRefresh,
+          bypassedSemanticHash: bypassSemanticHash,
+          bypassedCooldown: bypassCooldown,
+          semanticHashRequiredForThisTrigger: requireSemanticHashChange,
+          refreshAllowed: Boolean(patch.refreshAllowed ?? patch.aiRefreshTriggered ?? false),
           ...patch,
         }
 
@@ -5464,11 +5721,42 @@ function App() {
         return { status: 'skipped', reason: 'dev_inline_fixture' }
       }
 
-      if (
-        !manual &&
-        currentCache.semanticHash === semanticHash &&
-        currentCache.output
-      ) {
+      if (automaticWatcherTriggered && !AI_AUTO_REFRESH_ENABLED) {
+        recordRefreshAttempt({
+          allowed: false,
+          blockedReason: 'auto_refresh_disabled',
+        })
+        setTrace({
+          aiRefreshTriggered: false,
+          aiRefreshReason: 'auto_refresh_disabled',
+          semanticDiffSummary: 'Automatic AI refresh is disabled; cached AI output is preserved until manual refresh.',
+          whyAiDidNotRefresh: 'Automatic AI refresh is disabled by the safety gate.',
+          lastDecision: 'skipped-no-semantic-change',
+          blockedReason: 'auto_refresh_disabled',
+        })
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastDecision: 'skipped-no-semantic-change',
+        }
+        setAiInsightRuntimeState((currentState) => ({
+          ...currentState,
+          status: currentCache.output ? 'cached' : currentState.status,
+          isRefreshing: false,
+          lastError: currentCache.output ? '' : currentState.lastError,
+          lastRefreshReason: 'auto_refresh_disabled',
+          cacheHit: Boolean(currentCache.output),
+        }))
+        return { status: 'skipped', reason: 'auto_refresh_disabled' }
+      }
+
+      const semanticRefreshAllowed = Boolean(
+        !requireSemanticHashChange ||
+          semanticHashChanged ||
+          isNewLocalDay ||
+          aiSemanticDiff.hasMajorSemanticChange,
+      )
+
+      if (!semanticRefreshAllowed) {
         recordRefreshAttempt({
           allowed: false,
           blockedReason: 'cache_matches_current_semantic_hash',
@@ -5499,7 +5787,7 @@ function App() {
       const lastAttempt = lastAiInsightAttemptRef.current
 
       if (
-        !manual &&
+        !forceRefresh &&
         lastAttempt?.semanticHash === semanticHash &&
         lastAttempt.status === 'error'
       ) {
@@ -5538,6 +5826,7 @@ function App() {
         recordRefreshAttempt({
           allowed: false,
           blockedReason: 'refresh_in_progress',
+          inFlightDuplicateBlocked: true,
         })
         setTrace({
           aiRefreshTriggered: false,
@@ -5546,6 +5835,7 @@ function App() {
           reasonItWouldHaveRefreshedBeforeFix:
             'Overlapping refresh attempts were possible when app state changed while a request was still pending.',
           lastDecision: 'skipped-no-semantic-change',
+          inFlightDuplicateBlocked: true,
         })
         aiRefreshDiagnosticCountersRef.current = {
           ...aiRefreshDiagnosticCountersRef.current,
@@ -5556,7 +5846,7 @@ function App() {
 
       const minutesSinceLastAiRefresh = getMinutesSinceIso(lastAiRefreshAt, nowMs)
       const cooldownBlocked = Boolean(
-          !manual &&
+          !bypassCooldown &&
           !isNewLocalDay &&
           !aiSemanticDiff.hasMajorSemanticChange &&
           minutesSinceLastAiRefresh !== null &&
@@ -5598,7 +5888,7 @@ function App() {
         return { status: 'skipped', reason: 'cooldown_blocked' }
       }
 
-      if (!manual && backendStatusRef.current.status !== 'connected') {
+      if (!forceRefresh && backendStatusRef.current.status !== 'connected') {
         const errorMessage = backendStatusRef.current.error || 'AI insights need the local backend to be running.'
 
         recordRefreshAttempt({
@@ -5632,38 +5922,38 @@ function App() {
       recordRefreshAttempt({
         allowed: true,
         apiCallHappened: true,
-        triggerSource: manual ? 'manual' : isNewLocalDay ? 'new_day' : 'automatic_semantic_change',
+        triggerSource: normalizedTriggerSource,
       })
       setTrace({
-        aiModelCalled: true,
+        aiModelCalled: false,
         aiRefreshTriggered: true,
         aiRefreshReason: triggerReason,
-        triggerSource: manual ? 'manual' : isNewLocalDay ? 'new_day' : 'automatic_semantic_change',
+        triggerSource: normalizedTriggerSource,
         cooldownBlocked: false,
         cooldownBlockReason: null,
-        manualRefreshRequested: manual,
-        manualRefreshBypassedCooldown: Boolean(manual),
-        manualRefreshBypassedSemanticHash: Boolean(
-          manual &&
-            currentCache.semanticHash &&
-            currentCache.semanticHash === semanticHash,
-        ),
+        refreshAllowed: true,
+        aiEndpointCallHappened: true,
+        manualRefreshRequested: manualAiButtonClicked,
+        manualRefreshBypassedCooldown: bypassCooldown,
+        manualRefreshBypassedSemanticHash: bypassSemanticHash,
         semanticDiffSummary: isNewLocalDay
           ? 'New local day; refreshing AI despite automatic cooldown.'
           : semanticHashChanged || aiSemanticDiff.hasMajorSemanticChange
             ? 'Meaningful planning context changed and cooldown allows automatic refresh.'
-            : 'No prior AI cache exists; running initial AI refresh.',
-        lastDecision: manual ? 'manual-refresh' : 'model-called',
+            : forceRefresh
+              ? 'Manual AI refresh requested; semantic hash and cooldown were bypassed.'
+              : 'No prior AI cache exists; running initial AI refresh.',
+        lastDecision: manualAiButtonClicked ? 'manual-refresh' : 'model-called',
       })
       aiRefreshDiagnosticCountersRef.current = {
         ...aiRefreshDiagnosticCountersRef.current,
         aiEndpointCallCountSinceLoad:
           aiRefreshDiagnosticCountersRef.current.aiEndpointCallCountSinceLoad + 1,
         lastEndpointCallAt: new Date().toISOString(),
-        lastDecision: manual ? 'manual-refresh' : 'model-called',
+        lastDecision: manualAiButtonClicked ? 'manual-refresh' : 'model-called',
         currentRefreshDecision: {
           checkedAt: refreshCheckAt,
-          triggerSource: manual ? 'manual' : isNewLocalDay ? 'new_day' : 'automatic_watcher',
+          triggerSource: normalizedTriggerSource,
           allowed: true,
           blockedReason: null,
           apiCallHappened: true,
@@ -5691,6 +5981,10 @@ function App() {
         lastRefreshReason: triggerReason,
         cacheHit: false,
       })
+      lastAiPipelineAttemptRef.current = {
+        ...lastAiPipelineAttemptRef.current,
+        endpointRequested: true,
+      }
 
       try {
         const response = await fetchNotificationInsights({
@@ -5764,7 +6058,7 @@ function App() {
             aiModelCalled: false,
             aiRefreshTriggered: true,
             aiRefreshReason: response.status || 'model_not_called',
-            triggerSource: manual ? 'manual' : isNewLocalDay ? 'new_day' : 'automatic_semantic_change',
+            triggerSource: normalizedTriggerSource,
             validationPassed: null,
             validationFailureReason: null,
             lastAiRefreshAt,
@@ -5773,13 +6067,9 @@ function App() {
             previousValidOutputKept,
             cooldownBlocked: false,
             cooldownBlockReason: null,
-            manualRefreshRequested: manual,
-            manualRefreshBypassedCooldown: Boolean(manual),
-            manualRefreshBypassedSemanticHash: Boolean(
-              manual &&
-                currentCache.semanticHash &&
-                currentCache.semanticHash === semanticHash,
-            ),
+            manualRefreshRequested: manualAiButtonClicked,
+            manualRefreshBypassedCooldown: bypassCooldown,
+            manualRefreshBypassedSemanticHash: bypassSemanticHash,
             semanticDiffSummary: response.message ||
               'AI endpoint returned without a model call; preserving previous valid output if available.',
             whyAiDidNotRefresh: response.message || 'AI endpoint returned without a model call.',
@@ -5788,6 +6078,7 @@ function App() {
           aiRefreshDiagnosticCountersRef.current = {
             ...aiRefreshDiagnosticCountersRef.current,
             lastDecision: 'endpoint-no-model',
+            lastFailedRefreshAt: endpointFinishedAt,
           }
           lastAiPipelineAttemptRef.current = {
             ...lastAiPipelineAttemptRef.current,
@@ -5843,7 +6134,10 @@ function App() {
           ...aiRefreshDiagnosticCountersRef.current,
           ...(outputStoredAsValid
             ? { lastSuccessfulModelCallAt: modelCallFinishedAt }
-            : { lastFailedModelCallAt: modelCallFinishedAt }),
+            : {
+                lastFailedModelCallAt: modelCallFinishedAt,
+                lastFailedRefreshAt: modelCallFinishedAt,
+              }),
           lastValidationAttempt,
         }
         const nextCache = saveAiInsightCache({
@@ -5901,7 +6195,7 @@ function App() {
           aiModelCalled: true,
           aiRefreshTriggered: true,
           aiRefreshReason: responseStatus === 'updated' ? triggerReason : 'invalid_ai_output',
-          triggerSource: manual ? 'manual' : isNewLocalDay ? 'new_day' : 'automatic_semantic_change',
+          triggerSource: normalizedTriggerSource,
           lastAiRefreshAt: outputStoredAsValid ? nextCache.generatedAt : lastAiRefreshAt,
           minutesSinceLastAiRefresh: outputStoredAsValid ? 0 : minutesSinceLastAiRefresh,
           validationPassed: normalizedOutput.isValid,
@@ -5918,13 +6212,11 @@ function App() {
           previousValidOutputKept,
           cooldownBlocked: false,
           cooldownBlockReason: null,
-          manualRefreshRequested: manual,
-          manualRefreshBypassedCooldown: Boolean(manual),
-          manualRefreshBypassedSemanticHash: Boolean(
-            manual &&
-              currentCache.semanticHash &&
-              currentCache.semanticHash === semanticHash,
-          ),
+          refreshAllowed: true,
+          aiEndpointCallHappened: true,
+          manualRefreshRequested: manualAiButtonClicked,
+          manualRefreshBypassedCooldown: bypassCooldown,
+          manualRefreshBypassedSemanticHash: bypassSemanticHash,
           semanticDiffSummary: responseStatus === 'updated'
             ? 'AI refresh completed and cache was saved for the current semantic hash.'
             : invalidOutputMessage || 'AI output was incomplete; preserving previous valid AI output if available.',
@@ -5933,13 +6225,13 @@ function App() {
             ? ''
             : 'AI response was rejected because it did not satisfy required inline insight targets.',
           lastDecision: responseStatus === 'updated'
-            ? manual ? 'manual-refresh' : 'model-called'
+            ? manualAiButtonClicked ? 'manual-refresh' : 'model-called'
             : 'skipped-no-semantic-change',
         })
         aiRefreshDiagnosticCountersRef.current = {
           ...aiRefreshDiagnosticCountersRef.current,
           lastDecision: responseStatus === 'updated'
-            ? manual ? 'manual-refresh' : 'model-called'
+            ? manualAiButtonClicked ? 'manual-refresh' : 'model-called'
             : 'model-failed-validation',
         }
         lastAiPipelineAttemptRef.current = {
@@ -5983,6 +6275,7 @@ function App() {
               aiRefreshDiagnosticCountersRef.current.aiModelCallCountSinceLoad + 1,
             lastModelCallAt: failedAt,
             lastFailedModelCallAt: failedAt,
+            lastFailedRefreshAt: failedAt,
             lastValidationAttempt: {
               attempted: true,
               at: failedAt,
@@ -6041,6 +6334,10 @@ function App() {
           manualRefreshResult: failedResult,
           failureReason: safeError,
         }
+        aiRefreshDiagnosticCountersRef.current = {
+          ...aiRefreshDiagnosticCountersRef.current,
+          lastFailedRefreshAt: failedAt,
+        }
         setTrace({
           aiModelCalled: modelCalledBeforeFailure,
           aiRefreshTriggered: true,
@@ -6061,13 +6358,11 @@ function App() {
           previousValidOutputKept,
           cooldownBlocked: false,
           cooldownBlockReason: null,
-          manualRefreshRequested: manual,
-          manualRefreshBypassedCooldown: Boolean(manual),
-          manualRefreshBypassedSemanticHash: Boolean(
-            manual &&
-              currentCache.semanticHash &&
-              currentCache.semanticHash === semanticHash,
-          ),
+          refreshAllowed: true,
+          aiEndpointCallHappened: true,
+          manualRefreshRequested: manualAiButtonClicked,
+          manualRefreshBypassedCooldown: bypassCooldown,
+          manualRefreshBypassedSemanticHash: bypassSemanticHash,
           semanticDiffSummary: previousValidOutputKept
             ? 'AI refresh failed safely; previous valid AI output remains visible.'
             : 'AI refresh failed safely; deterministic cards remain visible.',
@@ -6097,12 +6392,23 @@ function App() {
   }, [refreshNotificationAiInsights])
 
   useEffect(() => {
+    const pendingIntegrationRefresh = pendingIntegrationAiRefreshRef.current
+    const effectTriggerSource = pendingIntegrationRefresh
+      ? AI_REFRESH_TRIGGER_SOURCES.integrationRefresh
+      : AI_REFRESH_TRIGGER_SOURCES.automaticWatcher
+    const semanticHashRequiredForThisTrigger = true
+    const clearPendingIntegrationRefresh = () => {
+      if (pendingIntegrationRefresh && pendingIntegrationAiRefreshRef.current === pendingIntegrationRefresh) {
+        pendingIntegrationAiRefreshRef.current = null
+      }
+    }
     const writeAutoTrace = (patch = {}) => {
       const currentCache = aiInsightCacheRef.current
       const latestInputSummary = currentAIInsightInputSummaryRef.current ?? {}
       const latestSemanticDiff = aiSemanticDiffRef.current ?? {}
       const checkedAt = new Date().toISOString()
       const previousSemanticHash = currentCache.semanticHash || currentCache.previousSemanticHash || ''
+      const semanticHashChangedForThisCheck = Boolean(previousSemanticHash && previousSemanticHash !== semanticHash)
 
       aiRefreshDiagnosticCountersRef.current = {
         ...aiRefreshDiagnosticCountersRef.current,
@@ -6116,24 +6422,28 @@ function App() {
         lastDecision: patch.lastDecision || aiRefreshDiagnosticCountersRef.current.lastDecision,
         currentRefreshDecision: {
           checkedAt,
-          triggerSource: patch.triggerSource || 'automatic_watcher',
+          triggerSource: patch.triggerSource || effectTriggerSource,
           allowed: Boolean(patch.allowed),
           blockedReason: patch.blockedReason || patch.whyAiDidNotRefresh || null,
           apiCallHappened: false,
         },
       }
       recordAiRefreshCallerTrace(aiRefreshCallerTraceRef, {
-        triggerSource: patch.triggerSource || 'automatic_watcher',
+        triggerSource: patch.triggerSource || effectTriggerSource,
         caller: 'src/App.jsx:automaticAIRefreshEffect',
         reason: patch.aiRefreshReason || 'automatic_check',
         semanticHash,
         previousSemanticHash,
-        hashChanged: Boolean(previousSemanticHash && previousSemanticHash !== semanticHash),
+        hashChanged: semanticHashChangedForThisCheck,
         allowed: Boolean(patch.allowed),
         blockedReason: patch.blockedReason || patch.whyAiDidNotRefresh || '',
         cooldownBlocked: Boolean(patch.cooldownBlocked),
         manualRefresh: false,
         apiCallHappened: false,
+        forceRefresh: false,
+        bypassedSemanticHash: false,
+        bypassedCooldown: false,
+        semanticHashRequiredForThisTrigger,
       })
       const nextTrace = {
         ...getRefreshTraceBase({
@@ -6145,11 +6455,22 @@ function App() {
         previousAIInsightInputSummary: currentCache.inputSummary ?? null,
         currentAIInsightInputSummary: latestInputSummary,
         ...latestSemanticDiff,
+        triggerSource: effectTriggerSource,
+        manualAiButtonClicked: false,
+        integrationRefreshTriggered: effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.integrationRefresh,
+        automaticWatcherTriggered: effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticWatcher,
+        forceRefresh: false,
+        bypassedSemanticHash: false,
+        bypassedCooldown: false,
+        semanticHashRequiredForThisTrigger,
+        refreshAllowed: Boolean(patch.allowed),
+        blockedReason: patch.blockedReason || patch.whyAiDidNotRefresh || null,
         ...patch,
       }
 
       aiRefreshTraceRef.current = nextTrace
       setAiRefreshTraceDiagnostic(nextTrace)
+      clearPendingIntegrationRefresh()
     }
 
     if (!aiInputDiagnostic.includedCardsCount) {
@@ -6224,7 +6545,11 @@ function App() {
       return
     }
 
-    if (!AI_AUTO_REFRESH_ENABLED && currentCache.output) {
+    if (
+      effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticWatcher &&
+      !AI_AUTO_REFRESH_ENABLED &&
+      currentCache.output
+    ) {
       writeAutoTrace({
         aiRefreshReason: 'auto_refresh_disabled',
         semanticDiffSummary: aiSemanticDiffRef.current?.semanticDiffSummary ||
@@ -6259,8 +6584,11 @@ function App() {
       startupAiRefreshAttemptedRef.current = true
     }
 
+    clearPendingIntegrationRefresh()
     void refreshNotificationAiInsightsRef.current?.({
       manual: false,
+      triggerSource: effectTriggerSource,
+      previousSemanticHashOverride: pendingIntegrationRefresh?.previousSemanticHash || '',
       reason: currentCache.semanticHash ? 'semantic_change' : 'initial_missing_cache',
     })
   }, [
@@ -6269,11 +6597,16 @@ function App() {
     aiSemanticDiffHash,
     backendStatus.status,
     currentAIInsightInputSummaryHash,
+    integrationRefreshCheckToken,
     semanticHash,
   ])
 
   const handleRefreshAiInsights = useCallback(() => {
-    void refreshNotificationAiInsights({ manual: true, reason: 'manual' })
+    void refreshNotificationAiInsights({
+      manual: true,
+      reason: 'manual',
+      triggerSource: AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+    })
   }, [refreshNotificationAiInsights])
 
   const renderPerformanceDiagnostic = useMemo(() => {
@@ -6331,7 +6664,7 @@ function App() {
       manualRefreshAvailable: backendStatus.status === 'connected',
       volatileFieldsExcluded: true,
       aiOutputExcludedFromHash: true,
-      sourceTimestampsExcludedFromHash: true,
+      sourceTimestampsExcludedFromHash: false,
       tokensEstimated: aiInputDiagnostic.estimatedTokenCount,
       semanticDiffSummary: aiRefreshTraceDiagnostic.semanticDiffSummary ||
         (aiCacheMatchesCurrentSemanticHash
@@ -6922,7 +7255,7 @@ function App() {
         manualRefreshAvailable: backendStatus.status === 'connected',
         volatileFieldsExcluded: true,
         aiOutputExcludedFromHash: true,
-        sourceTimestampsExcludedFromHash: true,
+        sourceTimestampsExcludedFromHash: false,
         currentTimePrecisionUsed: aiRefreshTraceDiagnostic.currentTimePrecisionUsed,
         semanticDiffSummary: aiRefreshTraceDiagnostic.semanticDiffSummary,
         reasonItWouldHaveRefreshedBeforeFix: aiRefreshTraceDiagnostic.reasonItWouldHaveRefreshedBeforeFix,
@@ -7105,7 +7438,90 @@ function App() {
       typeof aiRefreshTraceDiagnostic.previousValidOutputKept === 'boolean'
         ? aiRefreshTraceDiagnostic.previousValidOutputKept
         : false
+    const latestAiPipelineAttempt = lastAiPipelineAttemptRef.current ?? createInitialAiPipelineAttempt()
+    const lastTriggerSource =
+      aiRefreshTraceDiagnostic.triggerSource ||
+      lastRefreshEvent?.triggerSource ||
+      aiRefreshCounters.currentRefreshDecision?.triggerSource ||
+      null
+    const renderedOutputCount = (
+      renderedInsightCards.length +
+      renderedStandaloneAiCards.length +
+      (aiRenderDiagnostic.dailyBriefRendered ? 1 : 0)
+    )
+    const successfulRefreshTimeUpdated = Boolean(latestAiPipelineAttempt.successfulRefreshTimeUpdated)
+    const lastAiFailedRefreshAt =
+      aiRefreshCounters.lastFailedRefreshAt ||
+      (
+        latestAiPipelineAttempt.endpointRequested &&
+        latestAiPipelineAttempt.manualRefreshResult &&
+        latestAiPipelineAttempt.manualRefreshResult !== 'success-rendered'
+          ? latestAiPipelineAttempt.manualRefreshFinishedAt
+          : null
+      )
+    const aiEndpointCallHappened = Boolean(
+      aiRefreshTraceDiagnostic.aiEndpointCallHappened ||
+        aiRefreshCounters.currentRefreshDecision?.apiCallHappened ||
+        lastRefreshEvent?.apiCallHappened,
+    )
     const aiRefreshDiagnostic = {
+      lastTriggerSource,
+      manualAiButtonClicked: Boolean(
+        aiRefreshTraceDiagnostic.manualAiButtonClicked ||
+          latestAiPipelineAttempt.manualRefreshClicked ||
+          lastTriggerSource === AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+      ),
+      integrationRefreshTriggered: Boolean(
+        aiRefreshTraceDiagnostic.integrationRefreshTriggered ||
+          lastTriggerSource === AI_REFRESH_TRIGGER_SOURCES.integrationRefresh,
+      ),
+      automaticWatcherTriggered: Boolean(
+        aiRefreshTraceDiagnostic.automaticWatcherTriggered ||
+          lastTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticWatcher,
+      ),
+      forceRefresh: Boolean(aiRefreshTraceDiagnostic.forceRefresh),
+      bypassedSemanticHash: Boolean(aiRefreshTraceDiagnostic.bypassedSemanticHash),
+      bypassedCooldown: Boolean(aiRefreshTraceDiagnostic.bypassedCooldown),
+      previousSemanticHash:
+        aiRefreshTraceDiagnostic.previousSemanticHash ||
+        aiSemanticRefreshDiagnostic.previousSemanticHash ||
+        null,
+      currentSemanticHash:
+        aiRefreshTraceDiagnostic.currentSemanticHash ||
+        aiSemanticRefreshDiagnostic.currentSemanticHash ||
+        semanticHash,
+      semanticHashChanged: typeof aiRefreshTraceDiagnostic.hashChanged === 'boolean'
+        ? aiRefreshTraceDiagnostic.hashChanged
+        : Boolean(aiSemanticRefreshDiagnostic.hashChanged),
+      semanticHashRequiredForThisTrigger: Boolean(aiRefreshTraceDiagnostic.semanticHashRequiredForThisTrigger),
+      refreshAllowed: Boolean(
+        aiRefreshTraceDiagnostic.refreshAllowed ||
+          aiRefreshCounters.currentRefreshDecision?.allowed ||
+          lastRefreshEvent?.allowed,
+      ),
+      blockedReason:
+        aiRefreshTraceDiagnostic.blockedReason ||
+        aiRefreshCounters.currentRefreshDecision?.blockedReason ||
+        lastRefreshEvent?.blockedReason ||
+        null,
+      aiEndpointCallHappened,
+      aiModelCallHappened: Boolean(aiRefreshTraceDiagnostic.aiModelCalled),
+      inFlightDuplicateBlocked: Boolean(
+        aiRefreshTraceDiagnostic.inFlightDuplicateBlocked ||
+          lastRefreshEvent?.inFlightDuplicateBlocked ||
+          aiRefreshCallerTrace.inFlightDuplicateBlocked,
+      ),
+      parsePassed: aiEndpointCallHappened
+        ? Boolean(latestAiPipelineAttempt.parsePassed)
+        : null,
+      validationPassed: aiEndpointCallHappened
+        ? Boolean(latestAiPipelineAttempt.productValidationPassed)
+        : null,
+      renderedOutputCount,
+      successfulRefreshTimeUpdated,
+      lastAiAttemptedAt: aiInsightCache.lastAiAttemptedAt ?? null,
+      lastAiSuccessfulRefreshAt: aiInsightCache.lastAiSuccessfulRefreshAt ?? null,
+      lastAiFailedRefreshAt,
       watcherTickCountSinceLoad: aiRefreshCounters.watcherTickCountSinceLoad,
       aiEligibilityCheckCountSinceLoad: aiRefreshCounters.aiEligibilityCheckCountSinceLoad,
       automaticRefreshEnabled: AI_AUTO_REFRESH_ENABLED,
@@ -7116,11 +7532,9 @@ function App() {
           lastRefreshEvent?.time ||
           aiRefreshCounters.lastRefreshCheckAt ||
           null,
-        triggerSource: lastRefreshEvent?.manualRefresh
-          ? 'manual'
-          : lastRefreshEvent
-            ? 'automatic_watcher'
-            : aiRefreshCounters.currentRefreshDecision?.triggerSource ?? null,
+        triggerSource: lastRefreshEvent?.triggerSource ||
+          aiRefreshCounters.currentRefreshDecision?.triggerSource ||
+          null,
         allowed: Boolean(lastRefreshEvent?.allowed ?? aiRefreshCounters.currentRefreshDecision?.allowed),
         blockedReason: lastRefreshEvent?.blockedReason ||
           aiRefreshCounters.currentRefreshDecision?.blockedReason ||
@@ -7157,7 +7571,7 @@ function App() {
       lastSuccessfulModelCallAt: aiRefreshCounters.lastSuccessfulModelCallAt,
       lastFailedModelCallAt: aiRefreshCounters.lastFailedModelCallAt,
       lastUiMergeAt: aiRefreshCounters.lastUiMergeAt,
-      validationPassed,
+      latestValidationPassed: validationPassed,
       validationFailureReason,
       todayScheduleRequired: typeof aiRefreshTraceDiagnostic.todayScheduleRequired === 'boolean'
         ? aiRefreshTraceDiagnostic.todayScheduleRequired
@@ -7167,9 +7581,6 @@ function App() {
       previousValidOutputKept,
       aiModelCalled: Boolean(aiRefreshTraceDiagnostic.aiModelCalled || aiRefreshCounters.lastModelCallAt),
       aiOutputReused: Boolean(aiLifecycleTraceDiagnostic.aiOutputReused),
-      previousSemanticHash: aiSemanticRefreshDiagnostic.previousSemanticHash || null,
-      currentSemanticHash: aiSemanticRefreshDiagnostic.currentSemanticHash || semanticHash,
-      semanticHashChanged: Boolean(aiSemanticRefreshDiagnostic.hashChanged),
       semanticDiffDetails: [
         { path: 'localDate', before: aiInsightCache.inputSummary?.localDate ?? null, after: currentAIInsightInputSummary.localDate ?? null, includedInHash: true },
         { path: 'todayScheduleSignature', before: aiInsightCache.inputSummary?.todayScheduleSignature ?? null, after: currentAIInsightInputSummary.todayScheduleSignature ?? null, includedInHash: true },
@@ -7468,7 +7879,14 @@ function App() {
           Array.isArray(insight.aiEnhancements?.aiDailySchedulePlan?.items) &&
             insight.aiEnhancements.aiDailySchedulePlan.items.length > 0,
         ),
+        aiDailyPlanValidated: Boolean(todayDailyPlanValidation.validationPassed ?? todayDailyPlan?.items?.length),
         aiDailyPlanRendered: Boolean(todayDailyPlan?.items?.length),
+        fallbackScheduleRendered: Boolean(todayScheduleCard && !todayDailyPlan?.items?.length),
+        fallbackRenderedWithAiMarker: Boolean(
+          todayScheduleCard &&
+            !todayDailyPlan?.items?.length &&
+            cardsWithHeaderAiMarker.some((card) => String(card.id) === String(todayScheduleCard.id)),
+        ),
         dailyBrief: todayDailyPlan?.brief ?? null,
         dailyBriefRenderedCount,
         planRenderedCount: planPanelRenderedCount + (oldSectionRenderedFlags.planSection ? 1 : 0),
@@ -7759,6 +8177,7 @@ function App() {
       }))
       lastAiPipelineAttemptRef.current = {
         ...currentAttempt,
+        successfulRefreshTimeUpdated: renderSuccess,
         manualRefreshResult: renderSuccess ? 'success-rendered' : 'failed-no-rendered-output',
         failureReason: renderSuccess ? null : renderStatusPatch.lastError,
       }
@@ -7897,6 +8316,68 @@ function App() {
       zeroMinutePlanItemsDetected: normalizedAiOutput.outputQualityDiagnostic?.zeroMinutePlanItemsDetected ?? [],
       genericLabelsDetected: normalizedAiOutput.outputQualityDiagnostic?.genericLabelsDetected ?? [],
     }
+    const aiSourceFreshnessDiagnostic = {
+      aiRunAt: aiInsightCache.lastAiAttemptedAt ?? aiInsightCache.generatedAt ?? null,
+      sheetsFreshAtAiRun: Number(aiInsightInput.sourceFreshness?.googleSheets?.staleCardsInContext ?? 0) === 0,
+      sheetsStaleCardsInContext: Number(aiInsightInput.sourceFreshness?.googleSheets?.staleCardsInContext ?? 0),
+      staleSourcesIncludedInPrompt: Array.isArray(aiInsightInput.sourceFreshness?.staleSourcesIncludedInPrompt)
+        ? aiInsightInput.sourceFreshness.staleSourcesIncludedInPrompt.map((entry) => ({
+            source: String(entry.source ?? ''),
+            staleReason: String(entry.staleReason ?? ''),
+            lastRefreshedAt: entry.lastRefreshedAt ?? null,
+          }))
+        : [],
+    }
+    const regressionDiagnostic = {
+      sheets: {
+        sheetsRefreshSucceeded: Boolean(sheetsRefreshDiagnostic.sheetsRefreshSucceeded),
+        sheetsRefreshFailureReason: sheetsRefreshDiagnostic.sheetsRefreshFailureReason,
+        staleSheetsCards: sheetsRefreshDiagnostic.staleSheetsCards.length,
+        aiRanWithStaleSheets: Boolean(
+          aiInsightCache.lastAiAttemptedAt &&
+            Number(aiSourceFreshnessDiagnostic.sheetsStaleCardsInContext) > 0,
+        ),
+      },
+      todaySchedule: {
+        aiDailyPlanRendered: Boolean(northlineAiDailyPlanDiagnostic.todaySchedule.aiDailyPlanRendered),
+        fallbackScheduleRendered: Boolean(northlineAiDailyPlanDiagnostic.todaySchedule.fallbackScheduleRendered),
+        fallbackRenderedWithAiMarker: Boolean(northlineAiDailyPlanDiagnostic.todaySchedule.fallbackRenderedWithAiMarker),
+        oldSectionsRendered: Object.entries(northlineAiDailyPlanDiagnostic.todaySchedule.oldSectionsRendered ?? {})
+          .filter(([, rendered]) => rendered)
+          .map(([section]) => section),
+        dailyBriefRendered: Number(northlineAiDailyPlanDiagnostic.todaySchedule.dailyBriefRenderedCount) > 0,
+        chronologicalPlanRendered: Boolean(northlineAiDailyPlanDiagnostic.todaySchedule.aiDailyPlanRendered),
+        validationFailureReasons: northlineAiDailyPlanDiagnostic.todaySchedule.validationFailureReasons ?? [],
+      },
+      schedulingLogic: {
+        rankedItems: schedulingLogicDiagnostic.rankedItems ?? [],
+        priorityViolationsDetected: schedulingLogicDiagnostic.priorityViolationsDetected ?? [],
+      },
+      selection: {
+        aiEnhancedCardIds: selectedCardIds,
+        focusBlockSelected: Boolean(focusBlockCard && selectedCardIdSet.has(String(focusBlockCard.id ?? ''))),
+        focusBlockSelectionReason: focusRenderedText || null,
+        smallTodoistCardsSelected: allTabSuggestions
+          .filter((card) => selectedCardIdSet.has(String(card.id ?? '')) && /^todoist-do-today-/i.test(String(card.id ?? '')))
+          .map((card) => ({
+            title: String(card.title ?? ''),
+            reason: 'Selected by AI despite Today Schedule owning small-task timing.',
+          })),
+      },
+      consistency: {
+        cardTimingConflicts: schedulingLogicDiagnostic.scheduleConsistency?.cardTimingConflicts ?? [],
+        contradictoryDurationText: schedulingLogicDiagnostic.contradictoryDurationText ?? [],
+      },
+      lookAhead: {
+        sourceClassificationIssues: (northlineAiDailyPlanDiagnostic.lookAhead?.sourceClassificationIssues ?? [])
+          .map((issue) => typeof issue === 'string'
+            ? { itemTitle: issue, renderedAs: 'unknown', actualSource: 'unknown' }
+            : issue),
+        omittedCalendarEvents: (northlineAiDailyPlanDiagnostic.lookAhead?.omittedCalendarEvents ?? [])
+          .map((event) => String(event.title ?? event)),
+        truncatedNotesDetected: northlineAiDailyPlanDiagnostic.lookAhead?.truncatedRowsDetected ?? [],
+      },
+    }
     const aiDebugDiagnostic = {
       refresh: {
         attemptedRefreshCountLast10Min: aiRefreshCallerTrace.attemptedRefreshCountLast10Min,
@@ -7974,6 +8455,9 @@ function App() {
     window.__NORTHLINE_AI_PIPELINE_DIAGNOSTIC__ = aiPipelineDiagnostic
     window.__NORTHLINE_AI_DAILY_PLAN_DIAGNOSTIC__ = northlineAiDailyPlanDiagnostic
     window.__NORTHLINE_AI_SCHEDULING_LOGIC_DIAGNOSTIC__ = schedulingLogicDiagnostic
+    window.__NORTHLINE_SHEETS_REFRESH_DIAGNOSTIC__ = sheetsRefreshDiagnostic
+    window.__NORTHLINE_AI_SOURCE_FRESHNESS_DIAGNOSTIC__ = aiSourceFreshnessDiagnostic
+    window.__NORTHLINE_AI_REGRESSION_DIAGNOSTIC__ = regressionDiagnostic
     writeHiddenDiagnosticDom('data-ai-inline-display-diagnostic', domVerifiedAiInlineDisplayDiagnostic)
     writeHiddenDiagnosticDom('data-ai-pipeline-diagnostic', aiPipelineDiagnostic)
     writeHiddenDiagnosticDom('data-time-diagnostic', timeDiagnostic)
@@ -7986,6 +8470,9 @@ function App() {
     writeHiddenDiagnosticDom('data-ai-integration-diagnostic', nativeAiIntegrationDiagnostic)
     writeHiddenDiagnosticDom('data-ai-daily-plan-diagnostic', northlineAiDailyPlanDiagnostic)
     writeHiddenDiagnosticDom('data-ai-scheduling-logic-diagnostic', schedulingLogicDiagnostic)
+    writeHiddenDiagnosticDom('data-sheets-refresh-diagnostic', sheetsRefreshDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-source-freshness-diagnostic', aiSourceFreshnessDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-regression-diagnostic', regressionDiagnostic)
     window.__NORTHLINE_AI_REFINEMENT_DIAGNOSTIC__ = aiRefinementDiagnostic
     window.__NORTHLINE_AI_INTEGRATION_DEBUG_DIAGNOSTIC__ = aiIntegrationDebugDiagnostic
     window.__NORTHLINE_AI_DEBUG_DIAGNOSTIC__ = aiDebugDiagnostic
@@ -8013,6 +8500,7 @@ function App() {
   }, [
     aiCacheDiagnostic,
     aiCreatedCardSuppressionResult.suppressed,
+    aiEnhancedSourceCards,
     aiGeneratedCards,
     aiInputDiagnostic,
     aiInsightCache.output,
@@ -8025,7 +8513,9 @@ function App() {
     aiInsightCache.lastAiSuccessfulRefreshAt,
     aiInsightCache.lastAiValidOutputAt,
     aiInsightCache.status,
+    aiInsightCache,
     aiInsightInput,
+    aiInsightInput.sourceFreshness,
     aiInsightRuntimeState.isRefreshing,
     aiInsightRuntimeState.status,
     aiInlineDisplayDiagnostic,
@@ -8054,6 +8544,7 @@ function App() {
     renderableAiOutput.cardInsights,
     renderPerformanceDiagnostic,
     semanticHash,
+    sheetsRefreshDiagnostic,
     visibleSuggestions,
     whoopTrustDiagnostic,
   ])
@@ -8863,17 +9354,23 @@ function App() {
       }))
     }
 
-    if (results.googleSheets?.status === 'fulfilled' && sourceHashChangedBySource.googleSheets !== false) {
+    if (results.googleSheets?.status === 'fulfilled' && results.googleSheets.value?.mode === 'live') {
       cacheUpdates[SOURCE_CACHE_KEYS.googleSheets] = results.googleSheets.value
       setGoogleSheetsState(getGoogleSheetsStateFromSnapshot(results.googleSheets.value))
-    } else if (results.googleSheets?.status === 'rejected') {
+    } else if (results.googleSheets?.status === 'rejected' || results.googleSheets?.status === 'fulfilled') {
+      const failureReason = results.googleSheets?.status === 'rejected'
+        ? buildSourceRefreshErrorMessage(
+            results.googleSheets.reason,
+            'Unable to load Google Sheets data.',
+          )
+        : sanitizeDiagnosticMessage(
+            results.googleSheets?.value?.message,
+            `Google Sheets returned ${results.googleSheets?.value?.mode || 'an unknown status'}.`,
+          )
       setGoogleSheetsState((currentState) => ({
         ...currentState,
-        status: 'error',
-        error: buildSourceRefreshErrorMessage(
-          results.googleSheets.reason,
-          'Unable to load Google Sheets data.',
-        ),
+        status: currentState.status === 'live' ? 'live' : 'error',
+        error: failureReason,
         message: '',
       }))
     }
@@ -9357,6 +9854,39 @@ function App() {
     }
 
     sourceRefreshAttemptedThisLoadRef.current = true
+    if (reason === 'manual') {
+      pendingIntegrationAiRefreshRef.current = {
+        triggeredAt: startedAt.toISOString(),
+        previousSemanticHash: currentSemanticHashRef.current || semanticHash,
+        sourceSnapshotHash: snapshotHashRef.current,
+      }
+    }
+
+    const sheetsCardsBeforeRefresh = allTabSuggestions.filter(isSheetsBackedCard).length
+    const previousSheetsSnapshotAt = googleSheetsState.syncedAt ?? lastSheetsSnapshotAtRef.current ?? null
+
+    setSheetsRefreshDiagnostic((currentDiagnostic) => ({
+      ...currentDiagnostic,
+      manualSourceRefreshRequested: reason === 'manual' ? true : currentDiagnostic.manualSourceRefreshRequested,
+      manualSourceRefreshAt: reason === 'manual' ? startedAt.toISOString() : currentDiagnostic.manualSourceRefreshAt,
+      sheetsRefreshRequested: true,
+      sheetsRefreshStartedAt: startedAt.toISOString(),
+      sheetsRefreshCompletedAt: null,
+      sheetsRefreshSucceeded: false,
+      sheetsRefreshFailureReason: null,
+      sheetsApiStatus: null,
+      sheetsAuthOk: null,
+      cacheBypassed: true,
+      backendCacheHit: null,
+      frontendSnapshotReplaced: false,
+      previousSheetsSnapshotAt,
+      newSheetsSnapshotAt: null,
+      sheetsCardsBeforeRefresh,
+      sheetsCardsAfterRefresh: currentDiagnostic.sheetsCardsAfterRefresh,
+      staleSheetsCards: getSheetsCardDiagnostics(allTabSuggestions, startedAt),
+      cardsRebuiltAfterSheetsRefresh: false,
+      aiSemanticHashUpdatedAfterSheetsRefresh: false,
+    }))
 
     setRefreshDiagnostic((currentDiagnostic) => ({
       ...currentDiagnostic,
@@ -9401,6 +9931,14 @@ function App() {
       }
 
       latestSourceRefreshSummaryRef.current = offlineSummary
+      setSheetsRefreshDiagnostic((currentDiagnostic) => ({
+        ...currentDiagnostic,
+        sheetsRefreshCompletedAt: completedAt.toISOString(),
+        sheetsRefreshSucceeded: false,
+        sheetsRefreshFailureReason: 'Local backend is offline.',
+        sheetsCardsAfterRefresh: allTabSuggestions.filter(isSheetsBackedCard).length,
+        staleSheetsCards: getSheetsCardDiagnostics(allTabSuggestions, completedAt),
+      }))
       setRefreshDiagnostic((currentDiagnostic) => ({
         ...currentDiagnostic,
         lastRefreshFinishedAt: completedAt.toISOString(),
@@ -9424,6 +9962,7 @@ function App() {
     })
     const sourceApiResponseDiagnostic = buildSourceApiResponseDiagnostic(sourceRefreshSummary.results)
     const completedAt = new Date()
+    const sheetsResultDiagnostic = getSheetsRefreshResultDiagnostic(sourceRefreshSummary.results?.googleSheets)
     const previousSourceHashes = sourceHashesRef.current
     const nextSourceStateMap = Object.keys(sourceStateMap).reduce((states, sourceKey) => {
       states[sourceKey] = getSourceSnapshotFromRefreshResult(
@@ -9450,6 +9989,25 @@ function App() {
 
     maybeLogSourceApiResponseDiagnostic(sourceApiResponseDiagnostic)
     applySourceRefreshSummary(sourceRefreshSummary, { sourceHashChangedBySource })
+    setSheetsRefreshDiagnostic((currentDiagnostic) => ({
+      ...currentDiagnostic,
+      sheetsRefreshCompletedAt: completedAt.toISOString(),
+      sheetsRefreshSucceeded: sheetsResultDiagnostic.succeeded,
+      sheetsRefreshFailureReason: sheetsResultDiagnostic.failureReason,
+      sheetsApiStatus: sheetsResultDiagnostic.apiStatus,
+      sheetsAuthOk: sheetsResultDiagnostic.authOk,
+      backendCacheHit: sheetsResultDiagnostic.backendCacheHit,
+      frontendSnapshotReplaced: Boolean(
+        sheetsResultDiagnostic.succeeded &&
+          sheetsResultDiagnostic.snapshotAt &&
+          sheetsResultDiagnostic.snapshotAt !== previousSheetsSnapshotAt,
+      ),
+      newSheetsSnapshotAt: sheetsResultDiagnostic.snapshotAt,
+      sheetsCardsAfterRefresh: allTabSuggestions.filter(isSheetsBackedCard).length,
+      staleSheetsCards: getSheetsCardDiagnostics(allTabSuggestions, completedAt),
+      cardsRebuiltAfterSheetsRefresh: false,
+      aiSemanticHashUpdatedAfterSheetsRefresh: false,
+    }))
     latestSourceRefreshSummaryRef.current = {
       ...sourceRefreshSummary,
       sourceApiResponseDiagnostic,
@@ -9496,6 +10054,15 @@ function App() {
       partialFailureSources: sourceRefreshSummary.failedSources,
       sourceSemanticDiffSummary: getRefreshSemanticDiffSummary(sourceHashChangedBySource),
     }))
+
+    if (reason === 'manual') {
+      pendingIntegrationAiRefreshRef.current = {
+        ...(pendingIntegrationAiRefreshRef.current ?? {}),
+        completedAt: completedAt.toISOString(),
+        sourceSnapshotHash: nextSnapshotHash,
+      }
+      setIntegrationRefreshCheckToken((currentToken) => currentToken + 1)
+    }
 
     return sourceRefreshSummary
   }
