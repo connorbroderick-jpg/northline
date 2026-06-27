@@ -14,6 +14,7 @@ const VOLATILE_HASH_KEYS = new Set([
   'fetchedAt',
   'generatedAt',
   'refreshedAt',
+  'lastRefreshedAt',
   'lastSuccessfulRefreshAt',
   'lastSuccessfulSnapshotAt',
   'lastRefreshAttemptAt',
@@ -152,6 +153,32 @@ function compactPlanningText(value, maxLength = 180) {
     .trim()
 
   return compactText(text, maxLength)
+}
+
+function normalizeActiveBlockRange(value, status = '') {
+  const text = compactPlanningText(value, 80)
+
+  if (!/\b(active|open|current|usable|focus)\b/i.test(`${status} ${text}`)) {
+    return text
+  }
+
+  return text
+    .replace(/\b\d{1,2}:\d{2}\s*(?:AM|PM)?\s*[-\u2012-\u2015]\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b/i, 'until $1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function compactFocusBlockPlanningText(value, maxLength = 180) {
+  const text = compactPlanningText(value, maxLength)
+
+  if (!/\b(open work block|usable block|focus(?:ed)?|choose one focused task)\b/i.test(text)) {
+    return text
+  }
+
+  return text
+    .replace(/\b\d{1,2}:\d{2}\s*(?:AM|PM)?\s*[-\u2012-\u2015]\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b/i, 'until $1')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 function compactAiSentence(value, maxLength = 120) {
@@ -447,8 +474,12 @@ function summarizeCard(card, section = getCardSection(card)) {
           ? 'source refresh failed'
           : '',
     },
-    sourceSummary: compactPlanningText(card?.summary || card?.short || card?.detail, 180),
-    status: compactPlanningText(statusItems[0] || card?.decisionLabel || card?.summary || card?.short, 140),
+    sourceSummary: cardType === 'focus_block' || card?.sourcePayload?.scheduleCandidateBlock
+      ? compactFocusBlockPlanningText(card?.summary || card?.short || card?.detail, 180)
+      : compactPlanningText(card?.summary || card?.short || card?.detail, 180),
+    status: cardType === 'focus_block' || card?.sourcePayload?.scheduleCandidateBlock
+      ? compactFocusBlockPlanningText(statusItems[0] || card?.decisionLabel || card?.summary || card?.short, 140)
+      : compactPlanningText(statusItems[0] || card?.decisionLabel || card?.summary || card?.short, 140),
     dueDate: scheduleLikeCard ? null : card?.dueDate ?? null,
     practicalDueDate: card?.sourcePayload?.practicalDueDate ?? card?.practicalDueDate ?? null,
     exactDueDateTime: card?.sourcePayload?.exactDueDateTime ?? card?.sourcePayload?.dueDateTime ?? null,
@@ -560,8 +591,7 @@ function getTodayScheduleSummary(cards) {
     workloadLevel: scheduleSummary.workloadLevel ?? null,
     workBlocks: openBlocks.slice(0, 4).map((block) => ({
       id: String(block.id ?? ''),
-      localRange: compactPlanningText(block.localRange, 80),
-      durationMinutes: Number.isFinite(Number(block.durationMinutes)) ? Number(block.durationMinutes) : null,
+      localRange: normalizeActiveBlockRange(block.localRange, block.status),
       status: compactPlanningText(block.status, 30),
       deterministicUse: compactPlanningText(block.recommendedUse, 80),
       isBeforeSleepCutoff: block.isBeforeSleepCutoff !== false,
@@ -622,10 +652,8 @@ function getFocusBlocks(cards) {
         id: String(card.id ?? ''),
         title: compactPlanningText(card.title, 90),
         parentBlockId: String(block.id ?? ''),
-        start: block.start ?? null,
         end: block.end ?? null,
-        durationMinutes: Number.isFinite(Number(block.durationMinutes)) ? Number(block.durationMinutes) : null,
-        localRange: compactPlanningText(block.localRange, 80),
+        localRange: normalizeActiveBlockRange(block.localRange, block.status),
         suggestedUse: compactPlanningText(card.sourcePayload?.scheduleFocusUse || block.suggestedUse || card.summary, 120),
       }
     })

@@ -519,6 +519,62 @@ function getAiEnhancementsForDiagnostic(card = {}) {
       : {}
 }
 
+function getDiagnosticDetailItemsByTitle(card = {}, pattern) {
+  return (Array.isArray(card.detailSections) ? card.detailSections : [])
+    .filter((section) => pattern.test(String(section?.title ?? '').trim()))
+    .flatMap((section) => Array.isArray(section?.items) ? section.items : [])
+    .map((item) => compactDiagnosticText(item))
+    .filter(Boolean)
+}
+
+function getSuggestionFormattingModelForDiagnostic(card = {}) {
+  const objectInsight = card.aiInsight && typeof card.aiInsight === 'object'
+    ? card.aiInsight
+    : {}
+  const aiEnhancements = getAiEnhancementsForDiagnostic(card)
+  const title = compactDiagnosticText(card.title || card.label || card.name)
+  const subtitle = compactDiagnosticText(card.subtitle || card.summary || card.tagline)
+  const nextStep = compactDiagnosticText(
+    aiEnhancements.nativeNextAction ||
+      card.nextStep ||
+      card.suggestedAction ||
+      card.aiSuggestedMove ||
+      objectInsight.suggestedMove ||
+      getDiagnosticDetailItemsByTitle(card, /^(next step|next move|suggested action|action)$/i)[0],
+  )
+  const aiTexts = [
+    aiEnhancements.nativeNextAction,
+    aiEnhancements.nativeTimingHint,
+    aiEnhancements.nativeCleanupHint,
+    aiEnhancements.fallbackSuggestion,
+    card.aiSuggestedMove,
+    card.aiCleanupSuggestion,
+    objectInsight.suggestedMove,
+    objectInsight.cleanupSuggestion,
+    objectInsight.insight,
+  ].map((value) => compactDiagnosticText(value)).filter(Boolean)
+  const aiTextInSubtitle = aiTexts.find((text) => text && subtitle.includes(text)) || ''
+  const aiTextInBody = aiTexts.find((text) =>
+    text &&
+      (
+        nextStep.includes(text) ||
+        getDiagnosticDetailItemsByTitle(card, /^(next step|next move|suggested action|action|details)$/i)
+          .some((item) => item.includes(text))
+      ),
+  ) || ''
+
+  return {
+    cardId: String(card.id ?? ''),
+    title,
+    subtitle,
+    nextStep,
+    aiTexts,
+    aiTextInSubtitle,
+    aiTextInBody,
+    hasAiEnhancement: hasInlineAiInsightFields(card),
+  }
+}
+
 function shouldSuppressWaitingAiEnhancementsForDiagnostic(card = {}) {
   const text = `${card.title ?? ''} ${card.summary ?? ''} ${card.detail ?? ''}`.toLowerCase()
   const title = String(card.title ?? '')
@@ -813,7 +869,6 @@ function getSourceLookAheadCalendarEventsForDiagnostic(card = {}) {
 
   return (Array.isArray(days) ? days : []).flatMap((day) =>
     (Array.isArray(day?.calendarEvents) ? day.calendarEvents : [])
-      .filter((event) => !event?.isAllDay)
       .map((event) => {
         const range = splitDiagnosticTimeRange(event.localRange || [event.startLocal, event.endLocal].filter(Boolean).join('-'))
 
@@ -867,8 +922,44 @@ function getDiagnosticLookAheadBrownEventMatch(note) {
   return ''
 }
 
-function sanitizeDiagnosticLookAheadNote(note, dayLabel) {
-  const stripped = stripDiagnosticLookAheadDayLabel(note, dayLabel)
+function stripMalformedDiagnosticLookAheadCharacters(value) {
+  return compactDiagnosticText(value)
+    .replace(/[\u3400-\u9fff\uf900-\ufaff\ufffd]/g, '')
+    .replace(/\bif\s+not\b.*$/i, 'if earlier blocks slip.')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function ensureCompleteDiagnosticLookAheadSentence(value) {
+  const text = compactDiagnosticText(value)
+    .replace(/\b(?:if|when|unless|because|and|or|to|for|with)$/i, '')
+    .replace(/\s*[;,:-]\s*$/g, '')
+    .trim()
+
+  if (!text) {
+    return ''
+  }
+
+  return /[.!?]$/.test(text) ? text : `${text}.`
+}
+
+function removeDiagnosticEventTitlesFromLookAheadNote(note, eventTitles = []) {
+  return eventTitles.reduce((text, title) => {
+    const eventTitle = compactDiagnosticText(title)
+
+    if (!eventTitle) {
+      return text
+    }
+
+    return text
+      .replace(new RegExp(`\\b(?:and\\s+)?${eventTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*[;,]?\\s*`, 'i'), '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }, note)
+}
+
+function sanitizeDiagnosticLookAheadNote(note, dayLabel, eventTitles = []) {
+  const stripped = stripMalformedDiagnosticLookAheadCharacters(stripDiagnosticLookAheadDayLabel(note, dayLabel))
   const day = compactDiagnosticText(dayLabel)
 
   if (!stripped) {
@@ -884,10 +975,13 @@ function sanitizeDiagnosticLookAheadNote(note, dayLabel) {
     return ''
   }
 
-  return stripped
+  const withoutEventTitles = removeDiagnosticEventTitlesFromLookAheadNote(stripped, eventTitles)
+  const sanitized = withoutEventTitles
     .replace(/\bthesis defense\b.*$/i, '')
     .replace(/\s*[;,.]\s*$/g, '')
     .trim()
+
+  return ensureCompleteDiagnosticLookAheadSentence(sanitized)
 }
 
 function getDiagnosticLookAheadDays(card = {}) {
@@ -943,13 +1037,14 @@ function getLookAheadDaysRenderedForDiagnostic(card = {}) {
   return days.map((day) => {
     const dayLabel = compactDiagnosticText(day.label || day.date)
     const events = (Array.isArray(day.calendarEvents) ? day.calendarEvents : [])
-      .filter((event) => !event?.isAllDay)
       .map((event) => {
         const range = splitDiagnosticTimeRange(event.localRange || [event.startLocal, event.endLocal].filter(Boolean).join('-'))
-        const time = [event.startLocal || range?.startLabel, event.endLocal || range?.endLabel]
-          .map((value) => compactDiagnosticText(value))
-          .filter(Boolean)
-          .join('-')
+        const time = event.isAllDay
+          ? ''
+          : [event.startLocal || range?.startLabel, event.endLocal || range?.endLabel]
+              .map((value) => compactDiagnosticText(value))
+              .filter(Boolean)
+              .join('-')
 
         return [compactDiagnosticText(event.title), time].filter(Boolean).join(' · ')
       })
@@ -963,9 +1058,12 @@ function getLookAheadDaysRenderedForDiagnostic(card = {}) {
     const exams = (Array.isArray(day.exams) ? day.exams : [])
       .map((item) => compactDiagnosticText(item.title))
       .filter(Boolean)
+    const eventTitles = (Array.isArray(day.calendarEvents) ? day.calendarEvents : [])
+      .map((event) => compactDiagnosticText(event.title))
+      .filter(Boolean)
     const rawNote = stripDiagnosticLookAheadDayLabel(noteByDate.get(String(day.date ?? '')), dayLabel)
     const brownEventMatch = getDiagnosticLookAheadBrownEventMatch(rawNote)
-    const note = sanitizeDiagnosticLookAheadNote(rawNote, dayLabel)
+    const note = sanitizeDiagnosticLookAheadNote(rawNote, dayLabel, eventTitles)
 
     return {
       date: String(day.date ?? ''),
@@ -2107,6 +2205,37 @@ function createInitialAiPipelineAttempt() {
     outputStoredAsValid: false,
     successfulRefreshTimeUpdated: false,
     manualRefreshResult: null,
+    failureReason: null,
+  }
+}
+
+function createInitialAiManualRefreshDiagnostic() {
+  return {
+    clickCountSinceLoad: 0,
+    lastClick: {
+      clickedAt: null,
+      forceRefresh: false,
+      bypassedSemanticHash: false,
+      bypassedCooldown: false,
+    },
+    readinessAtClick: {
+      deterministicCardsReady: false,
+      sourceRefreshInFlight: false,
+      cardRebuildInFlight: false,
+      aiMergeInFlight: false,
+      openAiConfigured: false,
+    },
+    queuedAfterCardRebuild: false,
+    queuedRunStartedAt: null,
+    endpointCalled: false,
+    endpointStatus: null,
+    parsePassed: null,
+    validationPassed: null,
+    mergeCompleted: false,
+    renderedOutputCount: 0,
+    firstClickRenderedOutput: false,
+    secondClickRequired: false,
+    failureStage: 'none',
     failureReason: null,
   }
 }
@@ -3886,18 +4015,25 @@ function App() {
   const sourceAutoRefreshStateRef = useRef(sourceAutoRefreshState)
   const autoDailyBriefingStateRef = useRef(autoDailyBriefingState)
   const backendStatusRef = useRef(backendStatus)
+  const feedStateRef = useRef(feedState)
   const briefingStateRef = useRef(briefingState)
   const aiInsightCacheRef = useRef(aiInsightCache)
+  const aiInsightRuntimeStateRef = useRef(aiInsightRuntimeState)
   const aiInsightRefreshInProgressRef = useRef(false)
   const lastAiInsightAttemptRef = useRef(null)
   const lastAutomaticAiRefreshAtRef = useRef(aiInsightCache.generatedAt || null)
   const aiRefreshTraceRef = useRef(null)
   const aiRefreshDiagnosticCountersRef = useRef(createInitialAiRefreshDiagnosticCounters())
   const aiRefreshCallerTraceRef = useRef(createInitialAiRefreshCallerTrace())
+  const aiManualRefreshDiagnosticRef = useRef(createInitialAiManualRefreshDiagnostic())
+  const manualAiRefreshQueuedRef = useRef(false)
   const lastAiPipelineAttemptRef = useRef(createInitialAiPipelineAttempt())
   const refreshNotificationAiInsightsRef = useRef(null)
   const currentAIInsightInputSummaryRef = useRef(null)
   const currentSemanticHashRef = useRef('')
+  const aiInputDiagnosticRef = useRef(null)
+  const allTabSuggestionsRef = useRef([])
+  const deterministicCardsHashRef = useRef('')
   const aiSemanticDiffRef = useRef(null)
   const cardHistoryStoreRef = useRef(cardHistoryStore)
   const sourceHashesRef = useRef({})
@@ -4894,6 +5030,10 @@ function App() {
   }, [aiInsightCache])
 
   useEffect(() => {
+    aiInsightRuntimeStateRef.current = aiInsightRuntimeState
+  }, [aiInsightRuntimeState])
+
+  useEffect(() => {
     cardHistoryStoreRef.current = cardHistoryStore
   }, [cardHistoryStore])
 
@@ -4908,6 +5048,10 @@ function App() {
   useEffect(() => {
     backendStatusRef.current = backendStatus
   }, [backendStatus])
+
+  useEffect(() => {
+    feedStateRef.current = feedState
+  }, [feedState])
 
   useEffect(() => {
     briefingStateRef.current = briefingState
@@ -5341,8 +5485,18 @@ function App() {
   useEffect(() => {
     currentAIInsightInputSummaryRef.current = currentAIInsightInputSummary
     currentSemanticHashRef.current = semanticHash
+    aiInputDiagnosticRef.current = aiInputDiagnostic
+    allTabSuggestionsRef.current = allTabSuggestions
+    deterministicCardsHashRef.current = deterministicCardsHash
     aiSemanticDiffRef.current = aiSemanticDiff
-  }, [aiSemanticDiff, currentAIInsightInputSummary, semanticHash])
+  }, [
+    aiInputDiagnostic,
+    aiSemanticDiff,
+    allTabSuggestions,
+    currentAIInsightInputSummary,
+    deterministicCardsHash,
+    semanticHash,
+  ])
 
   useEffect(() => {
     setSheetsRefreshDiagnostic((currentDiagnostic) => {
@@ -6601,13 +6755,140 @@ function App() {
     semanticHash,
   ])
 
-  const handleRefreshAiInsights = useCallback(() => {
-    void refreshNotificationAiInsights({
-      manual: true,
-      reason: 'manual',
-      triggerSource: AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+  const getManualAiReadiness = useCallback(() => {
+    const currentCards = allTabSuggestionsRef.current ?? []
+    const currentInputDiagnostic = aiInputDiagnosticRef.current ?? {}
+    const sourceRefreshInFlight = Boolean(sharedSourceRefreshPromise || feedStateRef.current?.isRefreshing)
+    const cardRebuildInFlight = Boolean(pendingIntegrationAiRefreshRef.current)
+    const aiMergeInFlight = Boolean(
+      aiInsightRuntimeStateRef.current?.status === 'updated' &&
+        aiInsightCacheRef.current?.generatedAt &&
+        !aiInsightCacheRef.current?.lastAiSuccessfulRefreshAt,
+    )
+
+    return {
+      deterministicCardsReady: Boolean(
+        currentCards.length &&
+          Number(currentInputDiagnostic.includedCardsCount) > 0,
+      ),
+      sourceRefreshInFlight,
+      cardRebuildInFlight,
+      aiMergeInFlight,
+      openAiConfigured: getOpenAiConfigured(backendStatusRef.current),
+    }
+  }, [])
+
+  const waitForManualAiReadiness = useCallback(async (initialCardsHash) => {
+    if (sharedSourceRefreshPromise) {
+      try {
+        await sharedSourceRefreshPromise
+      } catch {
+        // The refresh path records source failures separately; manual AI will report readiness/backend state below.
+      }
+    }
+
+    const waitFrame = () => new Promise((resolve) => {
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => resolve())
+      } else {
+        window.setTimeout(resolve, 0)
+      }
     })
-  }, [refreshNotificationAiInsights])
+
+    await waitFrame()
+    await waitFrame()
+
+    const startedAt = Date.now()
+    while (Date.now() - startedAt < 3000) {
+      const readiness = getManualAiReadiness()
+      const cardsSettled = !initialCardsHash ||
+        deterministicCardsHashRef.current !== initialCardsHash ||
+        Date.now() - startedAt > 600
+
+      if (
+        readiness.deterministicCardsReady &&
+        !readiness.sourceRefreshInFlight &&
+        !readiness.cardRebuildInFlight &&
+        cardsSettled
+      ) {
+        return readiness
+      }
+
+      await new Promise((resolve) => window.setTimeout(resolve, 100))
+    }
+
+    return getManualAiReadiness()
+  }, [getManualAiReadiness])
+
+  const handleRefreshAiInsights = useCallback(() => {
+    const clickedAt = new Date().toISOString()
+    const readinessAtClick = getManualAiReadiness()
+    const shouldQueueForCards = Boolean(
+      !readinessAtClick.deterministicCardsReady ||
+        readinessAtClick.sourceRefreshInFlight ||
+        readinessAtClick.cardRebuildInFlight,
+    )
+
+    aiManualRefreshDiagnosticRef.current = {
+      ...createInitialAiManualRefreshDiagnostic(),
+      ...aiManualRefreshDiagnosticRef.current,
+      clickCountSinceLoad: aiManualRefreshDiagnosticRef.current.clickCountSinceLoad + 1,
+      lastClick: {
+        clickedAt,
+        forceRefresh: true,
+        bypassedSemanticHash: true,
+        bypassedCooldown: true,
+      },
+      readinessAtClick,
+      queuedAfterCardRebuild: shouldQueueForCards,
+      queuedRunStartedAt: null,
+      failureStage: readinessAtClick.openAiConfigured ? 'none' : 'readiness',
+      failureReason: readinessAtClick.openAiConfigured ? null : 'OpenAI is not configured.',
+    }
+
+    if (manualAiRefreshQueuedRef.current) {
+      aiManualRefreshDiagnosticRef.current = {
+        ...aiManualRefreshDiagnosticRef.current,
+        failureStage: 'in-flight',
+        failureReason: 'Manual AI refresh is already queued.',
+      }
+      return
+    }
+
+    manualAiRefreshQueuedRef.current = true
+    void (async () => {
+      try {
+        const initialCardsHash = deterministicCardsHashRef.current
+        const readiness = shouldQueueForCards
+          ? await waitForManualAiReadiness(initialCardsHash)
+          : readinessAtClick
+
+        aiManualRefreshDiagnosticRef.current = {
+          ...aiManualRefreshDiagnosticRef.current,
+          readinessAtClick,
+          queuedRunStartedAt: shouldQueueForCards ? new Date().toISOString() : null,
+          failureStage: readiness.deterministicCardsReady && readiness.openAiConfigured ? 'none' : 'readiness',
+          failureReason: readiness.openAiConfigured
+            ? readiness.deterministicCardsReady
+              ? null
+              : 'Deterministic cards were not ready for AI input.'
+            : 'OpenAI is not configured.',
+        }
+
+        if (!readiness.openAiConfigured || !readiness.deterministicCardsReady) {
+          return
+        }
+
+        await refreshNotificationAiInsightsRef.current?.({
+          manual: true,
+          reason: 'manual',
+          triggerSource: AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+        })
+      } finally {
+        manualAiRefreshQueuedRef.current = false
+      }
+    })()
+  }, [getManualAiReadiness, waitForManualAiReadiness])
 
   const renderPerformanceDiagnostic = useMemo(() => {
     const sectionCounts = getSectionCounts(visibleSuggestions)
@@ -8051,6 +8332,110 @@ function App() {
         ],
       },
     }
+    const aiFormattingModels = visibleSuggestions
+      .filter((card) => !card.sourcePayload?.aiGenerated)
+      .map((card) => getSuggestionFormattingModelForDiagnostic(card))
+    const aiFormattingDiagnostic = {
+      subtitleOverflowDetected: aiFormattingModels
+        .filter((model) =>
+          model.hasAiEnhancement &&
+            (
+              model.subtitle.length > 80 ||
+              /;/.test(model.subtitle) ||
+              /\b(bundle|block|pick|start|reserve|if energy|if .*allows)\b/i.test(model.subtitle)
+            ),
+        )
+        .map((model) => ({
+          cardId: model.cardId,
+          title: model.title,
+          subtitle: model.subtitle,
+          length: model.subtitle.length,
+          reason: model.subtitle.length > 80
+            ? 'subtitle exceeds 80 characters'
+            : 'subtitle contains AI-style instruction text',
+        })),
+      aiTextMovedToBody: aiFormattingModels
+        .filter((model) =>
+          model.hasAiEnhancement &&
+            model.aiTextInBody &&
+            !model.aiTextInSubtitle,
+        )
+        .map((model) => ({
+          cardId: model.cardId,
+          title: model.title,
+          originalSubtitleText: model.aiTextInBody,
+          bodyFieldUsed: 'Next move',
+        })),
+      duplicateAiTextDetected: aiFormattingModels
+        .filter((model) => model.aiTextInBody && model.aiTextInSubtitle)
+        .map((model) => ({
+          cardId: model.cardId,
+          title: model.title,
+          duplicatedText: model.aiTextInBody,
+        })),
+    }
+    const malformedLookAheadRows = lookAheadRenderedRows
+      .filter((row) => /[\u3400-\u9fff\uf900-\ufaff\ufffd]/.test(String(row ?? '')))
+      .map((row) => ({
+        day: lookAheadDaysRendered.find((day) =>
+          [day.label, ...day.events, ...day.deadlines, ...day.exams, day.note]
+            .filter(Boolean)
+            .some((value) => String(row).includes(String(value))),
+        )?.label ?? '',
+        text: String(row ?? ''),
+        reason: 'malformed character detected',
+      }))
+    const incompleteLookAheadNotes = lookAheadDaysRendered
+      .filter((day) => day.note && !/[.!?]$/.test(String(day.note).trim()))
+      .map((day) => ({
+        day: day.label,
+        text: `Note: ${day.note}`,
+        reason: 'note does not end as a complete sentence',
+      }))
+    const lookAheadFormatDiagnostic = {
+      malformedRowsDetected: [...malformedLookAheadRows, ...incompleteLookAheadNotes],
+      malformedRowsRepaired: [
+        ...(normalizedAiOutput.outputQualityDiagnostic?.lookAheadRowsRepaired ?? []),
+      ].map((entry) => ({
+        day: String(entry.day ?? entry.date ?? ''),
+        original: String(entry.original ?? ''),
+        repaired: String(entry.repaired ?? ''),
+        reason: String(entry.reason ?? 'repaired malformed Look Ahead row'),
+      })),
+      malformedRowsRejected: [
+        ...(normalizedAiOutput.outputQualityDiagnostic?.lookAheadRowsRejected ?? []),
+      ].map((entry) => ({
+        day: String(entry.day ?? entry.date ?? ''),
+        original: String(entry.original ?? entry.text ?? ''),
+        reason: String(entry.reason ?? 'rejected malformed Look Ahead row'),
+      })),
+      strayCharactersDetected: [...new Set(
+        lookAheadRenderedRows
+          .join(' ')
+          .match(/[\u3400-\u9fff\uf900-\ufaff\ufffd]/g) ?? [],
+      )],
+      truncatedRowsDetected: truncatedRowsDetected.slice(),
+      sourceClassificationIssues: [
+        ...lookAheadSourceCalendarEvents
+          .filter((event) => !lookAheadRenderedCalendarEvents.includes(event))
+          .map((event) => ({
+            itemTitle: event.title,
+            renderedAs: 'missing',
+            actualSource: 'Google Calendar',
+            reason: 'Calendar event title was not found in Look Ahead Events rows.',
+          })),
+        ...(lookAheadDaysRendered.some((day) =>
+          day.brownEventIncluded && day.events.some((event) => /thesis defense/i.test(event)),
+        )
+          ? [{
+              itemTitle: 'Thesis Defense',
+              renderedAs: 'Brown event',
+              actualSource: 'Google Calendar',
+              reason: 'Calendar event should stay under Events unless sourced from Brown Events.',
+            }]
+          : []),
+      ],
+    }
     const visibleAiCreatedCards = visibleSuggestions
       .filter((card) => card.sourcePayload?.aiGenerated && card.sourcePayload?.aiKind !== 'dailyBrief')
       .map((card) => ({
@@ -8251,6 +8636,76 @@ function App() {
       manualRefreshResult: currentManualResult,
       failureReason: currentFailureReason,
     }
+    const manualDiagnosticBase = aiManualRefreshDiagnosticRef.current ?? createInitialAiManualRefreshDiagnostic()
+    const manualEndpointCalled = Boolean(currentAttempt.endpointRequested)
+    const manualMergeCompleted = Boolean(mergedCardIds.size || currentAttempt.outputStoredAsValid)
+    const manualFailureStage = (() => {
+      if (manualDiagnosticBase.failureStage === 'in-flight' && !manualEndpointCalled) {
+        return 'in-flight'
+      }
+
+      if (manualDiagnosticBase.failureStage === 'readiness' && !manualEndpointCalled) {
+        return 'readiness'
+      }
+
+      if (!manualEndpointCalled) {
+        return manualDiagnosticBase.failureStage || 'none'
+      }
+
+      if (currentAttempt.endpointStatus && Number(currentAttempt.endpointStatus) >= 400) {
+        return 'endpoint'
+      }
+
+      if (currentAttempt.parsePassed === false || currentAttempt.schemaValidationPassed === false) {
+        return 'parse'
+      }
+
+      if (currentAttempt.productValidationPassed === false) {
+        return 'validation'
+      }
+
+      if (currentAttempt.outputStoredAsValid && !manualMergeCompleted) {
+        return 'merge'
+      }
+
+      if (currentAttempt.outputStoredAsValid && !renderedOutputCount) {
+        return 'render'
+      }
+
+      return 'none'
+    })()
+    const manualFailureReason = manualFailureStage === 'none'
+      ? null
+      : currentFailureReason ||
+        currentAttempt.validationFailureReason ||
+        manualDiagnosticBase.failureReason ||
+        aiInsightRuntimeState.lastError ||
+        null
+    const manualFirstClickRenderedOutput = Boolean(
+      manualDiagnosticBase.firstClickRenderedOutput ||
+        (
+          manualDiagnosticBase.clickCountSinceLoad === 1 &&
+          renderedOutputCount > 0 &&
+          currentManualResult === 'success-rendered'
+        ),
+    )
+    const aiManualRefreshDiagnostic = {
+      ...manualDiagnosticBase,
+      endpointCalled: manualEndpointCalled,
+      endpointStatus: currentAttempt.endpointStatus ?? null,
+      parsePassed: manualEndpointCalled ? Boolean(currentAttempt.parsePassed) : null,
+      validationPassed: manualEndpointCalled ? Boolean(currentAttempt.productValidationPassed) : null,
+      mergeCompleted: manualMergeCompleted,
+      renderedOutputCount,
+      firstClickRenderedOutput: manualFirstClickRenderedOutput,
+      secondClickRequired: Boolean(
+        manualDiagnosticBase.clickCountSinceLoad > 1 &&
+          !manualFirstClickRenderedOutput,
+      ),
+      failureStage: manualFailureStage,
+      failureReason: manualFailureReason,
+    }
+    aiManualRefreshDiagnosticRef.current = aiManualRefreshDiagnostic
     const diagnosticNow = new Date()
     const diagnosticLocalDate = formatLocalDateKey(diagnosticNow, APP_LOCAL_TIMEZONE)
     const diagnosticUtcDate = getUtcDateKey(diagnosticNow)
@@ -8453,6 +8908,9 @@ function App() {
     window.__NORTHLINE_AI_INLINE_DISPLAY_DIAGNOSTIC__ = domVerifiedAiInlineDisplayDiagnostic
     window.__NORTHLINE_AI_INSIGHT_RENDER_DIAGNOSTIC__ = aiInsightRenderDiagnostic
     window.__NORTHLINE_AI_PIPELINE_DIAGNOSTIC__ = aiPipelineDiagnostic
+    window.__NORTHLINE_AI_MANUAL_REFRESH_DIAGNOSTIC__ = aiManualRefreshDiagnostic
+    window.__NORTHLINE_AI_FORMATTING_DIAGNOSTIC__ = aiFormattingDiagnostic
+    window.__NORTHLINE_LOOKAHEAD_FORMAT_DIAGNOSTIC__ = lookAheadFormatDiagnostic
     window.__NORTHLINE_AI_DAILY_PLAN_DIAGNOSTIC__ = northlineAiDailyPlanDiagnostic
     window.__NORTHLINE_AI_SCHEDULING_LOGIC_DIAGNOSTIC__ = schedulingLogicDiagnostic
     window.__NORTHLINE_SHEETS_REFRESH_DIAGNOSTIC__ = sheetsRefreshDiagnostic
@@ -8460,6 +8918,9 @@ function App() {
     window.__NORTHLINE_AI_REGRESSION_DIAGNOSTIC__ = regressionDiagnostic
     writeHiddenDiagnosticDom('data-ai-inline-display-diagnostic', domVerifiedAiInlineDisplayDiagnostic)
     writeHiddenDiagnosticDom('data-ai-pipeline-diagnostic', aiPipelineDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-manual-refresh-diagnostic', aiManualRefreshDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-formatting-diagnostic', aiFormattingDiagnostic)
+    writeHiddenDiagnosticDom('data-lookahead-format-diagnostic', lookAheadFormatDiagnostic)
     writeHiddenDiagnosticDom('data-time-diagnostic', timeDiagnostic)
     writeHiddenDiagnosticDom('data-ai-response-diagnostic', aiResponseDiagnostic)
     writeHiddenDiagnosticDom('data-ai-refresh-diagnostic', aiRefreshDiagnostic)
@@ -8517,6 +8978,7 @@ function App() {
     aiInsightInput,
     aiInsightInput.sourceFreshness,
     aiInsightRuntimeState.isRefreshing,
+    aiInsightRuntimeState.lastError,
     aiInsightRuntimeState.status,
     aiInlineDisplayDiagnostic,
     aiIntegrationDiagnostic,
@@ -8535,6 +8997,7 @@ function App() {
     normalizedAiOutput,
     normalizedAiOutput.aiCards.length,
     normalizedAiOutput.genericLabelsRemoved,
+    now,
     aiOutputDiagnostic,
     backendStatus,
     backendStatus.status,

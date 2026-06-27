@@ -1608,8 +1608,44 @@ function getLookAheadBrownEventMatchFromNote(note) {
   return ''
 }
 
-function sanitizeLookAheadNote(note, dayLabel) {
-  const stripped = stripDuplicatedDayLabel(note, dayLabel)
+function stripMalformedLookAheadCharacters(value) {
+  return cleanDisplayText(value)
+    .replace(/[\u3400-\u9fff\uf900-\ufaff\ufffd]/g, '')
+    .replace(/\bif\s+not\b.*$/i, 'if earlier blocks slip.')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function ensureCompleteLookAheadSentence(value) {
+  const text = cleanDisplayText(value)
+    .replace(/\b(?:if|when|unless|because|and|or|to|for|with)$/i, '')
+    .replace(/\s*[;,:-]\s*$/g, '')
+    .trim()
+
+  if (!text) {
+    return ''
+  }
+
+  return /[.!?]$/.test(text) ? text : `${text}.`
+}
+
+function removeEventTitlesFromLookAheadNote(note, eventTitles = []) {
+  return eventTitles.reduce((text, title) => {
+    const eventTitle = cleanDisplayText(title)
+
+    if (!eventTitle) {
+      return text
+    }
+
+    return text
+      .replace(new RegExp(`\\b(?:and\\s+)?${eventTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b\\s*[;,]?\\s*`, 'i'), '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }, note)
+}
+
+function sanitizeLookAheadNote(note, dayLabel, eventTitles = []) {
+  const stripped = stripMalformedLookAheadCharacters(stripDuplicatedDayLabel(note, dayLabel))
   const day = cleanDisplayText(dayLabel)
 
   if (!stripped) {
@@ -1625,13 +1661,20 @@ function sanitizeLookAheadNote(note, dayLabel) {
     return ''
   }
 
-  return stripped
+  const withoutEventTitles = removeEventTitlesFromLookAheadNote(stripped, eventTitles)
+  const sanitized = withoutEventTitles
     .replace(/\bthesis defense\b.*$/i, '')
     .replace(/\s*[;,.]\s*$/g, '')
     .trim()
+
+  return ensureCompleteLookAheadSentence(sanitized)
 }
 
 function getEventTimeLabel(event = {}) {
+  if (event.isAllDay) {
+    return ''
+  }
+
   const start = cleanDisplayText(event.startLocal || event.startLabel)
   const end = cleanDisplayText(event.endLocal || event.endLabel)
   const range = cleanDisplayText(event.localRange)
@@ -1672,7 +1715,6 @@ function getLookAheadDayExpandedSections(suggestion) {
   return days.map((day) => {
     const dayLabel = cleanDisplayText(day.label || day.date)
     const events = (Array.isArray(day.calendarEvents) ? day.calendarEvents : [])
-      .filter((event) => !event.isAllDay)
       .map((event) => {
         const title = cleanDisplayText(event.title)
         const time = getEventTimeLabel(event)
@@ -1688,9 +1730,12 @@ function getLookAheadDayExpandedSections(suggestion) {
     const exams = (Array.isArray(day.exams) ? day.exams : [])
       .map((item) => cleanDisplayText(item.title))
       .filter(Boolean)
+    const eventTitles = (Array.isArray(day.calendarEvents) ? day.calendarEvents : [])
+      .map((event) => cleanDisplayText(event.title))
+      .filter(Boolean)
     const rawNote = stripDuplicatedDayLabel(plansByDate.get(String(day.date ?? '')), dayLabel)
     const brownEventMatch = getLookAheadBrownEventMatchFromNote(rawNote)
-    const note = sanitizeLookAheadNote(rawNote, dayLabel)
+    const note = sanitizeLookAheadNote(rawNote, dayLabel, eventTitles)
     const items = [
       events.length ? `Events: ${events.join('; ')}` : '',
       deadlines.length ? `Deadlines: ${deadlines.join(', ')}` : '',
@@ -1721,6 +1766,22 @@ function getNativeNextActionText(suggestion, fallback = '') {
       getAiEnhancementText(suggestion, 'nativeCleanupHint') ||
       fallback,
   )
+}
+
+function isSubtitleSafeAiText(value) {
+  const text = cleanDisplayText(value)
+
+  return Boolean(
+    text &&
+      text.length <= 80 &&
+      !/[;:]/.test(text) &&
+      !/\b(block|bundle|pick|start|use|move|reserve|protect|if energy|if .*allows|because|rationale)\b/i.test(text),
+  )
+}
+
+function getSubtitleSafeAiText(value) {
+  const text = cleanDisplayText(value)
+  return isSubtitleSafeAiText(text) ? text : ''
 }
 
 function joinDisplayParts(parts) {
@@ -2409,17 +2470,15 @@ function getProjectTemplate(suggestion, base) {
               ? 'Maintenance'
               : 'Maintenance'
   const overdueLabel = isOverdue ? `${Math.abs(daysUntilDeadline)} day${Math.abs(daysUntilDeadline) === 1 ? '' : 's'} overdue` : ''
-  const subtitle = isOverdue && nextStep
-    ? joinDisplayParts([overdueLabel, `Next: ${nextStep}`])
-    : nextStep
-      ? joinDisplayParts([normalizedWeeklyMinimum || 'Active project', `Next: ${nextStep}`])
-      : normalizedWeeklyMinimum || 'Active project'
+  const sourceSubtitle = isOverdue
+    ? overdueLabel
+    : normalizedWeeklyMinimum || 'Active project'
 
   return {
     ...base,
     visibleTags: [stateTag, 'Project'],
     title: cleanDisplayTitle(suggestion),
-    subtitle,
+    subtitle: sourceSubtitle,
     status: 'In progress.',
     lastStep: cleanDisplayText(payload.lastWork || getEvidenceValue(suggestion, 'Last work') || getEvidenceValue(suggestion, 'Last moved') || payload.status || getEvidenceValue(suggestion, 'Status')) || 'No recent update',
     nextStep: nextStep || 'Clarify next action',
@@ -2671,7 +2730,7 @@ function getAssignmentTemplate(suggestion, base) {
   const dueLabel = getAssignmentTimingPayload(suggestion)?.dueLabel || formatRelativeDue(suggestion.dueDate, suggestion.source)
   const workload = formatAssignmentEstimateTextForDisplay(suggestion)
   const usefulWorkload = workload && !['Today', 'Tomorrow', 'Readiness', 'Weather'].includes(workload) ? workload : ''
-  const nativeTimingHint = getAiEnhancementText(suggestion, 'nativeTimingHint')
+  const nativeTimingHint = getSubtitleSafeAiText(getAiEnhancementText(suggestion, 'nativeTimingHint'))
   const nativeNextAction = getNativeNextActionText(suggestion, base.nextStep || 'Clarify next action')
 
   return {
@@ -2694,8 +2753,8 @@ function getAdminTemplate(suggestion, base) {
   const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
   const waitingText = searchText.includes('email') ? 'waiting on email' : searchText.includes('waiting') ? 'waiting on reply' : ''
   const submittedText = stateTag === 'Submitted' ? 'Submitted' : ''
-  const nativeCleanupHint = getAiEnhancementText(suggestion, 'nativeCleanupHint')
-  const nativeTimingHint = getAiEnhancementText(suggestion, 'nativeTimingHint')
+  const nativeCleanupHint = getSubtitleSafeAiText(getAiEnhancementText(suggestion, 'nativeCleanupHint'))
+  const nativeTimingHint = getSubtitleSafeAiText(getAiEnhancementText(suggestion, 'nativeTimingHint'))
   const nativeNextAction = getNativeNextActionText(
     suggestion,
     stateTag === 'Waiting' ? 'Follow up only when the waiting window has passed.' : base.nextStep,
@@ -2722,8 +2781,8 @@ function getTodoistTemplate(suggestion, base) {
   const isWaiting = searchText.includes('waiting') || searchText.includes('blocked') || /^Waiting/i.test(String(suggestion.title ?? ''))
   const countMatch = String(suggestion.title ?? '').match(/(\d+)/) || String(suggestion.summary ?? '').match(/(\d+)/)
   const waitingSubtitle = cleanDisplayText(suggestion.sourcePayload?.waitingSubtitle || suggestion.summary)
-  const nativeTimingHint = getAiEnhancementText(suggestion, 'nativeTimingHint')
-  const nativeCleanupHint = getAiEnhancementText(suggestion, 'nativeCleanupHint')
+  const nativeTimingHint = getSubtitleSafeAiText(getAiEnhancementText(suggestion, 'nativeTimingHint'))
+  const nativeCleanupHint = getSubtitleSafeAiText(getAiEnhancementText(suggestion, 'nativeCleanupHint'))
 
   if (!isWaiting) {
     return {
