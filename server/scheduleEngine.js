@@ -1,3 +1,9 @@
+import {
+  APPLICATION_PLANNING_STATES,
+  getApplicationPlanningLabel,
+  getApplicationPlanningState,
+} from './applicationPlanning.js'
+
 const DAY_IN_MS = 24 * 60 * 60 * 1000
 const DEFAULTS = {
   wakeTime: '7:00 AM',
@@ -115,6 +121,45 @@ function getDateKey(date = new Date()) {
     String(date.getMonth() + 1).padStart(2, '0'),
     String(date.getDate()).padStart(2, '0'),
   ].join('-')
+}
+
+function getAllDayEventEndExclusiveDate(end) {
+  if (!(end instanceof Date) || Number.isNaN(end.getTime())) {
+    return null
+  }
+
+  const endDay = startOfLocalDay(end)
+
+  return end.getTime() === endDay.getTime()
+    ? endDay
+    : addDays(endDay, 1)
+}
+
+function getAllDayExpandedDates(start, end) {
+  if (!(start instanceof Date) || Number.isNaN(start.getTime()) || !(end instanceof Date) || Number.isNaN(end.getTime())) {
+    return []
+  }
+
+  const dates = []
+  const cursor = startOfLocalDay(start)
+  const exclusiveEnd = getAllDayEventEndExclusiveDate(end) ?? addDays(cursor, 1)
+  const safeExclusiveEnd = exclusiveEnd <= cursor ? addDays(cursor, 1) : exclusiveEnd
+
+  while (cursor < safeExclusiveEnd && dates.length < 31) {
+    dates.push(getDateKey(cursor))
+    cursor.setDate(cursor.getDate() + 1)
+  }
+
+  return dates
+}
+
+function eventOccursOnLocalDay(event, date) {
+  if (!event?.isAllDay) {
+    return isSameLocalDay(event?.start, date)
+  }
+
+  const dateKey = getDateKey(startOfLocalDay(date))
+  return Array.isArray(event.expandedDates) && event.expandedDates.includes(dateKey)
 }
 
 function isSameLocalDay(value, date) {
@@ -778,19 +823,35 @@ function normalizeAdmin(tabs = {}, now = new Date()) {
 
 function normalizeApplications(tabs = {}, now = new Date()) {
   return (Array.isArray(tabs.applications) ? tabs.applications : [])
-    .filter((item) => item?.company && isOpenStatus(item.status))
-    .map((item) => ({
-      id: item.id ?? `${item.company}-${item.position}`,
-      title: cleanText([item.company, item.position].filter(Boolean).join(' '), 100),
-      company: cleanText(item.company, 80),
-      position: cleanText(item.position, 80) || null,
-      status: cleanText(item.status, 60) || null,
-      deadline: item.deadline || null,
-      daysUntilDeadline: item.daysUntilDeadline ?? getDaysUntil(item.deadline, now),
-      priority: getPriorityValue(item),
-      estimatedMinutes: inferMinutes(item.estimatedTimeCommitment || item.estimatedTime || item.timeLeft, 45),
-      source: 'Applications',
-    }))
+    .filter((item) => item?.company)
+    .map((item) => {
+      const rawStatus = cleanText(item.status, 60) || null
+      const applicationPlanningState = getApplicationPlanningState(rawStatus)
+
+      return {
+        id: item.id ?? `${item.company}-${item.position}`,
+        title: cleanText([item.company, item.position].filter(Boolean).join(' '), 100),
+        company: cleanText(item.company, 80),
+        position: cleanText(item.position, 80) || null,
+        status: rawStatus,
+        applicationPlanningState,
+        planningStateLabel: getApplicationPlanningLabel(rawStatus),
+        deadline: item.deadline || null,
+        daysUntilDeadline: item.daysUntilDeadline ?? getDaysUntil(item.deadline, now),
+        priority: getPriorityValue(item),
+        estimatedMinutes: inferMinutes(item.estimatedTimeCommitment || item.estimatedTime || item.timeLeft, 45),
+        source: 'Applications',
+      }
+    })
+    .filter((item) => item.applicationPlanningState !== APPLICATION_PLANNING_STATES.completed)
+}
+
+function isApplicationSchedulable(item) {
+  return [
+    APPLICATION_PLANNING_STATES.activeDeadline,
+    APPLICATION_PLANNING_STATES.interviewPrep,
+    APPLICATION_PLANNING_STATES.decisionNeeded,
+  ].includes(item?.applicationPlanningState)
 }
 
 function getTodoistDueDate(task) {
@@ -904,6 +965,11 @@ function normalizeEvents(calendarSnapshot = {}) {
       if (!start || !end) {
         return null
       }
+      const isAllDay = Boolean(event.isAllDay)
+      const expandedDates = isAllDay ? getAllDayExpandedDates(start, end) : [getDateKey(start)]
+      const localEndDateExclusive = isAllDay
+        ? getDateKey(getAllDayEventEndExclusiveDate(end) ?? end)
+        : null
       return {
         id: event.id ?? `${event.title}-${event.start}`,
         title: cleanText(event.title || event.summary || 'Untitled event', 100),
@@ -917,7 +983,10 @@ function normalizeEvents(calendarSnapshot = {}) {
         durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
         usedFallbackDuration: usedFallbackEnd,
         usedFallbackEnd,
-        isAllDay: Boolean(event.isAllDay),
+        isAllDay,
+        localStartDate: getDateKey(start),
+        localEndDateExclusive,
+        expandedDates,
         transparency: cleanText(event.transparency, 40) || '',
         location: cleanText(event.location, 100) || '',
         htmlLink: event.htmlLink || '',
@@ -939,6 +1008,11 @@ function normalizeContextEvents(calendarSnapshot = {}) {
       if (!start || !end) {
         return null
       }
+      const isAllDay = Boolean(event.isAllDay)
+      const expandedDates = isAllDay ? getAllDayExpandedDates(start, end) : [getDateKey(start)]
+      const localEndDateExclusive = isAllDay
+        ? getDateKey(getAllDayEventEndExclusiveDate(end) ?? end)
+        : null
 
       return {
         id: event.id ?? `${event.title}-${event.start}`,
@@ -953,7 +1027,10 @@ function normalizeContextEvents(calendarSnapshot = {}) {
         durationMinutes: Math.max(0, Math.round((end.getTime() - start.getTime()) / 60000)),
         usedFallbackDuration: usedFallbackEnd,
         usedFallbackEnd,
-        isAllDay: Boolean(event.isAllDay),
+        isAllDay,
+        localStartDate: getDateKey(start),
+        localEndDateExclusive,
+        expandedDates,
         transparency: cleanText(event.transparency, 40) || '',
         location: cleanText(event.location, 100) || '',
         source: 'Google Calendar',
@@ -1469,7 +1546,9 @@ function buildRankedSchedulingItems({ events, assignments, projects, adminDeadli
     ...assignments.map((item) => ({ item, sourceType: 'assignment' })),
     ...projects.map((item) => ({ item, sourceType: 'project' })),
     ...adminDeadlines.map((item) => ({ item, sourceType: 'admin' })),
-    ...applications.map((item) => ({ item, sourceType: 'application' })),
+    ...applications
+      .filter(isApplicationSchedulable)
+      .map((item) => ({ item, sourceType: 'application' })),
     ...exams.map((item) => ({ item, sourceType: 'exam' })),
     ...todoistTasks
       .filter((item) => !item.isWaiting)
@@ -1487,6 +1566,7 @@ function buildRankedSchedulingItems({ events, assignments, projects, adminDeadli
         id: String(item.id ?? item.title ?? item.project ?? ''),
         title: cleanText(item.title || item.project || item.item || item.company || 'Untitled', 100),
         sourceType,
+        applicationPlanningState: sourceType === 'application' ? item.applicationPlanningState ?? null : null,
         urgencyTier,
         dueDate: getDueDateForRankedItem(item, sourceType),
         daysUntilDue,
@@ -1555,11 +1635,11 @@ function buildLookAhead({ now, events, assignments, exams, projects, adminDeadli
     const day = {
       date: dateKey,
       label: new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(date),
-      calendarEvents: events.filter((event) => isSameLocalDay(event.start, date)).slice(0, 5),
+      calendarEvents: events.filter((event) => eventOccursOnLocalDay(event, date)).slice(0, 5),
       assignments: assignments.filter((item) => item.lookAheadDayOffset === index),
       exams: exams.filter((item) => item.daysUntilExam === index),
       adminDeadlines: adminDeadlines.filter((item) => item.daysUntilDeadline === index),
-      applicationFollowUps: applications.filter((item) => item.daysUntilDeadline === index),
+      applicationFollowUps: applications.filter((item) => isApplicationSchedulable(item) && item.daysUntilDeadline === index),
       majorProjectDeadlines: projects.filter((item) => item.daysUntilDeadline === index),
       todoistTasks: todoistTasks.filter((item) => item.daysUntilDue === index),
       workloadLevel: 'normal',
@@ -1709,7 +1789,7 @@ export function buildScheduleContext({
   const todoistTasks = normalizeTodoistTasks(todoistSnapshot, now)
   const sourceWarnings = buildSourceWarnings(calendarSnapshot, sheetsTabs)
   const todayEvents = contextEvents
-    .filter((event) => isSameLocalDay(event.start, now))
+    .filter((event) => eventOccursOnLocalDay(event, now))
     .sort((left, right) => parseDate(left.start) - parseDate(right.start))
   const todayAssignments = assignments
     .filter((item) => item.isOverdue || item.isDueOnPracticalToday || item.isActualDueToday)
@@ -1724,7 +1804,7 @@ export function buildScheduleContext({
     .filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline <= 1)
     .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDeadline), type: 'project' }))
   const todayApplications = applications
-    .filter((item) => item.daysUntilDeadline !== null && item.daysUntilDeadline <= 1)
+    .filter((item) => isApplicationSchedulable(item) && item.daysUntilDeadline !== null && item.daysUntilDeadline <= 1)
     .map((item) => ({ ...item, timing: itemTimingLabel(item.daysUntilDeadline), type: 'application' }))
   const rankedSchedulingItems = buildRankedSchedulingItems({
     events: todayEvents,
@@ -1736,13 +1816,33 @@ export function buildScheduleContext({
     todoistTasks,
   })
   const openBlocks = (engine.todaySchedule?.candidateWorkBlocks ?? []).map(normalizeOpenBlockForContext)
-  const lookaheadDays = Array.from({ length: 7 }, (_, offset) => {
-    const daysUntil = offset + 1
+  const baseLookaheadOffsets = Array.from({ length: 7 }, (_, offset) => offset + 1)
+  const lookaheadOffsetSet = new Set(baseLookaheadOffsets)
+  const baseLookaheadDateKeys = new Set(baseLookaheadOffsets.map((daysUntil) => getDateKey(addDays(today, daysUntil))))
+
+  for (const event of contextEvents.filter((candidate) => candidate.isAllDay)) {
+    const expandedDates = Array.isArray(event.expandedDates) ? event.expandedDates : []
+    const intersectsBaseWindow = expandedDates.some((dateKey) => baseLookaheadDateKeys.has(dateKey))
+
+    if (!intersectsBaseWindow) {
+      continue
+    }
+
+    for (const dateKey of expandedDates) {
+      const daysUntil = getDaysUntil(dateKey, now)
+
+      if (daysUntil !== null && daysUntil > 0 && daysUntil <= 14) {
+        lookaheadOffsetSet.add(daysUntil)
+      }
+    }
+  }
+
+  const lookaheadDays = [...lookaheadOffsetSet].sort((left, right) => left - right).map((daysUntil) => {
     const date = addDays(today, daysUntil)
     const dateKey = getDateKey(date)
     const examsForDay = exams.filter((item) => item.daysUntilExam === daysUntil)
     const calendarEvents = contextEvents
-      .filter((event) => isSameLocalDay(event.start, date))
+      .filter((event) => eventOccursOnLocalDay(event, date))
       .filter((event) => !isCalendarExamDuplicate(event, examsForDay))
       .sort((left, right) => parseDate(left.start) - parseDate(right.start))
       .slice(0, 6)
@@ -1756,6 +1856,7 @@ export function buildScheduleContext({
       exams: examsForDay,
       adminDeadlines: adminDeadlines.filter((item) => item.daysUntilDeadline === daysUntil),
       projectDeadlines: projects.filter((item) => item.daysUntilDeadline === daysUntil && item.priority >= 3),
+      applications: applications.filter((item) => isApplicationSchedulable(item) && item.daysUntilDeadline === daysUntil),
       todoistTasks: todoistTasks.filter((item) => item.daysUntilDue === daysUntil),
       workloadLevel: 'normal',
     }
@@ -1857,7 +1958,7 @@ export function buildScheduleEngine({
       const start = parseDate(event.start)
       const end = parseDate(event.end)
 
-      return start && end && start < sleepTime && end > wakeTime && isSameLocalDay(event.start, now)
+      return start && end && start < sleepTime && end > wakeTime && eventOccursOnLocalDay(event, now)
     })
     .sort((left, right) => parseDate(left.start) - parseDate(right.start))
   const mealWindows = getMealWindows(today, settings)

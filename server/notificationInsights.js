@@ -367,10 +367,13 @@ function getInstructions() {
     'Look Ahead is mandatory when present. Do not choose Waiting instead of Look Ahead unless Waiting has a specific cleanup action and Look Ahead also receives lookAheadDayPlans.',
     'Mandatory targets: Today Schedule must include aiDailySchedulePlan with a brief and one chronological list for the day. Look Ahead must include lookAheadDayPlans for future dates. Make them specific and grounded; do not write "Review your schedule" or generic productivity advice.',
     'Use AIInsightInput.localDate, AIInsightInput.localTime, and AIInsightInput.timezone for all today/tomorrow/due/look-ahead wording. UTC timestamps are transport metadata and must not define the user-facing local day.',
+    'Today Schedule aiDailySchedulePlan.cardId must equal the required Today Schedule card ID exactly.',
     'Today Schedule aiDailySchedulePlan.brief must be 1-2 short practical sentences naming the day strategy and the main constraint/opportunity. No generic productivity fluff.',
     'Today Schedule aiDailySchedulePlan.items must be one chronological day plan. Do not render or name separate Events, Work time, Suggested, or Also today sections.',
     'Every factual calendar event in AIInsightInput.todaySchedule.events must appear in aiDailySchedulePlan.items as kind calendar_event, locked true, exact same title, exact same start/end. Never move, rename, shorten, hide, or make a calendar event optional.',
+    'AIInsightInput.todaySchedule.allDayEvents are contextual constraints, not locked timed rows. They should make the day lighter without blocking every hour.',
     'Place AI-suggested work, due items, projects, topics, Brown events, workouts, buffers, and meals around locked calendar events. Never schedule any non-calendar item over a calendar event.',
+    'Do not schedule Submitted or Reviewing applications as active work. Treat them as waiting/context only. Interviewing means interview prep; Offered means decision/research/conversation work.',
     'Meal windows are not meal durations. Schedule Lunch and Dinner as 30-minute kind meal items inside their windows when a free 30-minute slot exists; skip the meal if its whole window is blocked by calendar events.',
     'Normal task/project/topic/assignment blocks should be at least 20 minutes. Group tiny admin items instead of making 10-minute rows. 10-minute rows are only acceptable for transition, buffer, or wrap blocks.',
     'Prefer 4-8 Today Schedule rows on a normal day, not a minute-by-minute list. Use exact source-backed titles and avoid generic labels like "deep work", "focused progress", or "work block".',
@@ -381,6 +384,7 @@ function getInstructions() {
     'Focus Block nativeText is invalid if it repeats the full work block range, says only "use the block", or duplicates the Today Schedule plan. Keep it short: immediate next item only.',
     'Look Ahead: prefer lookAheadDayPlans. date must match a future AIInsightInput.lookAhead.days[].date, not the local today row. label should add context to future rows while preserving all scheduled events, for example "lighter morning after Thesis Defense" or "Brown event fits better than shift-heavy days". Do not output Today/Tonight rows.',
     'Look Ahead rows are invalid if they are truncated, have unmatched quotes, call the wrong local date today/tomorrow, repeat Today Schedule tasks, or lack future events/deadlines/exams/Brown events/workload context.',
+    'Look Ahead must include all-day multi-day events on each covered local date. Do not say "No major scheduled items" on a date covered by an all-day event.',
     'Topic and waiting insights must be concrete: for topics set nativeNextAction; for waiting items set nativeCleanupHint with archive, date the follow-up, or stop tracking casually.',
     'Exam cards should improve topic readiness guidance or nativeNextAction. Project cards should improve nativeNextAction. Assignment/Admin/Task cards should improve nativeTimingHint or nativeNextAction.',
     'Brown Event cards should use eventFitLabel. Weather cards should use weatherImpactLabel with practical impact only. WHOOP cards should use whoopPlanningLabel and must not claim a workout happened unless healthContext says workoutToday is true and WHOOP is live.',
@@ -501,6 +505,7 @@ function getJsonSchema() {
               nativeSlot: {
                 type: 'string',
                 enum: [
+                  'aiDailySchedulePlan',
                   'subtitleAddOn',
                   'nativeNextAction',
                   'nativeTimingHint',
@@ -519,8 +524,9 @@ function getJsonSchema() {
                   {
                     type: 'object',
                     additionalProperties: false,
-                    required: ['brief', 'items'],
+                    required: ['cardId', 'brief', 'items'],
                     properties: {
+                      cardId: { type: 'string', maxLength: 120 },
                       brief: { type: 'string', maxLength: 220 },
                       items: {
                         type: 'array',
@@ -553,7 +559,8 @@ function getJsonSchema() {
                                 'topic',
                                 'meal',
                                 'workout',
-                                'brown_event',
+                                'admin',
+                                'application',
                                 'buffer',
                                 'optional',
                               ],
@@ -719,9 +726,20 @@ function getJsonSchema() {
 }
 
 function buildRequestBody({ aiInsightInput, semanticHash, model, reasoningLevel, includeReasoning }) {
+  const requiredTodayScheduleCardId =
+    aiInsightInput?.currentAiTargets?.todaySchedule?.cardId ||
+    aiInsightInput?.mandatoryInsightTargets?.find?.((target) => target?.type === 'today_schedule')?.id ||
+    aiInsightInput?.todaySchedule?.id ||
+    null
   const contextInputText = [
     'Use only this compact AIInsightInput.',
     `semanticHash: ${semanticHash || 'unknown'}`,
+    requiredTodayScheduleCardId
+      ? `Required Today Schedule card ID: ${requiredTodayScheduleCardId}`
+      : 'Required Today Schedule card ID: none',
+    requiredTodayScheduleCardId
+      ? `You must return a daily schedule plan for this exact card ID: ${requiredTodayScheduleCardId}`
+      : 'No Today Schedule card is required for this request.',
     JSON.stringify(aiInsightInput ?? {}),
   ].join('\n')
   const requestBody = {

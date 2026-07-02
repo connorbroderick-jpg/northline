@@ -11,6 +11,10 @@ import {
   INSIGHT_FEEDBACK_LABELS,
   INSIGHT_FEEDBACK_OPTIONS,
 } from '../utils/insightFeedback.js'
+import {
+  APPLICATION_PLANNING_STATES,
+  getApplicationPlanningState,
+} from '../utils/applicationPlanning.js'
 
 const GROUP_COLLAPSE_STORAGE_KEY = 'northline-all-source-group-collapse-v1'
 const suggestionTabs = []
@@ -244,7 +248,7 @@ function getStatusTagClasses(tag) {
     return 'bg-sky-100/74 text-sky-950'
   }
 
-  if (['Tomorrow', 'Needs Review', 'Stale', 'Priority'].includes(tag)) {
+  if (['Tomorrow', 'Needs Review', 'Stale', 'Priority', 'Interview Prep', 'Decision Needed'].includes(tag)) {
     return 'bg-amber-100/74 text-amber-950'
   }
 
@@ -293,6 +297,13 @@ const allowedCategories = new Set([
   'Topic',
   'AI',
 ])
+const TODOIST_DURATION_DISPLAY_RANGES = Object.freeze({
+  'very quick': 'under 15 min',
+  quick: '15-30 min',
+  moderate: '30-60 min',
+  long: '1-3 hr',
+  'very long': 'over 3 hr',
+})
 
 function normalizeCardKind(value) {
   return String(value ?? '')
@@ -433,6 +444,38 @@ function getCategoryTag(suggestion = {}) {
   return allowedCategories.has(category) ? category : 'Task'
 }
 
+function isTodoistSuggestion(suggestion = {}) {
+  return /todoist/i.test(
+    `${suggestion.source ?? ''} ${suggestion.category ?? ''} ${suggestion.sourceMetadata?.sourceType ?? ''}`,
+  )
+}
+
+function getTodoistDurationLabelFromSuggestion(suggestion = {}) {
+  const candidateValues = [
+    suggestion.todoistDurationLabel,
+    suggestion.durationLabel,
+    suggestion.sourcePayload?.todoistDurationLabel,
+    suggestion.sourcePayload?.durationLabel,
+    ...(Array.isArray(suggestion.sourcePayload?.labels) ? suggestion.sourcePayload.labels : []),
+    ...(Array.isArray(suggestion.detailSections)
+      ? suggestion.detailSections
+          .filter((section) => /^labels?$/i.test(String(section?.title ?? '').trim()))
+          .flatMap((section) => (Array.isArray(section.items) ? section.items : []))
+      : []),
+  ]
+
+  return candidateValues
+    .map((value) => cleanDisplayText(value))
+    .find((value) => Boolean(TODOIST_DURATION_DISPLAY_RANGES[value.toLowerCase()])) ?? ''
+}
+
+function getTodoistDurationDisplay(suggestion = {}) {
+  const label = getTodoistDurationLabelFromSuggestion(suggestion)
+  const range = TODOIST_DURATION_DISPLAY_RANGES[label.toLowerCase()]
+
+  return label && range ? `${label} \u00b7 ${range}` : ''
+}
+
 function isDailyAiBriefingV2Card(suggestion) {
   return suggestion.aiBriefingVersion === 2 ||
     suggestion.cardGroup === 'daily_ai_v2' ||
@@ -480,6 +523,30 @@ function isTimeBoundSuggestion(suggestion) {
     ['Assignments', 'Exams', "Today's Schedule", 'Events', 'Admin', 'Applications'].includes(metadataGroup)
 }
 
+function isApplicationSuggestion(suggestion = {}) {
+  return normalizeCardKind(suggestion.cardType) === 'application' || getCategoryTag(suggestion) === 'Application'
+}
+
+function getApplicationPlanningStateForSuggestion(suggestion = {}) {
+  const explicitState = String(
+    suggestion.sourcePayload?.applicationPlanningState ??
+      suggestion.sourcePayload?.normalizedPlanningState ??
+      '',
+  ).trim()
+
+  if (explicitState) {
+    return explicitState
+  }
+
+  return getApplicationPlanningState(
+    suggestion.sourcePayload?.rawStatus ??
+      suggestion.sourcePayload?.status ??
+      getEvidenceValue(suggestion, 'Status') ??
+      suggestion.decisionLabel ??
+      suggestion.summary,
+  )
+}
+
 function getStatusTag(suggestion) {
   const explicitKind = getExplicitCardKind(suggestion)
   const searchText = getSuggestionSearchText(suggestion)
@@ -514,6 +581,26 @@ function getStatusTag(suggestion) {
 
   if (categoryTag === 'Health' && getHealthWorkoutTodayValue(suggestion)) {
     return 'Workout Logged'
+  }
+
+  if (isApplicationSuggestion(suggestion)) {
+    const planningState = getApplicationPlanningStateForSuggestion(suggestion)
+
+    if (planningState === APPLICATION_PLANNING_STATES.waiting) {
+      return 'Waiting'
+    }
+
+    if (planningState === APPLICATION_PLANNING_STATES.interviewPrep) {
+      return 'Interview Prep'
+    }
+
+    if (planningState === APPLICATION_PLANNING_STATES.decisionNeeded) {
+      return 'Decision Needed'
+    }
+
+    if (planningState === APPLICATION_PLANNING_STATES.completed) {
+      return 'Completed'
+    }
   }
 
   if (searchText.includes('submitted')) {
@@ -1064,6 +1151,9 @@ function getCompactSubtitle(suggestion, now = new Date()) {
   const categoryTag = getCategoryTag(suggestion)
   const dueLabel = isTimeBoundSuggestion(suggestion) ? formatRelativeDue(suggestion.dueDate, suggestion.source) : ''
   const sourcePayload = suggestion.sourcePayload ?? {}
+  const todoistDurationDisplay = isTodoistSuggestion(suggestion)
+    ? getTodoistDurationDisplay(suggestion)
+    : ''
   const parts = []
 
   if (categoryTag === 'Exam') {
@@ -1098,6 +1188,8 @@ function getCompactSubtitle(suggestion, now = new Date()) {
     parts.push('plan may be incomplete')
   } else if (tags.includes('Workout Logged')) {
     parts.push('recovery only')
+  } else if (todoistDurationDisplay) {
+    parts.push(todoistDurationDisplay)
   } else if (suggestion.estimatedTime && !['Today', 'Readiness'].includes(suggestion.estimatedTime)) {
     parts.push(suggestion.estimatedTime)
   }
@@ -1662,7 +1754,23 @@ function sanitizeLookAheadNote(note, dayLabel, eventTitles = []) {
   }
 
   const withoutEventTitles = removeEventTitlesFromLookAheadNote(stripped, eventTitles)
-  const sanitized = withoutEventTitles
+  const hasVacationEvent = eventTitles.some((title) => /\b(vacation|travel|trip|montreal)\b/i.test(title))
+  const normalizedTemplateNote = withoutEventTitles
+    .replace(/[\u2010-\u2015]/g, '-')
+    .trim()
+
+  if (/^heavy day\.?$/i.test(normalizedTemplateNote)) {
+    return 'Heavy work day; keep plans to quick tasks and one short review.'
+  }
+
+  if (/^\(?all-day\)?\s*[:;,-]?\s*keep work light\.?$/i.test(normalizedTemplateNote)) {
+    return hasVacationEvent
+      ? 'Vacation day; keep work to short admin or rest.'
+      : 'All-day event; keep work light.'
+  }
+
+  const sanitized = normalizedTemplateNote
+    .replace(/^\(?all-day\)?\s*[:;,-]?\s*/i, hasVacationEvent ? 'Vacation day; ' : 'All-day event; ')
     .replace(/\bthesis defense\b.*$/i, '')
     .replace(/\s*[;,.]\s*$/g, '')
     .trim()
@@ -1689,7 +1797,7 @@ function getLookAheadTemplateDaysForDisplay(suggestion) {
     ? {
         date: today.date,
         label: 'Today',
-        calendarEvents: (today.fixedEvents ?? []).filter((event) => !event.isAllDay),
+        calendarEvents: today.fixedEvents ?? [],
         assignmentsDue: (today.deadlines ?? []).filter((item) => item.type === 'assignment'),
         exams: today.exams ?? [],
         adminDeadlines: (today.deadlines ?? []).filter((item) => item.type === 'admin'),
@@ -1701,7 +1809,7 @@ function getLookAheadTemplateDaysForDisplay(suggestion) {
   return [
     todayDay,
     ...(Array.isArray(scheduleContext.lookahead?.days) ? scheduleContext.lookahead.days : []),
-  ].filter(Boolean).slice(0, 8)
+  ].filter(Boolean).slice(0, 11)
 }
 
 function getLookAheadDayExpandedSections(suggestion) {
@@ -2748,16 +2856,38 @@ function getAssignmentTemplate(suggestion, base) {
 
 function getAdminTemplate(suggestion, base) {
   const searchText = getSuggestionSearchText(suggestion)
-  const isApplication = normalizeCardKind(suggestion.cardType) === 'application' || getCategoryTag(suggestion) === 'Application'
-  const stateTag = searchText.includes('submitted') ? 'Submitted' : searchText.includes('waiting') ? 'Waiting' : 'Upcoming'
-  const dueLabel = formatRelativeDue(suggestion.dueDate, suggestion.source)
+  const isApplication = isApplicationSuggestion(suggestion)
+  const planningState = isApplication ? getApplicationPlanningStateForSuggestion(suggestion) : ''
+  const stateTag = isApplication
+    ? planningState === APPLICATION_PLANNING_STATES.waiting
+      ? 'Waiting'
+      : planningState === APPLICATION_PLANNING_STATES.interviewPrep
+        ? 'Interview Prep'
+        : planningState === APPLICATION_PLANNING_STATES.decisionNeeded
+          ? 'Decision Needed'
+          : planningState === APPLICATION_PLANNING_STATES.completed
+            ? 'Completed'
+            : 'Upcoming'
+    : searchText.includes('submitted')
+      ? 'Submitted'
+      : searchText.includes('waiting')
+        ? 'Waiting'
+        : 'Upcoming'
+  const dueLabel = planningState === APPLICATION_PLANNING_STATES.waiting || planningState === APPLICATION_PLANNING_STATES.completed
+    ? ''
+    : formatRelativeDue(suggestion.dueDate, suggestion.source)
   const waitingText = searchText.includes('email') ? 'waiting on email' : searchText.includes('waiting') ? 'waiting on reply' : ''
-  const submittedText = stateTag === 'Submitted' ? 'Submitted' : ''
+  const submittedText = ['Submitted', 'Waiting'].includes(stateTag) ? stateTag : ''
   const nativeCleanupHint = getSubtitleSafeAiText(getAiEnhancementText(suggestion, 'nativeCleanupHint'))
   const nativeTimingHint = getSubtitleSafeAiText(getAiEnhancementText(suggestion, 'nativeTimingHint'))
+  const fallbackNextStep = isApplication && planningState === APPLICATION_PLANNING_STATES.waiting
+    ? 'Wait for a response unless a follow-up date is set.'
+    : stateTag === 'Waiting'
+      ? 'Follow up only when the waiting window has passed.'
+      : base.nextStep
   const nativeNextAction = getNativeNextActionText(
     suggestion,
-    stateTag === 'Waiting' ? 'Follow up only when the waiting window has passed.' : base.nextStep,
+    fallbackNextStep,
   )
 
   return {
@@ -2766,13 +2896,19 @@ function getAdminTemplate(suggestion, base) {
     title: cleanDisplayTitle(suggestion),
     subtitle: joinDisplayParts([
       submittedText || dueLabel,
-      nativeCleanupHint || nativeTimingHint || waitingText || (stateTag === 'Submitted' && searchText.includes('overdue') ? 'deadline passed' : ''),
+      nativeCleanupHint || nativeTimingHint || waitingText,
     ]) || dueLabel,
     status: stateTag === 'Waiting' ? 'Waiting on a response before this can move forward.' : base.status,
     lastStep: getEvidenceValue(suggestion, 'Status') || base.lastStep || 'No recent update',
     nextStep: nativeNextAction,
-    whyShown: stateTag === 'Waiting' ? 'Waiting admin item is being tracked.' : base.whyShown,
-    section: stateTag === 'Upcoming' ? 'Active' : 'Needs Review',
+    whyShown: stateTag === 'Waiting' ? 'Waiting item is tracked as context.' : base.whyShown,
+    section: stateTag === 'Completed'
+      ? 'Hidden'
+      : stateTag === 'Waiting'
+        ? 'Context'
+        : ['Interview Prep', 'Decision Needed', 'Upcoming'].includes(stateTag)
+          ? 'Active'
+          : 'Needs Review',
   }
 }
 
@@ -3202,7 +3338,32 @@ function routeNotificationCard(suggestion, template = getNotificationTemplate(su
       demoted = fallbackSection === 'Active'
     }
   } else if (categoryTag === 'Admin' || categoryTag === 'Application') {
-    if (statusTag === 'Waiting') {
+    if (categoryTag === 'Application') {
+      const planningState = getApplicationPlanningStateForSuggestion(suggestion)
+
+      if (planningState === APPLICATION_PLANNING_STATES.completed || statusTag === 'Completed') {
+        section = 'Hidden'
+        rank = 900
+        role = 'hidden'
+      } else if (planningState === APPLICATION_PLANNING_STATES.waiting || statusTag === 'Waiting') {
+        section = 'Context'
+        rank = 75
+        role = 'context'
+      } else if (
+        planningState === APPLICATION_PLANNING_STATES.interviewPrep ||
+        planningState === APPLICATION_PLANNING_STATES.decisionNeeded ||
+        ['Overdue', 'Today', 'Tomorrow', 'Interview Prep', 'Decision Needed'].includes(statusTag) ||
+        (daysUntilDue !== null && daysUntilDue <= 1)
+      ) {
+        section = 'Active'
+        rank = 70
+        role = 'action'
+      } else {
+        section = 'Context'
+        rank = 75
+        role = 'context'
+      }
+    } else if (statusTag === 'Waiting') {
       section = 'Needs Review'
       rank = 40
       role = 'review'
@@ -5552,6 +5713,9 @@ function getApplicationStageModel(suggestion) {
 }
 
 function getVisualDetailChips(suggestion) {
+  const todoistDurationDisplay = isTodoistSuggestion(suggestion)
+    ? getTodoistDurationDisplay(suggestion)
+    : ''
   const labels = ['Due', 'Date', 'Deadline', 'Course', 'Location', 'Priority', 'Estimate', 'Weekly minimum', 'Project']
   const chips = labels
     .map((label) => {
@@ -5560,12 +5724,19 @@ function getVisualDetailChips(suggestion) {
       return displayValue ? { label, value: displayValue } : null
     })
     .filter(Boolean)
+    .filter((chip) => !(
+      todoistDurationDisplay &&
+        chip.label === 'Estimate' &&
+        /\b\d{1,3}\s*min\b/i.test(chip.value)
+    ))
 
   if (suggestion.dueDate && !chips.some((chip) => ['Due', 'Date', 'Deadline'].includes(chip.label))) {
     chips.unshift({ label: 'Due', value: formatDueDate(suggestion.dueDate) || cleanDisplayText(suggestion.dueDate) })
   }
 
-  if (suggestion.estimatedTime && !chips.some((chip) => chip.value === suggestion.estimatedTime)) {
+  if (todoistDurationDisplay && !chips.some((chip) => chip.value === todoistDurationDisplay)) {
+    chips.push({ label: 'Duration', value: todoistDurationDisplay })
+  } else if (suggestion.estimatedTime && !chips.some((chip) => chip.value === suggestion.estimatedTime)) {
     chips.push({ label: 'Estimate', value: cleanDisplayText(suggestion.estimatedTime) })
   }
 
@@ -6738,7 +6909,10 @@ function SuggestionCard({
   const rawExpandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
   const nativeExpandedSections = applyNativeEnhancementsToExpandedSections(suggestion, rawExpandedSections)
   const expandedSections = template ? getPolishedExpandedSections(suggestion, nativeExpandedSections) : nativeExpandedSections
-  const polishPanel = template ? <CardPolishPanel suggestion={suggestion} template={template} /> : null
+  const explicitKind = getExplicitCardKind(suggestion)
+  const polishPanel = template || explicitKind === 'today_schedule'
+    ? <CardPolishPanel suggestion={suggestion} template={template ?? {}} />
+    : null
 
   const handleDismiss = () => {
     onDismiss()
@@ -7220,7 +7394,7 @@ export default function SuggestionFeed({
   const refreshDisabled = isRefreshing
   const weekAheadDisabled = isRefreshing || isWeekAheadRefreshing || typeof onWeekAhead !== 'function'
   const undoDisabled = !canUndo
-  const aiRefreshDisabled = isAiRefreshing || !canRefreshAi || typeof onAiRefresh !== 'function'
+  const aiRefreshDisabled = !canRefreshAi || typeof onAiRefresh !== 'function'
   const refreshLabel = isRefreshing
     ? 'Refreshing source suggestions'
     : 'Refresh source suggestions'

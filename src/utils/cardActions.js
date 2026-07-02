@@ -1,3 +1,8 @@
+import {
+  APPLICATION_PLANNING_STATES,
+  getApplicationPlanningState,
+} from './applicationPlanning.js'
+
 const STORAGE_KEY = 'signal-card-actions-v1'
 const CARD_ACTION_STATE_VERSION = 1
 const HANDLED_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
@@ -538,6 +543,13 @@ export function canStartFocusFromCard(card) {
     .toLowerCase()
   const isWaiting = /\b(waiting|blocked|on hold|waiting on)\b/i.test(searchText)
   const isSubmitted = /\b(submitted|reviewing|withdrawn|declined)\b/i.test(searchText)
+  const applicationPlanningState = cardType === 'application'
+    ? String(
+        card?.sourcePayload?.applicationPlanningState ??
+          card?.sourcePayload?.normalizedPlanningState ??
+          getApplicationPlanningState(card?.sourcePayload?.rawStatus ?? card?.sourcePayload?.status ?? searchText),
+      )
+    : ''
   const isSelectedProject = Boolean(
     card?.sourcePayload?.todayFocus ||
       card?.sourcePayload?.selectedToday ||
@@ -593,6 +605,16 @@ export function canStartFocusFromCard(card) {
   }
 
   if (cardType === 'admin' || cardType === 'application') {
+    if (
+      cardType === 'application' &&
+      [
+        APPLICATION_PLANNING_STATES.waiting,
+        APPLICATION_PLANNING_STATES.completed,
+      ].includes(applicationPlanningState)
+    ) {
+      return false
+    }
+
     return !isWaiting && !isSubmitted && daysUntilDue !== null && daysUntilDue <= 1
   }
 

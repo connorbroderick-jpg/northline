@@ -1,6 +1,15 @@
 import {
   buildScheduleContext,
 } from '../../server/scheduleEngine.js'
+import {
+  APPLICATION_PLANNING_STATES,
+  getApplicationPlanningLabel,
+  getApplicationPlanningState,
+} from './applicationPlanning.js'
+import {
+  APP_LOCAL_TIMEZONE,
+  getDateKey as getSharedLocalDateKey,
+} from './dashboardStorage.js'
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000
 const SOON_DAYS = 3
@@ -8,7 +17,6 @@ const STALE_TASK_DAYS = 7
 const SOURCE_STALE_AFTER_MS = 6 * 60 * 60 * 1000
 const NEXT_ACTION_FALLBACK = 'Clarify next action'
 const LAST_WORK_FALLBACK = 'No recent update'
-const APP_LOCAL_TIMEZONE = 'America/New_York'
 const MEAL_WINDOW_RELEVANCE_GRACE_MS = 15 * 60 * 1000
 
 const SOURCE_URL_DENYLIST_HOSTS = new Set([
@@ -20,6 +28,13 @@ const SOURCE_URL_DENYLIST_HOSTS = new Set([
 
 const SOURCE_URL_SECRET_PATTERN =
   /(?:access_token|api[_-]?key|client_secret|refresh_token|id_token|authorization)=/i
+const TODOIST_DURATION_LABEL_RANGES = Object.freeze({
+  'very quick': 'under 15 min',
+  quick: '15-30 min',
+  moderate: '30-60 min',
+  long: '1-3 hr',
+  'very long': 'over 3 hr',
+})
 
 const CARD_TEMPLATE_DEFINITIONS = {
   today_schedule: {
@@ -244,15 +259,7 @@ function getLocalDateKey(value, timeZone = APP_LOCAL_TIMEZONE) {
     return ''
   }
 
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date)
-  const partValue = (type) => parts.find((part) => part.type === type)?.value ?? ''
-
-  return [partValue('year'), partValue('month'), partValue('day')].filter(Boolean).join('-')
+  return getSharedLocalDateKey(date, timeZone)
 }
 
 function formatDate(value) {
@@ -1114,23 +1121,15 @@ function formatWeeklyMinimumReason(value) {
 }
 
 function isActiveApplicationStatus(status) {
-  const normalizedStatus = String(status ?? '').trim().toLowerCase()
+  return getApplicationPlanningState(status) === APPLICATION_PLANNING_STATES.activeDeadline
+}
 
-  if (!normalizedStatus) {
-    return false
-  }
-
+function isSchedulableApplicationPlanningState(state) {
   return [
-    'active',
-    'in progress',
-    'working',
-    'drafting',
-    'follow up',
-    'follow-up',
-    'interview',
-    'waiting',
-    'pending',
-  ].some((activeStatus) => normalizedStatus.includes(activeStatus))
+    APPLICATION_PLANNING_STATES.activeDeadline,
+    APPLICATION_PLANNING_STATES.interviewPrep,
+    APPLICATION_PLANNING_STATES.decisionNeeded,
+  ].includes(state)
 }
 
 function getPriorityValue(row) {
@@ -2123,6 +2122,31 @@ function normalizeTodoistLabels(task) {
     : []
 }
 
+function getTodoistDurationLabel(task) {
+  return normalizeTodoistLabels(task).find((label) =>
+    Boolean(TODOIST_DURATION_LABEL_RANGES[label.toLowerCase()]),
+  ) ?? ''
+}
+
+function getTodoistDurationDisplay(label) {
+  const normalizedLabel = cleanText(label)
+  const range = TODOIST_DURATION_LABEL_RANGES[normalizedLabel.toLowerCase()]
+
+  return normalizedLabel && range ? `${normalizedLabel} \u00b7 ${range}` : ''
+}
+
+function getTodoistNextMove(task, durationDisplay = '') {
+  if (task.isStale) {
+    return 'Clarify, defer, or close the task.'
+  }
+
+  if (durationDisplay) {
+    return `${durationDisplay}; use the scheduled block or open Todoist for the next concrete step.`
+  }
+
+  return 'Open Todoist and clear the next concrete step.'
+}
+
 function isWaitingTodoistTask(task) {
   const waitingLabels = ['waiting', 'wait', 'blocked', 'on hold']
 
@@ -2320,6 +2344,8 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
 
   const signalCards = candidates.map((task) => {
     const titlePrefix = task.dueDate ? getTodoistDateTitlePrefix(task) : 'Stale Task'
+    const todoistDurationLabel = getTodoistDurationLabel(task)
+    const todoistDurationDisplay = getTodoistDurationDisplay(todoistDurationLabel)
     const taskFragments = [
       task.isOverdue || task.isDueSoon ? getTodoistDateSignal(task) : '',
       task.isWaiting ? 'waiting' : '',
@@ -2333,6 +2359,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
       isUsefulTodoistProjectName(task.projectName) ? { label: 'Project', value: task.projectName } : null,
       task.dueDate ? { label: getTodoistDateDetailLabel(task), value: formatDate(task.dueDate) } : null,
       { label: 'Priority', value: task.priority ?? 'unknown' },
+      todoistDurationDisplay ? { label: 'Duration', value: todoistDurationDisplay } : null,
       typeof task.ageDays === 'number' ? { label: 'Age', value: `${task.ageDays} days` } : null,
     ].filter(Boolean)
 
@@ -2359,9 +2386,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
         {
           title: 'Next move',
           items: [
-            task.isStale
-              ? 'Clarify, defer, or close the task.'
-              : NEXT_ACTION_FALLBACK,
+            getTodoistNextMove(task, todoistDurationDisplay),
           ],
         },
         { title: 'Source', items: ['Todoist read-only task sync'] },
@@ -2369,7 +2394,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
       actionLabel: 'Review in Todoist',
       source: 'Todoist',
       sourceStatus,
-      estimatedTime: task.isStale ? '8 min' : '10 min',
+      estimatedTime: todoistDurationDisplay || (task.isStale ? '8 min' : '10 min'),
       dueDate: task.dueDate,
       createdAt,
       sourceUrl: task.url ?? null,
@@ -2389,6 +2414,9 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
       sourcePayload: {
         taskId: task.id,
         url: task.url ?? null,
+        labels: normalizeTodoistLabels(task),
+        todoistDurationLabel,
+        todoistDurationRange: TODOIST_DURATION_LABEL_RANGES[todoistDurationLabel.toLowerCase()] ?? '',
         todoistCategory: inferTodoistCategory(task),
         projectName: task.projectName ?? null,
         inboxProjectHidden: Boolean(task.projectName && !isUsefulTodoistProjectName(task.projectName)),
@@ -3141,6 +3169,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       const daysUntilDeadline = getDaysUntil(deadline, now)
       const priority = getPriorityValue(application)
       const hasNextAction = !isUnusableActionText(application.nextAction)
+      const applicationPlanningState = getApplicationPlanningState(application.status)
       const isActive = isActiveApplicationStatus(application.status)
 
       return {
@@ -3150,14 +3179,29 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         priority,
         hasNextAction,
         isActive,
+        applicationPlanningState,
+        planningStateLabel: getApplicationPlanningLabel(application.status),
         displayNextAction: getNextActionText(application.nextAction),
       }
     })
     .filter(
-      (application) =>
-        application.isActive ||
-        application.hasNextAction ||
-        (application.daysUntilDeadline !== null && application.daysUntilDeadline <= 14),
+      (application) => {
+        if (application.applicationPlanningState === APPLICATION_PLANNING_STATES.completed) {
+          return false
+        }
+
+        if (application.applicationPlanningState === APPLICATION_PLANNING_STATES.waiting) {
+          return application.hasNextAction || application.priority >= 3
+        }
+
+        if (application.applicationPlanningState === APPLICATION_PLANNING_STATES.activeDeadline) {
+          return application.hasNextAction ||
+            (application.deadlineObject && application.daysUntilDeadline !== null && application.daysUntilDeadline <= 14)
+        }
+
+        return application.hasNextAction ||
+          (application.deadlineObject && application.daysUntilDeadline !== null && application.daysUntilDeadline <= 14)
+      },
     )
     .sort((left, right) => {
       if ((left.daysUntilDeadline ?? 99) !== (right.daysUntilDeadline ?? 99)) {
@@ -3173,45 +3217,81 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
 
   if (applicationRisk) {
     const name = [applicationRisk.company, applicationRisk.position].filter(Boolean).join(' - ')
+    const planningState = applicationRisk.applicationPlanningState
+    const isWaitingPlanningState = planningState === APPLICATION_PLANNING_STATES.waiting
+    const isInterviewPrep = planningState === APPLICATION_PLANNING_STATES.interviewPrep
+    const isDecisionNeeded = planningState === APPLICATION_PLANNING_STATES.decisionNeeded
+    const canUseDeadline = isSchedulableApplicationPlanningState(planningState)
     const isUpcomingDeadline =
-      applicationRisk.daysUntilDeadline !== null && applicationRisk.daysUntilDeadline <= 14
-    const applicationStatusText = String(applicationRisk.status ?? '').toLowerCase()
-    const applicationIsWaiting = /submitted|reviewing|interviewing/.test(applicationStatusText)
+      canUseDeadline &&
+        applicationRisk.deadlineObject &&
+        applicationRisk.daysUntilDeadline !== null &&
+        applicationRisk.daysUntilDeadline <= 14
     const reasonParts = [
       isUpcomingDeadline ? `an upcoming deadline (${formatDaysPhrase(applicationRisk.daysUntilDeadline)})` : '',
       applicationRisk.hasNextAction ? 'a next action' : '',
+      isWaitingPlanningState ? 'waiting status' : '',
       applicationRisk.isActive ? `active status ${applicationRisk.status}` : '',
+      isInterviewPrep ? 'interview-prep status' : '',
+      isDecisionNeeded ? 'offer decision status' : '',
     ].filter(Boolean)
     const inclusionReason = `Included because this application has ${reasonParts.join(' and ') || 'an active status and needs follow-up'}.`
     const evidenceFields = [
       applicationRisk.company ? { label: 'Company', value: applicationRisk.company } : null,
       applicationRisk.position ? { label: 'Position', value: applicationRisk.position } : null,
       applicationRisk.type ? { label: 'Type', value: applicationRisk.type } : null,
-      applicationRisk.deadlineObject ? { label: 'Deadline', value: formatDate(applicationRisk.deadlineObject) } : null,
+      applicationRisk.deadlineObject && canUseDeadline ? { label: 'Deadline', value: formatDate(applicationRisk.deadlineObject) } : null,
       applicationRisk.status ? { label: 'Status', value: applicationRisk.status } : null,
+      { label: 'Planning state', value: planningState },
       { label: 'Next action', value: applicationRisk.displayNextAction },
     ].filter(Boolean)
+    const displayStatusLabel = isInterviewPrep
+      ? 'Interview prep'
+      : isDecisionNeeded
+        ? 'Decision needed'
+        : formatStatusLabel(applicationRisk.status, 'Unknown')
+    const applicationTone = isInterviewPrep
+      ? 'Interview prep'
+      : isDecisionNeeded
+        ? 'Offer decision'
+        : isWaitingPlanningState
+          ? 'Application waiting'
+          : 'Application follow-up'
+    const actionLabel = isInterviewPrep
+      ? 'Prep for interview'
+      : isDecisionNeeded
+        ? 'Review offer'
+        : isWaitingPlanningState
+          ? 'Track waiting status'
+          : 'Review application'
 
     cards.push(
       buildCard({
         id: `sheets-application-${applicationRisk.id}`,
         cardType: 'application',
         category: 'Application',
-        tone: 'Application follow-up',
-        urgency: 2,
+        tone: applicationTone,
+        urgency: isUpcomingDeadline || isInterviewPrep || isDecisionNeeded ? 2 : 1,
         title: name,
         summary: joinFragments([
-          formatStatusLabel(applicationRisk.status, 'Unknown'),
-          applicationIsWaiting
+          displayStatusLabel,
+          isWaitingPlanningState
             ? 'waiting on response'
             : '',
-          applicationRisk.deadlineObject && !applicationIsWaiting
+          applicationRisk.deadlineObject && canUseDeadline
             ? formatDueFragment(applicationRisk.daysUntilDeadline, applicationRisk.deadlineObject)
             : '',
         ]) || 'Application needs follow-up',
         detailSections: [
-          { title: 'Status', items: [formatStatusLabel(applicationRisk.status, 'Unknown')] },
-          { title: 'Next move', items: [applicationRisk.displayNextAction || NEXT_ACTION_FALLBACK] },
+          { title: 'Status', items: [displayStatusLabel] },
+          {
+            title: 'Next move',
+            items: [
+              isWaitingPlanningState
+                ? 'Wait for a response unless a follow-up date is set.'
+                : applicationRisk.displayNextAction || NEXT_ACTION_FALLBACK,
+            ],
+          },
           {
             title: 'Details',
             items: [
@@ -3219,17 +3299,18 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
               applicationRisk.position ? `Position: ${applicationRisk.position}` : '',
               applicationRisk.type ? `Type: ${applicationRisk.type}` : '',
               applicationRisk.location ? `Location: ${applicationRisk.location}` : '',
-              applicationRisk.deadlineObject ? `Deadline: ${formatDate(applicationRisk.deadlineObject)}` : '',
+              applicationRisk.deadlineObject && canUseDeadline ? `Deadline: ${formatDate(applicationRisk.deadlineObject)}` : '',
+              `Planning state: ${planningState}`,
               applicationRisk.notes ? `Notes: ${cleanText(applicationRisk.notes, 120)}` : '',
             ],
           },
           { title: 'Source', items: ['Google Sheets Applications tab'] },
         ],
-        actionLabel: 'Review application',
+        actionLabel,
         source: 'Google Sheets',
         sourceStatus,
         estimatedTime: '10 min',
-        dueDate: applicationRisk.deadlineObject?.toISOString() ?? null,
+        dueDate: canUseDeadline ? applicationRisk.deadlineObject?.toISOString() ?? null : null,
         createdAt,
         inclusionReason,
         evidenceFields,
@@ -3240,6 +3321,17 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
           evidenceFields,
           options: metadataOptions,
         }, now),
+        sourcePayload: {
+          applicationPlanningState: planningState,
+          normalizedPlanningState: planningState,
+          rawStatus: applicationRisk.status ?? null,
+          status: applicationRisk.status ?? null,
+          company: applicationRisk.company ?? '',
+          position: applicationRisk.position ?? '',
+          deadline: canUseDeadline ? applicationRisk.deadlineObject?.toISOString() ?? null : null,
+          daysUntilDeadline: canUseDeadline ? applicationRisk.daysUntilDeadline : null,
+          nextAction: applicationRisk.displayNextAction,
+        },
       }),
     )
   }
@@ -3298,6 +3390,10 @@ function getCalendarEventDisplayTimeText(event) {
     return ''
   }
 
+  if (event.isAllDay) {
+    return ''
+  }
+
   if (event.usedFallbackEnd) {
     return event.startLocal || ''
   }
@@ -3340,7 +3436,7 @@ function getLookaheadTemplateDays(scheduleContext) {
   const todayDay = {
     date: today.date,
     label: 'Today',
-    calendarEvents: (today.fixedEvents ?? []).filter((event) => !event.isAllDay),
+    calendarEvents: today.fixedEvents ?? [],
     assignmentsDue: (today.deadlines ?? []).filter((item) => item.type === 'assignment'),
     exams: today.exams ?? [],
     adminDeadlines: (today.deadlines ?? []).filter((item) => item.type === 'admin'),
@@ -3671,6 +3767,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
   const todaySchedule = scheduleContext.today
   const lookahead = scheduleContext.lookahead
   const timedEventsToday = todaySchedule.fixedEvents.filter((event) => !event.isAllDay)
+  const allDayEventsToday = todaySchedule.fixedEvents.filter((event) => event.isAllDay)
   const eventLines = timedEventsToday
     .slice(0, 6)
     .map((event) =>
@@ -3789,6 +3886,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
         scheduleContext,
         todayScheduleSummary: {
           eventCount: timedEventsToday.length,
+          allDayEventCount: allDayEventsToday.length,
           usableBlockCount: todaySchedule.openBlocks.length,
           workloadLevel: todaySchedule.workloadLevel,
           hiddenPassedMealWindowsCount,

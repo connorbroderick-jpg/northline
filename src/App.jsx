@@ -130,11 +130,16 @@ import {
   updateAiPreferenceFlag,
 } from './utils/aiPreferences.js'
 import {
+  APPLICATION_PLANNING_STATES,
+  getApplicationPlanningState,
+} from './utils/applicationPlanning.js'
+import {
   AI_AUTO_REFRESH_COOLDOWN_MS,
   attachAIInsightsToCards,
   buildAIInsightCardsFromOutput,
   buildAIInsightInput,
   buildAIOutputDiagnostic,
+  getTodayScheduleContractDiagnostic,
   collectVolatileFieldPaths,
   createContentHash,
   createSemanticHash,
@@ -149,13 +154,56 @@ const DAY_IN_MS = 24 * 60 * 60 * 1000
 const SOURCE_AUTO_REFRESH_INTERVAL_MS = 10 * 60 * 1000
 const SOURCE_REFRESH_DEBOUNCE_MS = 30 * 1000
 const AI_AUTO_REFRESH_COOLDOWN_MINUTES = Math.round(AI_AUTO_REFRESH_COOLDOWN_MS / 60000)
-const AI_AUTO_REFRESH_ENABLED = false
-/** @typedef {'automatic_watcher' | 'integration_refresh' | 'manual_ai_button'} AiRefreshTrigger */
+/** @typedef {'first_daily_all_refresh' | 'automatic_source_refresh' | 'manual_source_refresh' | 'manual_ai_button'} AiRefreshTrigger */
 const AI_REFRESH_TRIGGER_SOURCES = Object.freeze({
-  automaticWatcher: 'automatic_watcher',
-  integrationRefresh: 'integration_refresh',
+  firstDailyAllRefresh: 'first_daily_all_refresh',
+  automaticSourceRefresh: 'automatic_source_refresh',
+  manualSourceRefresh: 'manual_source_refresh',
   manualAiButton: 'manual_ai_button',
 })
+const AI_PLANNING_HASH_INCLUDED_FIELDS_SUMMARY = Object.freeze([
+  'local date',
+  'stable card ids',
+  'card type',
+  'title',
+  'source type',
+  'due date / deadline date',
+  'practical due date',
+  'status',
+  'priority',
+  'Todoist priority P1/P2/P3/P4',
+  'Todoist duration label',
+  'estimated minutes/hours',
+  'overdue day bucket',
+  'days-until-due bucket',
+  'application planning state',
+  'topic mastery level',
+  'topic review date',
+  'exam date',
+  'calendar event title',
+  'calendar event start/end',
+  'all-day event expanded local dates',
+  'usable block start/end',
+  'WHOOP planning state bucket',
+  'weather impact bucket',
+])
+const AI_PLANNING_HASH_EXCLUDED_VOLATILE_FIELDS_SUMMARY = Object.freeze([
+  'updated just now / updated X min ago / refreshed X min ago',
+  'generatedAt / updatedAt / lastFetchedAt / lastRenderedAt',
+  'AI output text / AI card text / AI merge metadata',
+  'display-only countdown text',
+  'current minute/second',
+  'source API request timestamps',
+  'UI expansion/collapse state',
+  'background/wallpaper',
+  'relative labels that change every minute',
+  'rendered DOM text',
+  'cache metadata',
+])
+const AI_REFRESH_ATTEMPT_LOG_LIMIT = 80
+const AI_REFRESH_HEALTH_HISTORY_LIMIT = 100
+const AI_REFRESH_HEALTH_INTERVAL_MS = 5000
+const MANUAL_AI_READINESS_WAIT_TIMEOUT_MS = 15000
 const DEFAULT_FOCUS_GOAL_MINUTES = 240
 const DEFAULT_PROMPT_TEXT = 'Ask Northline what to do next...'
 const WORDMARK_SRC = '/brand/northline-wordmark.svg'
@@ -188,6 +236,7 @@ const requiredBriefingCardOrder = [
   'dinner',
 ]
 const AI_INLINE_FIXTURE_STORAGE_KEY = 'northline-ai-inline-fixture'
+const NORTHLINE_TAB_ID_STORAGE_KEY = 'northline-tab-id-v1'
 
 function normalizeCardKindForAiInline(value) {
   return String(value ?? '')
@@ -1003,7 +1052,7 @@ function getDiagnosticLookAheadDays(card = {}) {
   return [
     todayDay,
     ...(Array.isArray(scheduleContext.lookahead?.days) ? scheduleContext.lookahead.days : []),
-  ].filter(Boolean).slice(0, 8)
+  ].filter(Boolean).slice(0, 11)
 }
 
 function getUsableBlocksForDiagnostic(card = {}) {
@@ -1093,6 +1142,104 @@ function getLookAheadRowsForDiagnostic(card = {}) {
       day.note ? `Note: ${day.note}` : '',
     ].filter(Boolean))
     .filter(Boolean)
+}
+
+function normalizeDiagnosticKey(value) {
+  return compactDiagnosticText(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function getDiagnosticCardType(card = {}) {
+  return String(card.cardType ?? card.type ?? card.category ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+
+function getDiagnosticCardText(card = {}) {
+  return [
+    card.title,
+    card.summary,
+    card.short,
+    card.detail,
+    card.decisionLabel,
+    card.category,
+    card.source,
+    card.sourcePayload?.applicationPlanningState,
+    card.sourcePayload?.normalizedPlanningState,
+    ...(Array.isArray(card.detailSections)
+      ? card.detailSections.flatMap((section) => [
+          section.title,
+          ...(Array.isArray(section.items) ? section.items : []),
+        ])
+      : []),
+  ].filter(Boolean).join(' ')
+}
+
+function getDiagnosticScheduleMinutes(row) {
+  const start = parseDiagnosticClockMinutes(row?.start, getDiagnosticMeridiem(row?.start) || getDiagnosticMeridiem(row?.end))
+  const end = parseDiagnosticClockMinutes(row?.end, getDiagnosticMeridiem(row?.end))
+
+  return start !== null && end !== null && end > start ? end - start : 0
+}
+
+function getDiagnosticScheduleRowsMatchingCard(rows = [], card = {}) {
+  const keys = [
+    card.title,
+    card.sourcePayload?.project,
+    card.sourcePayload?.topic,
+    card.sourcePayload?.assignment,
+  ].map(normalizeDiagnosticKey).filter((key) => key.length >= 3)
+
+  return rows.filter((row) => {
+    const rowKey = normalizeDiagnosticKey(row?.title)
+    return rowKey && keys.some((key) =>
+      rowKey.includes(key) ||
+        key.includes(rowKey) ||
+        (/\b(python|numpy)\b/.test(key) && /\b(python|numpy)\b/.test(rowKey)),
+    )
+  })
+}
+
+function getDiagnosticClaimedMinutes(text) {
+  const match = String(text ?? '').match(/\b(\d{2,3})\s*(?:min|mins|minute|minutes)\b/i)
+  return match ? Number(match[1]) : null
+}
+
+function getAllDayEventsFromScheduleContext(scheduleContext = {}) {
+  const eventsByKey = new Map()
+  const pushEvent = (event, renderedDate = '') => {
+    if (!event?.isAllDay) {
+      return
+    }
+
+    const key = String(event.id ?? `${event.title}-${event.start}`)
+    const existing = eventsByKey.get(key) ?? {
+      ...event,
+      renderedDatesFromContext: [],
+    }
+
+    if (renderedDate && !existing.renderedDatesFromContext.includes(renderedDate)) {
+      existing.renderedDatesFromContext.push(renderedDate)
+    }
+
+    eventsByKey.set(key, existing)
+  }
+
+  for (const event of scheduleContext.today?.fixedEvents ?? []) {
+    pushEvent(event, scheduleContext.today?.date ?? '')
+  }
+
+  for (const day of scheduleContext.lookahead?.days ?? []) {
+    for (const event of day.calendarEvents ?? []) {
+      pushEvent(event, day.date)
+    }
+  }
+
+  return [...eventsByKey.values()]
 }
 
 function getGenericScheduleLabelsInText(values = []) {
@@ -2017,20 +2164,316 @@ function sanitizeDiagnosticMessage(value, fallbackMessage = '') {
     .slice(0, 220)
 }
 
+function getStoredValue(storage, key) {
+  try {
+    return storage?.getItem(key) ?? null
+  } catch {
+    return null
+  }
+}
+
+function getStorageRefreshKeys(storage, excludedKeys = []) {
+  const excluded = new Set(excludedKeys)
+  const values = {}
+
+  try {
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index)
+
+      if (
+        !key ||
+        excluded.has(key) ||
+        !/(ai|openai|refresh|cooldown|northline)/i.test(key)
+      ) {
+        continue
+      }
+
+      values[key] = sanitizeDiagnosticMessage(storage.getItem(key), '').slice(0, 300) || null
+    }
+  } catch {
+    return values
+  }
+
+  return values
+}
+
+function getNorthlineTabId() {
+  if (typeof window === 'undefined') {
+    return 'server'
+  }
+
+  const existingTabId = getStoredValue(window.sessionStorage, NORTHLINE_TAB_ID_STORAGE_KEY)
+
+  if (existingTabId) {
+    return existingTabId
+  }
+
+  const nextTabId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+  try {
+    window.sessionStorage.setItem(NORTHLINE_TAB_ID_STORAGE_KEY, nextTabId)
+  } catch {
+    // Keep the generated id in memory if sessionStorage is unavailable.
+  }
+
+  return nextTabId
+}
+
+function getManualAiBlockedReasons(readiness = {}) {
+  const reasons = []
+
+  if (readiness.aiInFlight) {
+    reasons.push('AI refresh is already in flight.')
+  }
+
+  if (!readiness.openAiConfigured) {
+    reasons.push('OpenAI is not configured in the local backend.')
+  }
+
+  if (!readiness.deterministicCardsReady) {
+    reasons.push('Deterministic cards are not ready for AI input.')
+  }
+
+  if (readiness.sourceRefreshInFlight) {
+    reasons.push('Source refresh is currently in flight; manual AI will queue until it settles.')
+  }
+
+  if (readiness.cardRebuildInFlight) {
+    reasons.push('Card rebuild is currently in flight; manual AI will queue until rebuilt cards are ready.')
+  }
+
+  if (readiness.sourceRefreshWaitTimedOut) {
+    reasons.push('Queued manual AI timed out waiting for source refresh to finish.')
+  }
+
+  if (readiness.cardRebuildWaitTimedOut) {
+    reasons.push('Queued manual AI timed out waiting for card rebuild to finish.')
+  }
+
+  return reasons
+}
+
+function getAiRefreshHealthHistoryEntry(snapshot) {
+  return {
+    capturedAt: snapshot.capturedAt,
+    canManualAiRefreshRunNow: snapshot.canManualAiRefreshRunNow,
+    manualAiBlockedReasons: snapshot.manualAiBlockedReasons,
+    aiInFlight: snapshot.runtimeLocks.aiInFlight,
+    sourceRefreshInFlight: snapshot.runtimeLocks.sourceRefreshInFlight,
+    cardRebuildInFlight: snapshot.runtimeLocks.cardRebuildInFlight,
+    cooldownActive: snapshot.timersAndCooldowns.cooldownActive,
+    openAiConfigured: snapshot.readiness.openAiConfigured,
+    deterministicCardsReady: snapshot.readiness.deterministicCardsReady,
+    aiContextReady: snapshot.readiness.aiContextReady,
+    lastAiFailureReason: snapshot.lastStates.lastAiFailureReason,
+    lastAutomaticRefreshAt: snapshot.lastStates.lastAutomaticRefreshAt,
+  }
+}
+
+function copyDiagnosticToClipboard(value) {
+  const text = JSON.stringify(value ?? null, null, 2)
+  const fallbackCopy = () => {
+    if (typeof document === 'undefined') {
+      return false
+    }
+
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', 'true')
+    textarea.style.position = 'fixed'
+    textarea.style.left = '-9999px'
+    textarea.style.top = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+
+    try {
+      return document.execCommand('copy')
+    } catch {
+      return false
+    } finally {
+      textarea.remove()
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => {
+      fallbackCopy()
+    })
+  }
+
+  fallbackCopy()
+
+  return Promise.resolve()
+}
+
+function AiRefreshHealthPanel({
+  health,
+  history,
+  onCopyHealth,
+  onCopyHistory,
+  onForceManualRefresh,
+}) {
+  if (!import.meta.env?.DEV || !health) {
+    return null
+  }
+
+  const blockedReasons = health.manualAiBlockedReasons.length
+    ? health.manualAiBlockedReasons.join(' | ')
+    : 'none'
+  const dateTarget = health.dateTargetDiagnostic ?? {}
+  const dateTargetToday = dateTarget.todaySchedule ?? {}
+  const dateTargetCache = dateTarget.cacheUse ?? {}
+
+  return (
+    <details
+      className="fixed bottom-3 right-3 z-50 max-h-[72vh] w-[min(420px,calc(100vw-24px))] overflow-hidden rounded-lg border border-white/12 bg-[rgba(7,12,22,0.92)] text-[11px] text-[color:var(--text-primary)] shadow-[0_18px_58px_rgba(0,0,0,0.34)] backdrop-blur-xl"
+      open
+    >
+      <summary className="cursor-pointer border-b border-white/10 px-3 py-2 font-semibold">
+        AI Refresh Health
+      </summary>
+      <div className="signal-scrollbar max-h-[calc(72vh-38px)] overflow-y-auto px-3 py-2">
+        <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1">
+          <dt>Manual AI available</dt>
+          <dd>{health.canManualAiRefreshRunNow ? 'yes' : 'no'}</dd>
+          <dt>App local date</dt>
+          <dd>{dateTarget.localDate || health.localDate}</dd>
+          <dt>AI cache local date</dt>
+          <dd>{dateTarget.dateKeys?.aiCacheLocalDate || 'none'}</dd>
+          <dt>Today Schedule card</dt>
+          <dd className="max-w-[220px] text-right">{dateTargetToday.currentCardId || 'none'}</dd>
+          <dt>AI output targets</dt>
+          <dd className="max-w-[220px] text-right">
+            {dateTargetToday.aiOutputTargetIds?.length ? dateTargetToday.aiOutputTargetIds.join(', ') : 'none'}
+          </dd>
+          <dt>Stale target IDs</dt>
+          <dd className="max-w-[220px] text-right">
+            {dateTargetToday.staleTargetIds?.length ? dateTargetToday.staleTargetIds.join(', ') : 'none'}
+          </dd>
+          <dt>Manual used cache</dt>
+          <dd>{dateTargetCache.manualRefreshUsedCache ? 'yes' : 'no'}</dd>
+          <dt>Blocked reasons</dt>
+          <dd className="max-w-[220px] text-right">{blockedReasons}</dd>
+          <dt>AI in flight</dt>
+          <dd>{health.runtimeLocks.aiInFlight ? 'yes' : 'no'}</dd>
+          <dt>Source refresh in flight</dt>
+          <dd>{health.runtimeLocks.sourceRefreshInFlight ? 'yes' : 'no'}</dd>
+          <dt>Card rebuild in flight</dt>
+          <dd>{health.runtimeLocks.cardRebuildInFlight ? 'yes' : 'no'}</dd>
+          <dt>Cooldown/debounce active</dt>
+          <dd>{health.timersAndCooldowns.cooldownActive || health.timersAndCooldowns.debounceActive ? 'yes' : 'no'}</dd>
+          <dt>OpenAI configured</dt>
+          <dd>{health.readiness.openAiConfigured ? 'yes' : 'no'}</dd>
+          <dt>Cards ready</dt>
+          <dd>{health.readiness.deterministicCardsReady ? 'yes' : 'no'}</dd>
+          <dt>AI context ready</dt>
+          <dd>{health.readiness.aiContextReady ? 'yes' : 'no'}</dd>
+          <dt>Last AI failure</dt>
+          <dd className="max-w-[220px] text-right">{health.lastStates.lastAiFailureReason || 'none'}</dd>
+          <dt>Last automatic refresh</dt>
+          <dd>{health.lastStates.lastAutomaticRefreshAt || 'none'}</dd>
+          <dt>Last successful AI refresh</dt>
+          <dd>{health.lastStates.lastAiSuccessAt || 'none'}</dd>
+        </dl>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="rounded-md border border-white/12 bg-white/8 px-2 py-1 text-[11px] hover:bg-white/14"
+            onClick={onCopyHealth}
+          >
+            Copy AI Refresh Health
+          </button>
+          <button
+            type="button"
+            className="rounded-md border border-white/12 bg-white/8 px-2 py-1 text-[11px] hover:bg-white/14"
+            onClick={onCopyHistory}
+          >
+            Copy AI Refresh History
+          </button>
+          <button
+            type="button"
+            className="rounded-md border border-white/12 bg-white/8 px-2 py-1 text-[11px] hover:bg-white/14"
+            onClick={onForceManualRefresh}
+          >
+            Force Manual AI Refresh
+          </button>
+        </div>
+        <p className="mt-2 text-[10px] text-[color:var(--text-soft)]">
+          Captured {health.capturedAt}. History entries: {history.length}.
+        </p>
+      </div>
+    </details>
+  )
+}
+
 function normalizeAiRefreshTrigger(value, manual = false) {
+  if (value === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh) {
+    return AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh
+  }
+
+  if (value === AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh) {
+    return AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh
+  }
+
+  if (value === AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh) {
+    return AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh
+  }
+
   if (value === AI_REFRESH_TRIGGER_SOURCES.manualAiButton) {
     return AI_REFRESH_TRIGGER_SOURCES.manualAiButton
   }
 
-  if (value === AI_REFRESH_TRIGGER_SOURCES.integrationRefresh) {
-    return AI_REFRESH_TRIGGER_SOURCES.integrationRefresh
+  if (value === 'integration_refresh') {
+    return AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh
+  }
+
+  if (value === 'automatic_watcher') {
+    return AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh
   }
 
   if (manual) {
     return AI_REFRESH_TRIGGER_SOURCES.manualAiButton
   }
 
-  return AI_REFRESH_TRIGGER_SOURCES.automaticWatcher
+  return AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh
+}
+
+function getAiRefreshDecision({ triggerSource, semanticHashChanged = false } = {}) {
+  if (triggerSource === AI_REFRESH_TRIGGER_SOURCES.manualAiButton) {
+    return {
+      trigger: AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+      shouldRunAi: true,
+      reason: 'manual_ai_forced',
+      bypassedHash: true,
+      bypassedCooldown: true,
+      hashChecked: false,
+      cooldownChecked: false,
+    }
+  }
+
+  if (triggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh) {
+    return {
+      trigger: AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+      shouldRunAi: true,
+      reason: 'first_daily_refresh',
+      bypassedHash: true,
+      bypassedCooldown: true,
+      hashChecked: false,
+      cooldownChecked: false,
+    }
+  }
+
+  return {
+    trigger: triggerSource === AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh
+      ? AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh
+      : AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh,
+    shouldRunAi: Boolean(semanticHashChanged),
+    reason: semanticHashChanged ? 'planning_hash_changed' : 'planning_hash_unchanged',
+    bypassedHash: false,
+    bypassedCooldown: false,
+    hashChecked: true,
+    cooldownChecked: false,
+  }
 }
 
 function createInitialSheetsRefreshDiagnostic() {
@@ -2240,6 +2683,298 @@ function createInitialAiManualRefreshDiagnostic() {
   }
 }
 
+function createInitialAiRefreshRulesDiagnostic(localDate = formatLocalDateKey()) {
+  return {
+    localDate,
+    trigger: null,
+    allRefreshClicked: false,
+    manualAiClicked: false,
+    automaticSourceRefreshRan: false,
+    lastDailyAllRefreshAiRunLocalDate: null,
+    firstDailyAllRefreshAiAlreadySucceeded: false,
+    sourceRefresh: {
+      ran: false,
+      succeeded: null,
+      completedAt: null,
+      cardsRebuiltAfterSourceRefresh: false,
+    },
+    planningHash: {
+      previous: null,
+      current: null,
+      changed: false,
+      checked: false,
+      bypassed: false,
+      changedFields: [],
+      includedFieldsSummary: [...AI_PLANNING_HASH_INCLUDED_FIELDS_SUMMARY],
+      excludedVolatileFieldsSummary: [...AI_PLANNING_HASH_EXCLUDED_VOLATILE_FIELDS_SUMMARY],
+    },
+    decision: {
+      shouldRunAi: false,
+      reason: null,
+      bypassedHash: false,
+      bypassedCooldown: false,
+      hashChecked: false,
+      cooldownChecked: false,
+    },
+    aiRun: {
+      endpointCalled: false,
+      modelCalled: false,
+      endpointStatus: null,
+      parsePassed: null,
+      validationPassed: null,
+      mergeCompleted: false,
+      renderedOutputCount: 0,
+      successfulRefreshTimeUpdated: false,
+      failureReason: null,
+    },
+  }
+}
+
+function mergeAiRefreshRulesDiagnostic(currentDiagnostic, patch = {}) {
+  const current = currentDiagnostic ?? createInitialAiRefreshRulesDiagnostic()
+  const next = {
+    ...current,
+    ...patch,
+    sourceRefresh: {
+      ...current.sourceRefresh,
+      ...(patch.sourceRefresh ?? {}),
+    },
+    planningHash: {
+      ...current.planningHash,
+      ...(patch.planningHash ?? {}),
+      includedFieldsSummary: [...AI_PLANNING_HASH_INCLUDED_FIELDS_SUMMARY],
+      excludedVolatileFieldsSummary: [...AI_PLANNING_HASH_EXCLUDED_VOLATILE_FIELDS_SUMMARY],
+    },
+    decision: {
+      ...current.decision,
+      ...(patch.decision ?? {}),
+    },
+    aiRun: {
+      ...current.aiRun,
+      ...(patch.aiRun ?? {}),
+    },
+  }
+
+  return next
+}
+
+function cloneDiagnosticValue(value) {
+  if (value === undefined) {
+    return null
+  }
+
+  try {
+    return JSON.parse(JSON.stringify(value))
+  } catch {
+    return String(value ?? '')
+  }
+}
+
+function compactPlanningDiffValue(value) {
+  const cloned = cloneDiagnosticValue(value)
+
+  if (Array.isArray(cloned)) {
+    return cloned.slice(0, 8)
+  }
+
+  if (cloned && typeof cloned === 'object') {
+    return Object.fromEntries(Object.entries(cloned).slice(0, 12))
+  }
+
+  return cloned
+}
+
+function getPlanningHashChangedFieldReason(path = '') {
+  if (path === 'localDate') return 'local date affects daily planning.'
+  if (path.startsWith('cards')) return 'source-backed card planning facts are included in the planning hash.'
+  if (path.startsWith('todaySchedule')) return 'today schedule, calendar events, and usable blocks are included in the planning hash.'
+  if (path.startsWith('lookAhead')) return 'future events, deadlines, and day plans are included in the planning hash.'
+  if (path.startsWith('focusBlocks')) return 'usable block start/end planning facts are included in the planning hash.'
+  if (path.startsWith('whoopPlanningStateBucket')) return 'WHOOP planning state bucket is included in the planning hash.'
+  if (path.startsWith('weatherImpactBuckets')) return 'weather impact bucket is included in the planning hash.'
+  if (path.startsWith('examTopicReadiness')) return 'topic mastery, review date, and exam date are included in the planning hash.'
+  return 'durable planning fact included in the simplified planning hash.'
+}
+
+function collectPlanningHashChangedFields(previousValue, currentValue, path = '', changedFields = []) {
+  if (changedFields.length >= 40) {
+    return changedFields
+  }
+
+  if (stableStringify(previousValue ?? null) === stableStringify(currentValue ?? null)) {
+    return changedFields
+  }
+
+  const previousIsObject = previousValue && typeof previousValue === 'object'
+  const currentIsObject = currentValue && typeof currentValue === 'object'
+  const previousIsArray = Array.isArray(previousValue)
+  const currentIsArray = Array.isArray(currentValue)
+
+  if (
+    previousIsObject &&
+    currentIsObject &&
+    previousIsArray === currentIsArray &&
+    path.split('.').length < 5
+  ) {
+    const keys = previousIsArray || currentIsArray
+      ? [...Array(Math.max(previousValue?.length ?? 0, currentValue?.length ?? 0)).keys()]
+      : [...new Set([...Object.keys(previousValue ?? {}), ...Object.keys(currentValue ?? {})])].sort()
+
+    for (const key of keys) {
+      const nextPath = previousIsArray || currentIsArray
+        ? `${path || 'value'}[${key}]`
+        : path
+          ? `${path}.${key}`
+          : String(key)
+      collectPlanningHashChangedFields(previousValue?.[key], currentValue?.[key], nextPath, changedFields)
+
+      if (changedFields.length >= 40) {
+        break
+      }
+    }
+
+    return changedFields
+  }
+
+  changedFields.push({
+    field: path || 'planningHashInput',
+    before: compactPlanningDiffValue(previousValue),
+    after: compactPlanningDiffValue(currentValue),
+    reasonIncluded: getPlanningHashChangedFieldReason(path),
+  })
+
+  return changedFields
+}
+
+function getPlanningHashChangedFields(previousSummary = {}, currentSummary = {}, {
+  previousHash = null,
+  currentHash = null,
+} = {}) {
+  const changedFields = collectPlanningHashChangedFields(previousSummary ?? {}, currentSummary ?? {})
+
+  if (!changedFields.length && previousHash !== currentHash) {
+    return [{
+      field: 'planningHash',
+      before: previousHash,
+      after: currentHash,
+      reasonIncluded: 'The simplified planning hash changed, but the prior structured summary was unavailable.',
+    }]
+  }
+
+  return changedFields.slice(0, 40)
+}
+
+function publishNorthlineRefreshDiagnosticsNow(rulesDiagnostic, attemptLog = []) {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  window.__NORTHLINE_AI_REFRESH_RULES_DIAGNOSTIC__ = rulesDiagnostic
+
+  if (import.meta.env?.DEV) {
+    window.__NORTHLINE_AI_REFRESH_ATTEMPT_LOG__ = cloneDiagnosticValue(attemptLog)
+  }
+}
+
+function createAiRefreshAttemptId(trigger = 'ai_refresh') {
+  return `${trigger}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function normalizeAttemptDecision(decision = {}) {
+  return {
+    shouldRunAi: Boolean(decision.shouldRunAi),
+    reason: String(decision.reason ?? ''),
+    bypassedHash: Boolean(decision.bypassedHash),
+    bypassedCooldown: Boolean(decision.bypassedCooldown),
+    hashChecked: Boolean(decision.hashChecked),
+    cooldownChecked: Boolean(decision.cooldownChecked),
+  }
+}
+
+function normalizeAttemptGates(gates = {}) {
+  return {
+    aiInFlight: Boolean(gates.aiInFlight),
+    sourceRefreshInFlight: Boolean(gates.sourceRefreshInFlight),
+    cardRebuildInFlight: Boolean(gates.cardRebuildInFlight),
+    cooldownActive: Boolean(gates.cooldownActive),
+    alreadyRefreshedToday: Boolean(gates.alreadyRefreshedToday),
+    hashChanged: typeof gates.hashChanged === 'boolean' ? gates.hashChanged : null,
+    openAiConfigured: Boolean(gates.openAiConfigured),
+  }
+}
+
+function normalizeAttemptPlanningHash(planningHash = {}) {
+  return {
+    previous: planningHash.previous ?? null,
+    current: planningHash.current ?? null,
+    changedFields: Array.isArray(planningHash.changedFields)
+      ? planningHash.changedFields.map(cloneDiagnosticValue)
+      : [],
+  }
+}
+
+function createAiRefreshAttemptLogEntry({
+  attemptId = '',
+  startedAt = '',
+  trigger = AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh,
+  phase = 'clicked',
+  decision = {},
+  gates = {},
+  planningHash = {},
+} = {}) {
+  return {
+    attemptId: attemptId || createAiRefreshAttemptId(trigger),
+    startedAt: startedAt || new Date().toISOString(),
+    finishedAt: null,
+    trigger,
+    phase,
+    decision: normalizeAttemptDecision(decision),
+    gates: normalizeAttemptGates(gates),
+    planningHash: normalizeAttemptPlanningHash(planningHash),
+    network: {
+      endpointCalled: false,
+      endpointStatus: null,
+    },
+    result: {
+      parsePassed: null,
+      validationPassed: null,
+      mergeCompleted: false,
+      renderedOutputCount: 0,
+      successfulRefreshTimeUpdated: false,
+    },
+    failureReason: null,
+  }
+}
+
+function mergeAiRefreshAttemptLogEntry(currentEntry, patch = {}) {
+  const current = currentEntry ?? createAiRefreshAttemptLogEntry(patch)
+
+  return {
+    ...current,
+    ...patch,
+    decision: {
+      ...current.decision,
+      ...(patch.decision ? normalizeAttemptDecision({ ...current.decision, ...patch.decision }) : {}),
+    },
+    gates: {
+      ...current.gates,
+      ...(patch.gates ? normalizeAttemptGates({ ...current.gates, ...patch.gates }) : {}),
+    },
+    planningHash: {
+      ...current.planningHash,
+      ...(patch.planningHash ? normalizeAttemptPlanningHash({ ...current.planningHash, ...patch.planningHash }) : {}),
+    },
+    network: {
+      ...current.network,
+      ...(patch.network ?? {}),
+    },
+    result: {
+      ...current.result,
+      ...(patch.result ?? {}),
+    },
+  }
+}
+
 function normalizeAiResponseDiagnostic(value, overrides = {}) {
   const diagnostic = value && typeof value === 'object' && !Array.isArray(value)
     ? value
@@ -2271,6 +3006,144 @@ function normalizeAiResponseDiagnostic(value, overrides = {}) {
       : null,
     outputStoredAsValid: Boolean(nextDiagnostic.outputStoredAsValid),
     previousValidOutputKept: Boolean(nextDiagnostic.previousValidOutputKept),
+  }
+}
+
+function createInitialAiOutputContractDiagnostic() {
+  return {
+    attemptId: null,
+    trigger: null,
+    timing: {
+      attemptStartedAt: null,
+      endpointRequestedAt: null,
+      endpointCompletedAt: null,
+      modelCallStartedAt: null,
+      modelCallCompletedAt: null,
+      validationStartedAt: null,
+      validationCompletedAt: null,
+      attemptFinishedAt: null,
+      totalDurationMs: null,
+    },
+    endpoint: {
+      called: false,
+      status: null,
+      failureReason: null,
+    },
+    model: {
+      called: false,
+      failureReason: null,
+    },
+    rawOutput: {
+      received: false,
+      topLevelKeys: [],
+      redactedPreview: null,
+    },
+    todayScheduleContract: {
+      requiredCardId: null,
+      currentCardId: null,
+      acceptedShapesFound: [],
+      missingAcceptedShape: true,
+      validationLookedForFields: [],
+    },
+    validation: {
+      passed: false,
+      failureReasons: [],
+      duplicateFailureReasons: [],
+    },
+    mergeRender: {
+      mergeAttempted: false,
+      mergeCompleted: false,
+      renderedOutputCount: 0,
+      todayScheduleRendered: false,
+    },
+  }
+}
+
+function mergeAiOutputContractDiagnostic(currentDiagnostic, patch = {}) {
+  const current = currentDiagnostic ?? createInitialAiOutputContractDiagnostic()
+  const next = {
+    ...current,
+    ...patch,
+    timing: {
+      ...current.timing,
+      ...(patch.timing ?? {}),
+    },
+    endpoint: {
+      ...current.endpoint,
+      ...(patch.endpoint ?? {}),
+    },
+    model: {
+      ...current.model,
+      ...(patch.model ?? {}),
+    },
+    rawOutput: {
+      ...current.rawOutput,
+      ...(patch.rawOutput ?? {}),
+    },
+    todayScheduleContract: {
+      ...current.todayScheduleContract,
+      ...(patch.todayScheduleContract ?? {}),
+    },
+    validation: {
+      ...current.validation,
+      ...(patch.validation ?? {}),
+    },
+    mergeRender: {
+      ...current.mergeRender,
+      ...(patch.mergeRender ?? {}),
+    },
+  }
+  const startedAt = next.timing.attemptStartedAt ? new Date(next.timing.attemptStartedAt).getTime() : null
+  const finishedAt = next.timing.attemptFinishedAt ? new Date(next.timing.attemptFinishedAt).getTime() : null
+
+  return {
+    ...next,
+    timing: {
+      ...next.timing,
+      totalDurationMs: Number.isFinite(startedAt) && Number.isFinite(finishedAt)
+        ? Math.max(0, finishedAt - startedAt)
+        : next.timing.totalDurationMs,
+    },
+  }
+}
+
+function getDuplicateDiagnosticReasons(reasons = []) {
+  const seen = new Set()
+  const duplicates = new Set()
+
+  for (const reason of reasons.map((entry) => String(entry ?? '').trim()).filter(Boolean)) {
+    if (seen.has(reason)) {
+      duplicates.add(reason)
+    }
+    seen.add(reason)
+  }
+
+  return [...duplicates]
+}
+
+function getUniqueDiagnosticReasons(reasons = []) {
+  return [...new Set(reasons.map((entry) => String(entry ?? '').trim()).filter(Boolean))]
+}
+
+function getRedactedOutputPreview(output) {
+  if (!output || typeof output !== 'object') {
+    return null
+  }
+
+  try {
+    return JSON.stringify(output, (key, value) => {
+      if (typeof value === 'string') {
+        return value.length > 80 ? `${value.slice(0, 77)}...` : value
+      }
+
+      if (Array.isArray(value)) {
+        return value.slice(0, 2)
+      }
+
+      return value
+    }).slice(0, 600)
+  } catch {
+    return null
   }
 }
 
@@ -2428,7 +3301,7 @@ function getRefreshTraceBase({
     aiRefreshReason: '',
     triggerSource: manualRefresh
       ? AI_REFRESH_TRIGGER_SOURCES.manualAiButton
-      : AI_REFRESH_TRIGGER_SOURCES.automaticWatcher,
+      : AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh,
     lastAiRefreshAt,
     minutesSinceLastAiRefresh,
     cooldownBlocked: false,
@@ -2453,48 +3326,369 @@ function getRefreshTraceBase({
   }
 }
 
-function getCardSummarySignature(card = {}) {
-  const cardType = String(card.type ?? '').toLowerCase()
-  const includeDueDate = cardType !== 'data_issue'
+function normalizePlanningText(value, maxLength = 120) {
+  return String(value ?? '')
+    .replace(/\b(?:updated|refreshed)\s+(?:just now|\d+\s+\w+\s+ago|at\s+\d{1,2}:\d{2}\s*(?:am|pm)?)\b/gi, '')
+    .replace(/\b\d+\s*(?:sec|secs|second|seconds|min|mins|minute|minutes)\s+(?:left|ago|usable)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength)
+}
 
-  return [
-    card.id,
-    card.type,
-    card.section,
-    card.title,
-    card.status,
-    includeDueDate ? card.dueDate : '',
-    includeDueDate ? card.practicalDueDate : '',
-    card.priority,
-    card.daysOverdue,
-    card.daysSinceDate,
-    card.waitingAgeDays,
-  ].filter((value) => value !== undefined && value !== null && value !== '').join('|')
+function normalizePlanningDate(value) {
+  const text = String(value ?? '').trim()
+
+  if (!text) {
+    return null
+  }
+
+  const dateKeyMatch = text.match(/^(\d{4}-\d{2}-\d{2})/)
+
+  if (dateKeyMatch) {
+    return dateKeyMatch[1]
+  }
+
+  const date = new Date(text)
+
+  if (Number.isNaN(date.getTime())) {
+    return null
+  }
+
+  return getDateKey(date)
+}
+
+function parseLocalDateKey(value) {
+  const dateKey = normalizePlanningDate(value)
+  const match = dateKey?.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+
+  if (!match) {
+    return null
+  }
+
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function getDateOffsetFromLocalDate(dateValue, localDate) {
+  const target = parseLocalDateKey(dateValue)
+  const local = parseLocalDateKey(localDate)
+
+  if (!target || !local) {
+    return null
+  }
+
+  return Math.round((target.getTime() - local.getTime()) / DAY_IN_MS)
+}
+
+function getOverdueDaysBucketFromOffset(offset) {
+  if (!Number.isFinite(offset) || offset >= 0) {
+    return 'not_overdue'
+  }
+
+  const overdueDays = Math.abs(offset)
+
+  if (overdueDays === 1) {
+    return 'overdue_1'
+  }
+
+  if (overdueDays <= 3) {
+    return 'overdue_2_3'
+  }
+
+  if (overdueDays <= 7) {
+    return 'overdue_4_7'
+  }
+
+  return 'overdue_8_plus'
+}
+
+function getDaysUntilDueBucketFromOffset(offset) {
+  if (!Number.isFinite(offset)) {
+    return 'none'
+  }
+
+  if (offset <= 0) {
+    return 'today'
+  }
+
+  if (offset === 1) {
+    return 'tomorrow'
+  }
+
+  if (offset <= 3) {
+    return '2_3_days'
+  }
+
+  if (offset <= 7) {
+    return '4_7_days'
+  }
+
+  if (offset <= 14) {
+    return '8_14_days'
+  }
+
+  return 'later'
+}
+
+function parseEstimateMinutes(value) {
+  if (Number.isFinite(Number(value))) {
+    return Math.max(0, Math.round(Number(value)))
+  }
+
+  const text = String(value ?? '').toLowerCase()
+  const hourMatch = text.match(/\b(\d+(?:\.\d+)?)\s*h(?:our|ours|r)?s?\b/)
+  const minuteMatch = text.match(/\b(\d+)\s*m(?:in|ins|inute|inutes)?s?\b/)
+  const hours = hourMatch ? Number(hourMatch[1]) * 60 : 0
+  const minutes = minuteMatch ? Number(minuteMatch[1]) : 0
+  const total = hours + minutes
+
+  return total > 0 ? Math.round(total) : null
+}
+
+function normalizeTodoistPriority(value, fallback = '') {
+  const text = String(value ?? fallback ?? '').trim().toUpperCase()
+  const directMatch = text.match(/\bP([1-4])\b/)
+
+  if (directMatch) {
+    return `P${directMatch[1]}`
+  }
+
+  const numeric = Number(text)
+
+  if (Number.isFinite(numeric) && numeric >= 1 && numeric <= 4) {
+    return `P${Math.round(numeric)}`
+  }
+
+  return ''
+}
+
+function getDuePlanningFacts(item = {}, localDate = '') {
+  const dueDate = normalizePlanningDate(
+    item.dueDate ??
+      item.deadlineDate ??
+      item.deadline ??
+      item.examDate ??
+      item.date,
+  )
+  const practicalDueDate = normalizePlanningDate(item.practicalDueDate)
+  const offset = getDateOffsetFromLocalDate(dueDate, localDate)
+
+  return {
+    dueDate,
+    deadlineDate: dueDate,
+    practicalDueDate,
+    deadlineTime: normalizePlanningText(item.exactDueDateTime ?? item.deadlineTime ?? '', 24) || null,
+    overdueDaysBucket: getOverdueDaysBucketFromOffset(offset),
+    daysUntilDueBucket: getDaysUntilDueBucketFromOffset(offset),
+  }
+}
+
+function summarizePlanningCardForHash(card = {}, localDate = '') {
+  const dueFacts = getDuePlanningFacts(card, localDate)
+  const estimateMinutes = parseEstimateMinutes(
+    card.estimateMinutes ??
+      card.estimatedMinutes ??
+      card.estimatedTime ??
+      card.estimate,
+  )
+
+  return {
+    id: String(card.id ?? '').trim(),
+    type: normalizePlanningText(card.type ?? card.cardType ?? '', 40),
+    title: normalizePlanningText(card.title, 100),
+    sourceType: normalizePlanningText(
+      card.sourceType ??
+        card.sourceFreshness?.sourceType ??
+        card.source ??
+        '',
+      40,
+    ),
+    ...dueFacts,
+    status: normalizePlanningText(card.status ?? card.state ?? '', 100),
+    priority: normalizePlanningText(card.priority, 40),
+    todoistPriority: normalizeTodoistPriority(
+      card.todoistPriority ??
+        card.todoistPriorityLabel ??
+        card.todoistPriorityName,
+      card.priority,
+    ),
+    todoistDurationLabel: normalizePlanningText(card.todoistDurationLabel ?? card.durationLabel ?? '', 50),
+    estimateMinutes,
+    estimatedHours: estimateMinutes === null ? null : Math.round((estimateMinutes / 60) * 10) / 10,
+    applicationPlanningState: normalizePlanningText(card.applicationPlanningState, 50),
+    topicMasteryLevel: normalizePlanningText(card.topicMasteryLevel ?? card.level ?? card.masteryLevel, 50),
+    topicReviewDate: normalizePlanningDate(card.topicReviewDate ?? card.reviewDate ?? card.studyBy),
+    examDate: normalizePlanningDate(card.examDate),
+  }
+}
+
+function summarizeCalendarEventForHash(event = {}) {
+  return {
+    title: normalizePlanningText(event.title, 100),
+    start: normalizePlanningText(event.start ?? event.startLocal ?? '', 32),
+    end: normalizePlanningText(event.end ?? event.endLocal ?? '', 32),
+  }
+}
+
+function summarizeAllDayEventForHash(event = {}) {
+  return {
+    title: normalizePlanningText(event.title, 100),
+    localStartDate: normalizePlanningDate(event.localStartDate),
+    localEndDateExclusive: normalizePlanningDate(event.localEndDateExclusive),
+    expandedDates: (Array.isArray(event.expandedDates) ? event.expandedDates : [])
+      .map(normalizePlanningDate)
+      .filter(Boolean),
+  }
+}
+
+function summarizeUsableBlockForHash(block = {}) {
+  const range = String(block.localRange ?? '')
+  const rangeMatch = range.match(/(.+?)\s*[-\u2012-\u2015]\s*(.+)$/)
+
+  return {
+    id: String(block.id ?? block.parentBlockId ?? '').trim(),
+    start: normalizePlanningText(block.start ?? block.startLocal ?? rangeMatch?.[1] ?? '', 32),
+    end: normalizePlanningText(block.end ?? block.endLocal ?? rangeMatch?.[2] ?? '', 32),
+    status: normalizePlanningText(block.status, 50),
+  }
+}
+
+function summarizeTodayScheduleForHash(todaySchedule, localDate) {
+  if (!todaySchedule) {
+    return null
+  }
+
+  return {
+    ...summarizePlanningCardForHash(todaySchedule, localDate),
+    workloadLevel: normalizePlanningText(todaySchedule.workloadLevel, 40),
+    calendarEvents: (Array.isArray(todaySchedule.events) ? todaySchedule.events : [])
+      .map(summarizeCalendarEventForHash)
+      .filter((event) => event.title || event.start || event.end),
+    allDayEvents: (Array.isArray(todaySchedule.allDayEvents) ? todaySchedule.allDayEvents : [])
+      .map(summarizeAllDayEventForHash)
+      .filter((event) => event.title || event.expandedDates.length),
+    usableBlocks: (Array.isArray(todaySchedule.workBlocks) ? todaySchedule.workBlocks : [])
+      .map(summarizeUsableBlockForHash)
+      .filter((block) => block.id || block.start || block.end),
+    rankedSchedulingItems: (Array.isArray(todaySchedule.rankedSchedulingItems) ? todaySchedule.rankedSchedulingItems : [])
+      .map((item) => summarizePlanningCardForHash(item, localDate))
+      .filter((item) => item.id || item.title),
+  }
+}
+
+function summarizeLookAheadForHash(lookAhead, localDate) {
+  if (!lookAhead) {
+    return null
+  }
+
+  return {
+    ...summarizePlanningCardForHash(lookAhead, localDate),
+    days: (Array.isArray(lookAhead.days) ? lookAhead.days : []).map((day) => ({
+      date: normalizePlanningDate(day.date),
+      workload: normalizePlanningText(day.workload, 40),
+      events: Number.isFinite(Number(day.events)) ? Number(day.events) : 0,
+      allDayEvents: Number.isFinite(Number(day.allDayEvents)) ? Number(day.allDayEvents) : 0,
+      assignments: Number.isFinite(Number(day.assignments)) ? Number(day.assignments) : 0,
+      exams: Number.isFinite(Number(day.exams)) ? Number(day.exams) : 0,
+      admin: Number.isFinite(Number(day.admin)) ? Number(day.admin) : 0,
+      items: (Array.isArray(day.items) ? day.items : []).map((item) => normalizePlanningText(item, 90)).filter(Boolean),
+    })),
+    brownEvents: (Array.isArray(lookAhead.brownEvents) ? lookAhead.brownEvents : [])
+      .map((event) => summarizePlanningCardForHash(event, localDate))
+      .filter((event) => event.id || event.title),
+  }
+}
+
+function getWhoopPlanningStateBucket(healthContext = {}) {
+  if (!healthContext || typeof healthContext !== 'object') {
+    return 'unavailable'
+  }
+
+  const status = normalizePlanningText(healthContext.status, 30) || 'unavailable'
+  const workout = healthContext.workoutToday ? 'workout_logged' : 'no_workout_logged'
+  const recovery = normalizePlanningText(healthContext.recoveryBand, 40)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'recovery_unknown'
+  const strain = normalizePlanningText(healthContext.strainBand, 40)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'strain_unknown'
+
+  return [status, workout, recovery, strain].join(':')
+}
+
+function getWeatherImpactBucket(value) {
+  const text = String(value ?? '').toLowerCase()
+
+  if (/\b(storm|thunder|severe|lightning|flood)\b/.test(text)) {
+    return 'severe_weather'
+  }
+
+  if (/\b(snow|ice|sleet|freezing)\b/.test(text)) {
+    return 'snow_ice'
+  }
+
+  if (/\b(rain likely|heavy rain|downpour)\b/.test(text)) {
+    return 'rain_likely'
+  }
+
+  if (/\b(rain|shower|drizzle|precip)\b/.test(text)) {
+    return 'rain_possible'
+  }
+
+  if (/\b(wind|gust)\b/.test(text)) {
+    return 'wind'
+  }
+
+  if (/\b(heat|hot|cold|freeze|temperature)\b/.test(text)) {
+    return 'temperature'
+  }
+
+  return text ? 'minor_weather' : 'none'
 }
 
 function summarizeAIInsightInputForRefresh(input = {}) {
-  const activeCards = Array.isArray(input.activeCards) ? input.activeCards : []
-  const needsReviewCards = Array.isArray(input.needsReviewCards) ? input.needsReviewCards : []
-  const focusBlocks = Array.isArray(input.focusBlocks) ? input.focusBlocks : []
-  const overdueItems = Array.isArray(input.overdueItems) ? input.overdueItems : []
-  const todaySchedule = input.todaySchedule ?? null
-  const lookAhead = input.lookAhead ?? null
+  const localDate = input.localDate ?? ''
+  const cards = [
+    ...(Array.isArray(input.activeCards) ? input.activeCards : []),
+    ...(Array.isArray(input.needsReviewCards) ? input.needsReviewCards : []),
+    ...(Array.isArray(input.overdueItems) ? input.overdueItems : []),
+    ...(Array.isArray(input.passedButIncompleteExams) ? input.passedButIncompleteExams : []),
+    ...(Array.isArray(input.staleWaitingItems) ? input.staleWaitingItems : []),
+  ]
+    .map((card) => summarizePlanningCardForHash(card, localDate))
+    .filter((card) => card.id || card.title)
+    .sort((left, right) => `${left.id}:${left.title}`.localeCompare(`${right.id}:${right.title}`))
+  const todaySchedule = summarizeTodayScheduleForHash(input.todaySchedule, localDate)
+  const lookAhead = summarizeLookAheadForHash(input.lookAhead, localDate)
+  const focusBlocks = (Array.isArray(input.focusBlocks) ? input.focusBlocks : [])
+    .map(summarizeUsableBlockForHash)
+    .filter((block) => block.id || block.start || block.end)
+  const examTopicReadiness = (Array.isArray(input.examTopicReadiness) ? input.examTopicReadiness : [])
+    .map((topic) => ({
+      examCardId: String(topic.examCardId ?? '').trim(),
+      examTitle: normalizePlanningText(topic.examTitle, 100),
+      topic: normalizePlanningText(topic.topic, 100),
+      topicMasteryLevel: normalizePlanningText(topic.level ?? topic.status, 50),
+      topicReviewDate: normalizePlanningDate(topic.studyBy ?? topic.reviewDate),
+      examDate: normalizePlanningDate(topic.examDate),
+    }))
+    .filter((topic) => topic.examCardId || topic.topic)
+  const weatherImpactBuckets = [...new Set(
+    (Array.isArray(input.weatherImpacts) ? input.weatherImpacts : []).map(getWeatherImpactBucket),
+  )].sort()
 
   return {
-    localDate: input.localDate ?? '',
-    localTimePeriod: input.localTimePeriod ?? '',
-    activeCardSignatures: activeCards.map(getCardSummarySignature).sort(),
-    needsReviewCardSignatures: needsReviewCards.map(getCardSummarySignature).sort(),
-    todayScheduleSignature: todaySchedule ? stableStringify(stripVolatileFields(todaySchedule)) : '',
-    lookAheadSignature: lookAhead ? stableStringify(stripVolatileFields(lookAhead)) : '',
-    focusBlockSignatures: focusBlocks.map((block) => stableStringify(stripVolatileFields(block))).sort(),
-    overdueItemSignatures: overdueItems.map(getCardSummarySignature).sort(),
-    passedButIncompleteExamSignatures: (input.passedButIncompleteExams ?? []).map(getCardSummarySignature).sort(),
-    staleWaitingItemSignatures: (input.staleWaitingItems ?? []).map(getCardSummarySignature).sort(),
-    sourceFreshnessSignature: stableStringify(input.sourceFreshness ?? {}),
-    healthContextSignature: stableStringify(stripVolatileFields(input.healthContext ?? {})),
-    weatherImpactSignatures: (input.weatherImpacts ?? []).map((impact) => stableStringify(stripVolatileFields(impact))).sort(),
-    examTopicReadinessSignatures: (input.examTopicReadiness ?? []).map((topic) => stableStringify(stripVolatileFields(topic))).sort(),
+    localDate,
+    cards,
+    todaySchedule,
+    lookAhead,
+    focusBlocks,
+    whoopPlanningStateBucket: getWhoopPlanningStateBucket(input.healthContext),
+    weatherImpactBuckets,
+    examTopicReadiness,
   }
 }
 
@@ -2508,19 +3702,16 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
       currentSummary.localDate &&
       previousSummary.localDate !== currentSummary.localDate,
   )
-  const activeCardsChanged = arrayChanged(previousSummary.activeCardSignatures, currentSummary.activeCardSignatures)
-  const needsReviewCardsChanged = arrayChanged(previousSummary.needsReviewCardSignatures, currentSummary.needsReviewCardSignatures)
-  const todayScheduleChanged = (previousSummary.todayScheduleSignature ?? '') !== (currentSummary.todayScheduleSignature ?? '')
-  const lookAheadChanged = (previousSummary.lookAheadSignature ?? '') !== (currentSummary.lookAheadSignature ?? '')
-  const focusBlocksChanged = arrayChanged(previousSummary.focusBlockSignatures, currentSummary.focusBlockSignatures)
-  const overdueItemsChanged = arrayChanged(previousSummary.overdueItemSignatures, currentSummary.overdueItemSignatures)
-  const examContextChanged =
-    arrayChanged(previousSummary.passedButIncompleteExamSignatures, currentSummary.passedButIncompleteExamSignatures) ||
-    arrayChanged(previousSummary.examTopicReadinessSignatures, currentSummary.examTopicReadinessSignatures)
-  const waitingItemsChanged = arrayChanged(previousSummary.staleWaitingItemSignatures, currentSummary.staleWaitingItemSignatures)
-  const sourceFreshnessChanged = (previousSummary.sourceFreshnessSignature ?? '') !== (currentSummary.sourceFreshnessSignature ?? '')
-  const healthContextChanged = (previousSummary.healthContextSignature ?? '') !== (currentSummary.healthContextSignature ?? '')
-  const weatherImpactsChanged = arrayChanged(previousSummary.weatherImpactSignatures, currentSummary.weatherImpactSignatures)
+  const activeCardsChanged = arrayChanged(previousSummary.cards, currentSummary.cards)
+  const needsReviewCardsChanged = activeCardsChanged
+  const todayScheduleChanged = stableStringify(previousSummary.todaySchedule ?? null) !== stableStringify(currentSummary.todaySchedule ?? null)
+  const lookAheadChanged = stableStringify(previousSummary.lookAhead ?? null) !== stableStringify(currentSummary.lookAhead ?? null)
+  const focusBlocksChanged = arrayChanged(previousSummary.focusBlocks, currentSummary.focusBlocks)
+  const overdueItemsChanged = activeCardsChanged
+  const examContextChanged = arrayChanged(previousSummary.examTopicReadiness, currentSummary.examTopicReadiness)
+  const waitingItemsChanged = activeCardsChanged
+  const healthContextChanged = (previousSummary.whoopPlanningStateBucket ?? '') !== (currentSummary.whoopPlanningStateBucket ?? '')
+  const weatherImpactsChanged = arrayChanged(previousSummary.weatherImpactBuckets, currentSummary.weatherImpactBuckets)
   const changedLabels = [
     localDateChanged ? 'local date' : '',
     activeCardsChanged ? 'active cards' : '',
@@ -2531,7 +3722,6 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     overdueItemsChanged ? 'overdue/due items' : '',
     examContextChanged ? 'exam readiness/status' : '',
     waitingItemsChanged ? 'stale waiting items' : '',
-    sourceFreshnessChanged ? 'source freshness' : '',
     healthContextChanged ? 'WHOOP planning context' : '',
     weatherImpactsChanged ? 'weather impacts' : '',
   ].filter(Boolean)
@@ -2546,7 +3736,6 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     overdueItemsChanged,
     examContextChanged,
     waitingItemsChanged,
-    sourceFreshnessChanged,
     healthContextChanged,
     weatherImpactsChanged,
     hasMajorSemanticChange: changedLabels.length > 0,
@@ -3980,6 +5169,10 @@ function App() {
   }))
   const [sheetsRefreshDiagnostic, setSheetsRefreshDiagnostic] = useState(createInitialSheetsRefreshDiagnostic)
   const [integrationRefreshCheckToken, setIntegrationRefreshCheckToken] = useState(0)
+  const [aiRefreshRulesDiagnosticVersion, setAiRefreshRulesDiagnosticVersion] = useState(0)
+  const [aiRefreshHealthSnapshot, setAiRefreshHealthSnapshot] = useState(null)
+  const [aiRefreshHealthHistory, setAiRefreshHealthHistory] = useState([])
+  const [aiRefreshHealthTick, setAiRefreshHealthTick] = useState(0)
   const pinnedWallpaper = useMemo(
     () =>
       getSavedWallpaperById(
@@ -4022,15 +5215,22 @@ function App() {
   const aiInsightRefreshInProgressRef = useRef(false)
   const lastAiInsightAttemptRef = useRef(null)
   const lastAutomaticAiRefreshAtRef = useRef(aiInsightCache.generatedAt || null)
+  const lastAutomaticNotificationAiRefreshAtRef = useRef(null)
   const aiRefreshTraceRef = useRef(null)
   const aiRefreshDiagnosticCountersRef = useRef(createInitialAiRefreshDiagnosticCounters())
   const aiRefreshCallerTraceRef = useRef(createInitialAiRefreshCallerTrace())
   const aiManualRefreshDiagnosticRef = useRef(createInitialAiManualRefreshDiagnostic())
   const manualAiRefreshQueuedRef = useRef(false)
   const lastAiPipelineAttemptRef = useRef(createInitialAiPipelineAttempt())
+  const aiOutputContractDiagnosticRef = useRef(createInitialAiOutputContractDiagnostic())
+  const aiRefreshRulesDiagnosticRef = useRef(createInitialAiRefreshRulesDiagnostic(initialDateKey))
+  const aiRefreshAttemptLogRef = useRef([])
   const refreshNotificationAiInsightsRef = useRef(null)
   const currentAIInsightInputSummaryRef = useRef(null)
   const currentSemanticHashRef = useRef('')
+  const devForcedPreviousPlanningHashRef = useRef(null)
+  const devForcedPreviousPlanningSummaryRef = useRef(null)
+  const devForcedAiFailureRef = useRef(null)
   const aiInputDiagnosticRef = useRef(null)
   const allTabSuggestionsRef = useRef([])
   const deterministicCardsHashRef = useRef('')
@@ -4043,6 +5243,7 @@ function App() {
   const lastSourceRefreshRequestAtRef = useRef(0)
   const lastSheetsSnapshotAtRef = useRef(googleSheetsState.syncedAt ?? null)
   const sourceSnapshotCacheInvalidatedRef = useRef(Boolean(sourceSnapshotCache.invalidated))
+  const sourceSnapshotCacheRef = useRef(sourceSnapshotCache)
   const initialSourceSnapshotCacheUsedRef = useRef(
     Boolean(
       !sourceSnapshotCache.invalidated &&
@@ -4053,15 +5254,100 @@ function App() {
   const latestSourceRefreshSummaryRef = useRef(null)
   const pendingIntegrationAiRefreshRef = useRef(null)
   const sourceRefreshAttemptedThisLoadRef = useRef(false)
+  const handleRefreshFeedRef = useRef(null)
   const sourceAutoRefreshOpenCheckScheduledRef = useRef(false)
-  const startupAiRefreshAttemptedRef = useRef(false)
   const autoDailyBriefingInProgressRef = useRef(false)
   const autoDailyBriefingOpenCheckScheduledRef = useRef(false)
   const maybeAutoRefreshSourcesRef = useRef(null)
   const maybeRunAutoDailyBriefingRef = useRef(null)
+  const browserLoadedAtRef = useRef(new Date().toISOString())
+  const northlineTabIdRef = useRef(getNorthlineTabId())
+  const devAiRefreshBlockersRef = useRef({
+    aiInFlight: false,
+    sourceRefreshInFlight: false,
+    cardRebuildInFlight: false,
+    openAiMissing: false,
+    cardsNotReady: false,
+    cooldownActive: false,
+  })
 
   const SettingsIcon = commonIconMap.settings
   const todayKey = getDateKey(now)
+  const updateAiRefreshRulesDiagnostic = useCallback((patch = {}) => {
+    aiRefreshRulesDiagnosticRef.current = mergeAiRefreshRulesDiagnostic(
+      aiRefreshRulesDiagnosticRef.current,
+      patch,
+    )
+    publishNorthlineRefreshDiagnosticsNow(
+      aiRefreshRulesDiagnosticRef.current,
+      aiRefreshAttemptLogRef.current,
+    )
+    setAiRefreshRulesDiagnosticVersion((currentVersion) => (currentVersion + 1) % 1000000)
+    return aiRefreshRulesDiagnosticRef.current
+  }, [])
+  const publishRefreshDiagnostics = useCallback(() => {
+    publishNorthlineRefreshDiagnosticsNow(
+      aiRefreshRulesDiagnosticRef.current,
+      aiRefreshAttemptLogRef.current,
+    )
+  }, [])
+  const writeAiRefreshAttemptLog = useCallback((nextLog) => {
+    aiRefreshAttemptLogRef.current = nextLog.slice(-AI_REFRESH_ATTEMPT_LOG_LIMIT)
+    publishRefreshDiagnostics()
+    return aiRefreshAttemptLogRef.current
+  }, [publishRefreshDiagnostics])
+  const appendAiRefreshAttempt = useCallback((entry = {}) => {
+    const nextEntry = createAiRefreshAttemptLogEntry(entry)
+    writeAiRefreshAttemptLog([
+      ...aiRefreshAttemptLogRef.current,
+      nextEntry,
+    ])
+    return nextEntry
+  }, [writeAiRefreshAttemptLog])
+  const updateAiRefreshAttempt = useCallback((attemptId, patch = {}) => {
+    if (!attemptId) {
+      return null
+    }
+
+    let updatedEntry = null
+    const existingLog = aiRefreshAttemptLogRef.current
+    const nextLog = existingLog.some((entry) => entry.attemptId === attemptId)
+      ? existingLog.map((entry) => {
+          if (entry.attemptId !== attemptId) {
+            return entry
+          }
+
+          updatedEntry = mergeAiRefreshAttemptLogEntry(entry, patch)
+          return updatedEntry
+        })
+      : [
+          ...existingLog,
+          createAiRefreshAttemptLogEntry({
+            attemptId,
+            ...patch,
+          }),
+        ]
+
+    writeAiRefreshAttemptLog(nextLog)
+    return updatedEntry
+  }, [writeAiRefreshAttemptLog])
+  const updateAiOutputContractDiagnostic = useCallback((patch = {}) => {
+    const nextDiagnostic = mergeAiOutputContractDiagnostic(
+      aiOutputContractDiagnosticRef.current,
+      patch,
+    )
+
+    aiOutputContractDiagnosticRef.current = nextDiagnostic
+
+    if (typeof window !== 'undefined') {
+      window.__NORTHLINE_AI_OUTPUT_CONTRACT_DIAGNOSTIC__ = nextDiagnostic
+    }
+
+    return nextDiagnostic
+  }, [])
+  useEffect(() => {
+    publishRefreshDiagnostics()
+  }, [aiRefreshRulesDiagnosticVersion, publishRefreshDiagnostics])
   const dailyQuote = useMemo(() => getDailyQuote(now), [now])
   const dismissedSourceIds = useMemo(
     () => (dismissedState.dateKey === todayKey ? dismissedState.sourceIds ?? [] : []),
@@ -5042,8 +6328,9 @@ function App() {
   }, [autoDailyBriefingState])
 
   useEffect(() => {
+    sourceSnapshotCacheRef.current = sourceSnapshotCache
     sourceSnapshotCacheInvalidatedRef.current = Boolean(sourceSnapshotCache.invalidated)
-  }, [sourceSnapshotCache.invalidated])
+  }, [sourceSnapshotCache])
 
   useEffect(() => {
     backendStatusRef.current = backendStatus
@@ -5478,10 +6765,6 @@ function App() {
     () => createContentHash(currentAIInsightInputSummary),
     [currentAIInsightInputSummary],
   )
-  const aiSemanticDiffHash = useMemo(
-    () => createContentHash(aiSemanticDiff),
-    [aiSemanticDiff],
-  )
   useEffect(() => {
     currentAIInsightInputSummaryRef.current = currentAIInsightInputSummary
     currentSemanticHashRef.current = semanticHash
@@ -5530,7 +6813,6 @@ function App() {
           currentDiagnostic.sheetsRefreshSucceeded &&
             currentDiagnostic.sheetsRefreshCompletedAt &&
             (
-              aiSemanticDiff.sourceFreshnessChanged ||
               aiSemanticDiff.activeCardsChanged ||
               aiSemanticDiff.needsReviewCardsChanged ||
               aiSemanticDiff.todayScheduleChanged ||
@@ -5547,14 +6829,26 @@ function App() {
     aiSemanticDiff.activeCardsChanged,
     aiSemanticDiff.needsReviewCardsChanged,
     aiSemanticDiff.overdueItemsChanged,
-    aiSemanticDiff.sourceFreshnessChanged,
     aiSemanticDiff.todayScheduleChanged,
     allTabSuggestions,
     googleSheetsState.syncedAt,
     now,
   ])
 
-  const cachedAiOutput = aiInsightCache.output
+  const aiCacheLocalDate = aiInsightCache.localDate || aiInsightCache.inputSummary?.localDate || ''
+  const aiCacheLocalDateMatchesCurrent = Boolean(
+    aiCacheLocalDate &&
+      aiInsightInput.localDate &&
+      aiCacheLocalDate === aiInsightInput.localDate &&
+      (!aiInsightCache.inputSummary?.localDate || aiInsightCache.inputSummary.localDate === aiInsightInput.localDate),
+  )
+  const aiCacheInvalidatedForLocalDateMismatch = Boolean(
+    aiInsightCache.output &&
+      aiInsightInput.localDate &&
+      aiCacheLocalDate &&
+      !aiCacheLocalDateMatchesCurrent,
+  )
+  const cachedAiOutput = aiCacheLocalDateMatchesCurrent ? aiInsightCache.output : null
   const cachedAiSemanticHash = aiInsightCache.semanticHash || semanticHash
   const aiCacheMatchesCurrentSemanticHash = Boolean(
     cachedAiOutput &&
@@ -5598,6 +6892,7 @@ function App() {
   )
   const aiOutputUsedFromCache = Boolean(
     cachedAiOutput &&
+      aiCacheLocalDateMatchesCurrent &&
       aiInsightRuntimeState.status !== 'updated',
   )
   const aiGeneratedCards = useMemo(
@@ -5740,12 +7035,46 @@ function App() {
     setCardHistoryDiagnostic(historyUpdate.diagnostic)
   }, [allTabSuggestions, cardActionState, deterministicCardsHash])
 
+  const getAiRefreshGateSnapshot = useCallback(({
+    hashChanged = null,
+    alreadyRefreshedToday = null,
+    cooldownActive = null,
+  } = {}) => {
+    const currentCache = aiInsightCacheRef.current ?? {}
+    const devBlockers = import.meta.env?.DEV ? devAiRefreshBlockersRef.current : {}
+    const localDate = currentCache.localDate ||
+      currentAIInsightInputSummaryRef.current?.localDate ||
+      formatLocalDateKey(new Date())
+    const lastRefreshAt = lastAutomaticAiRefreshAtRef.current || currentCache.generatedAt || null
+    const minutesSinceLastRefresh = getMinutesSinceIso(lastRefreshAt, Date.now())
+    const computedCooldownActive = minutesSinceLastRefresh !== null &&
+      minutesSinceLastRefresh < AI_AUTO_REFRESH_COOLDOWN_MINUTES
+
+    return {
+      aiInFlight: Boolean(aiInsightRefreshInProgressRef.current || devBlockers.aiInFlight),
+      sourceRefreshInFlight: Boolean(
+        sharedSourceRefreshPromise ||
+          feedStateRef.current?.isRefreshing ||
+          devBlockers.sourceRefreshInFlight,
+      ),
+      cardRebuildInFlight: Boolean(pendingIntegrationAiRefreshRef.current || devBlockers.cardRebuildInFlight),
+      cooldownActive: Boolean((cooldownActive ?? computedCooldownActive) || devBlockers.cooldownActive),
+      alreadyRefreshedToday: Boolean(
+        alreadyRefreshedToday ??
+          (currentCache.lastDailyAllRefreshAiRunLocalDate ?? null) === localDate,
+      ),
+      hashChanged: typeof hashChanged === 'boolean' ? hashChanged : null,
+      openAiConfigured: Boolean(getOpenAiConfigured(backendStatusRef.current) && !devBlockers.openAiMissing),
+    }
+  }, [])
+
   const refreshNotificationAiInsights = useCallback(
     async ({
       manual = false,
       reason = 'semantic_change',
       triggerSource = null,
       previousSemanticHashOverride = '',
+      attemptId: providedAttemptId = null,
     } = {}) => {
       const currentCache = aiInsightCacheRef.current
       const nowMs = Date.now()
@@ -5753,35 +7082,116 @@ function App() {
       const lastAiRefreshAt = lastAutomaticAiRefreshAtRef.current || currentCache.generatedAt || null
       const normalizedTriggerSource = normalizeAiRefreshTrigger(triggerSource, manual)
       const manualAiButtonClicked = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.manualAiButton
-      const integrationRefreshTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.integrationRefresh
-      const automaticWatcherTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticWatcher
-      const forceRefresh = manualAiButtonClicked
-      const bypassSemanticHash = manualAiButtonClicked
-      const bypassCooldown = manualAiButtonClicked
-      const requireSemanticHashChange = !manualAiButtonClicked
+      const firstDailyAllRefreshTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh
+      const manualSourceRefreshTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh
+      const automaticSourceRefreshTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh
+      const forceRefresh = manualAiButtonClicked || firstDailyAllRefreshTriggered
+      const bypassSemanticHash = forceRefresh
+      const bypassCooldown = forceRefresh
+      const requireSemanticHashChange = !forceRefresh
+      const devForcedPreviousPlanningHash = import.meta.env?.DEV
+        ? devForcedPreviousPlanningHashRef.current
+        : null
+      const devForcedPreviousPlanningSummary = import.meta.env?.DEV
+        ? devForcedPreviousPlanningSummaryRef.current
+        : null
+      const localDate = aiInsightInput.localDate || formatLocalDateKey(new Date())
+      const currentCacheLocalDate = currentCache.localDate || currentCache.inputSummary?.localDate || ''
+      const currentCacheUsableForCurrentDate = Boolean(
+        currentCache.output &&
+          currentCacheLocalDate &&
+          currentCacheLocalDate === localDate &&
+          (!currentCache.inputSummary?.localDate || currentCache.inputSummary.localDate === localDate),
+      )
       const previousSemanticHashForDecision =
+        devForcedPreviousPlanningHash ||
         previousSemanticHashOverride ||
-        currentCache.semanticHash ||
-        currentCache.previousSemanticHash ||
+        (currentCacheUsableForCurrentDate ? currentCache.semanticHash : '') ||
+        (currentCacheUsableForCurrentDate ? currentCache.previousSemanticHash : '') ||
         ''
+      const semanticHashChanged = Boolean(
+        !previousSemanticHashForDecision ||
+          previousSemanticHashForDecision !== semanticHash,
+      )
+      if (devForcedPreviousPlanningHash && !forceRefresh) {
+        devForcedPreviousPlanningHashRef.current = null
+        devForcedPreviousPlanningSummaryRef.current = null
+      }
+      const lastDailyAllRefreshAiRunLocalDate = currentCache.lastDailyAllRefreshAiRunLocalDate ?? null
+      const firstDailyAllRefreshAiAlreadySucceeded = lastDailyAllRefreshAiRunLocalDate === localDate
+      const minutesSinceLastAiRefresh = getMinutesSinceIso(lastAiRefreshAt, nowMs)
+      const decision = getAiRefreshDecision({
+        triggerSource: normalizedTriggerSource,
+        semanticHashChanged,
+      })
+      const triggerReason = decision.reason || reason
+      const planningHashChangedFields = decision.hashChecked && semanticHashChanged
+        ? getPlanningHashChangedFields(devForcedPreviousPlanningSummary ?? currentCache.inputSummary ?? {}, currentAIInsightInputSummary, {
+            previousHash: previousSemanticHashForDecision || null,
+            currentHash: semanticHash || null,
+          })
+        : []
+      const attemptPlanningHash = {
+        previous: previousSemanticHashForDecision || null,
+        current: semanticHash || null,
+        changedFields: planningHashChangedFields,
+      }
+      const initialAttemptGates = getAiRefreshGateSnapshot({
+        hashChanged: semanticHashChanged,
+        alreadyRefreshedToday: firstDailyAllRefreshAiAlreadySucceeded,
+        cooldownActive: !bypassCooldown && minutesSinceLastAiRefresh !== null &&
+          minutesSinceLastAiRefresh < AI_AUTO_REFRESH_COOLDOWN_MINUTES,
+      })
+      const currentAttemptId = providedAttemptId || createAiRefreshAttemptId(normalizedTriggerSource)
+      if (providedAttemptId) {
+        updateAiRefreshAttempt(currentAttemptId, {
+          phase: 'decision',
+          trigger: normalizedTriggerSource,
+          decision,
+          gates: initialAttemptGates,
+          planningHash: attemptPlanningHash,
+        })
+      } else {
+        appendAiRefreshAttempt({
+          attemptId: currentAttemptId,
+          startedAt: refreshCheckAt,
+          trigger: normalizedTriggerSource,
+          phase: 'decision',
+          decision,
+          gates: initialAttemptGates,
+          planningHash: attemptPlanningHash,
+        })
+      }
       lastAiPipelineAttemptRef.current = {
         ...createInitialAiPipelineAttempt(),
+        attemptId: currentAttemptId,
         triggerSource: normalizedTriggerSource,
         manualRefreshClicked: manualAiButtonClicked,
         manualRefreshStartedAt: refreshCheckAt,
       }
-      const cacheLocalDate = currentCache.localDate ||
-        (currentCache.generatedAt ? getDateKey(new Date(currentCache.generatedAt)) : '')
-      const semanticHashChanged = Boolean(
-        previousSemanticHashForDecision &&
-          previousSemanticHashForDecision !== semanticHash,
-      )
-      const isNewLocalDay = Boolean(
-        cacheLocalDate &&
-          aiInsightInput.localDate &&
-          cacheLocalDate !== aiInsightInput.localDate,
-      )
-      const triggerReason = isNewLocalDay && !manualAiButtonClicked ? 'new_day' : reason
+      const requiredTodayScheduleCardId =
+        aiInsightInput.currentAiTargets?.todaySchedule?.cardId ||
+        (Array.isArray(aiInsightInput.mandatoryInsightTargets)
+          ? aiInsightInput.mandatoryInsightTargets.find((target) => target?.type === 'today_schedule')?.id
+          : null) ||
+        aiInsightInput.todaySchedule?.id ||
+        null
+      const currentTodayScheduleCardId =
+        allTabSuggestions.find((card) => getDeterministicCardInlineKind(card) === 'today_schedule')?.id ||
+        requiredTodayScheduleCardId ||
+        null
+      updateAiOutputContractDiagnostic({
+        ...createInitialAiOutputContractDiagnostic(),
+        attemptId: currentAttemptId,
+        trigger: normalizedTriggerSource,
+        timing: {
+          attemptStartedAt: refreshCheckAt,
+        },
+        todayScheduleContract: getTodayScheduleContractDiagnostic(null, {
+          requiredCardId: requiredTodayScheduleCardId,
+          currentCardId: currentTodayScheduleCardId,
+        }),
+      })
       const recordRefreshAttempt = (details = {}) =>
         recordAiRefreshCallerTrace(aiRefreshCallerTraceRef, {
           triggerSource: details.triggerSource || normalizedTriggerSource,
@@ -5833,8 +7243,11 @@ function App() {
           ...aiSemanticDiff,
           triggerSource: normalizedTriggerSource,
           manualAiButtonClicked,
-          integrationRefreshTriggered,
-          automaticWatcherTriggered,
+          firstDailyAllRefreshTriggered,
+          integrationRefreshTriggered: manualSourceRefreshTriggered || firstDailyAllRefreshTriggered,
+          automaticWatcherTriggered: automaticSourceRefreshTriggered,
+          automaticSourceRefreshTriggered,
+          manualSourceRefreshTriggered,
           forceRefresh,
           bypassedSemanticHash: bypassSemanticHash,
           bypassedCooldown: bypassCooldown,
@@ -5847,6 +7260,70 @@ function App() {
         setAiRefreshTraceDiagnostic(nextTrace)
         return nextTrace
       }
+      const updateRulesDecision = (patch = {}) =>
+        updateAiRefreshRulesDiagnostic({
+          localDate,
+          trigger: normalizedTriggerSource,
+          allRefreshClicked: manualSourceRefreshTriggered || firstDailyAllRefreshTriggered,
+          manualAiClicked: manualAiButtonClicked,
+          automaticSourceRefreshRan: automaticSourceRefreshTriggered,
+          lastDailyAllRefreshAiRunLocalDate,
+          firstDailyAllRefreshAiAlreadySucceeded,
+          planningHash: {
+            previous: previousSemanticHashForDecision || null,
+            current: semanticHash || null,
+            changed: semanticHashChanged,
+            checked: !bypassSemanticHash,
+            bypassed: bypassSemanticHash,
+            changedFields: planningHashChangedFields,
+          },
+          decision: {
+            ...decision,
+            ...patch.decision,
+          },
+          aiRun: {
+            endpointCalled: false,
+            modelCalled: false,
+            endpointStatus: null,
+            parsePassed: null,
+            validationPassed: null,
+            mergeCompleted: false,
+            renderedOutputCount: 0,
+            successfulRefreshTimeUpdated: false,
+            failureReason: null,
+            ...(patch.aiRun ?? {}),
+          },
+          ...(patch.sourceRefresh ? { sourceRefresh: patch.sourceRefresh } : {}),
+        })
+      const updateCurrentAttempt = (patch = {}) =>
+        updateAiRefreshAttempt(currentAttemptId, {
+          trigger: normalizedTriggerSource,
+          decision: patch.decision ?? decision,
+          gates: {
+            ...getAiRefreshGateSnapshot({
+              hashChanged: semanticHashChanged,
+              alreadyRefreshedToday: firstDailyAllRefreshAiAlreadySucceeded,
+              cooldownActive: !bypassCooldown && minutesSinceLastAiRefresh !== null &&
+                minutesSinceLastAiRefresh < AI_AUTO_REFRESH_COOLDOWN_MINUTES,
+            }),
+            ...(patch.gates ?? {}),
+          },
+          planningHash: patch.planningHash ?? attemptPlanningHash,
+          ...patch,
+        })
+      const finishCurrentAttempt = (patch = {}) =>
+        updateCurrentAttempt({
+          ...patch,
+          finishedAt: patch.finishedAt || new Date().toISOString(),
+          gates: {
+            ...(patch.gates ?? {}),
+            aiInFlight: false,
+          },
+        })
+      const getRenderedAiOutputCountForAttempt = () =>
+        Number(aiRefreshRulesDiagnosticRef.current?.aiRun?.renderedOutputCount) || 0
+
+      updateRulesDecision()
 
       if (aiInlineFixtureResult.enabled) {
         recordRefreshAttempt({
@@ -5870,58 +7347,36 @@ function App() {
           isRefreshing: false,
           lastError: '',
           lastRefreshReason: 'dev_inline_fixture',
-          cacheHit: Boolean(currentCache.output),
+          cacheHit: currentCacheUsableForCurrentDate,
         }))
+        finishCurrentAttempt({
+          phase: 'blocked',
+          decision: {
+            ...decision,
+            shouldRunAi: false,
+            reason: 'dev_inline_fixture',
+          },
+          network: {
+            endpointCalled: false,
+            endpointStatus: null,
+          },
+          failureReason: null,
+        })
         return { status: 'skipped', reason: 'dev_inline_fixture' }
       }
 
-      if (automaticWatcherTriggered && !AI_AUTO_REFRESH_ENABLED) {
+      if (!decision.shouldRunAi) {
         recordRefreshAttempt({
           allowed: false,
-          blockedReason: 'auto_refresh_disabled',
+          blockedReason: 'planning_hash_unchanged',
         })
         setTrace({
           aiRefreshTriggered: false,
-          aiRefreshReason: 'auto_refresh_disabled',
-          semanticDiffSummary: 'Automatic AI refresh is disabled; cached AI output is preserved until manual refresh.',
-          whyAiDidNotRefresh: 'Automatic AI refresh is disabled by the safety gate.',
-          lastDecision: 'skipped-no-semantic-change',
-          blockedReason: 'auto_refresh_disabled',
-        })
-        aiRefreshDiagnosticCountersRef.current = {
-          ...aiRefreshDiagnosticCountersRef.current,
-          lastDecision: 'skipped-no-semantic-change',
-        }
-        setAiInsightRuntimeState((currentState) => ({
-          ...currentState,
-          status: currentCache.output ? 'cached' : currentState.status,
-          isRefreshing: false,
-          lastError: currentCache.output ? '' : currentState.lastError,
-          lastRefreshReason: 'auto_refresh_disabled',
-          cacheHit: Boolean(currentCache.output),
-        }))
-        return { status: 'skipped', reason: 'auto_refresh_disabled' }
-      }
-
-      const semanticRefreshAllowed = Boolean(
-        !requireSemanticHashChange ||
-          semanticHashChanged ||
-          isNewLocalDay ||
-          aiSemanticDiff.hasMajorSemanticChange,
-      )
-
-      if (!semanticRefreshAllowed) {
-        recordRefreshAttempt({
-          allowed: false,
-          blockedReason: 'cache_matches_current_semantic_hash',
-        })
-        setTrace({
-          aiRefreshTriggered: false,
-          aiRefreshReason: 'cache_hit',
-          semanticDiffSummary: 'No meaningful planning context changes; reused cached AI output.',
-          reasonItWouldHaveRefreshedBeforeFix:
-            'The previous auto effect could re-run when minute-level input objects changed even though the semantic hash matched.',
+          aiRefreshReason: 'planning_hash_unchanged',
+          semanticDiffSummary: 'No durable planning facts changed; reused cached AI output.',
+          whyAiDidNotRefresh: 'Simplified planning hash matched the previous successful AI run.',
           lastDecision: 'reused-cache',
+          blockedReason: 'planning_hash_unchanged',
         })
         aiRefreshDiagnosticCountersRef.current = {
           ...aiRefreshDiagnosticCountersRef.current,
@@ -5929,51 +7384,26 @@ function App() {
         }
         setAiInsightRuntimeState((currentState) => ({
           ...currentState,
-          status: 'cached',
+          status: currentCacheUsableForCurrentDate ? 'cached' : currentState.status,
           isRefreshing: false,
-          lastError: '',
-          lastRefreshReason: 'cache_hit',
-          cacheHit: true,
+          lastError: currentCacheUsableForCurrentDate ? '' : currentState.lastError,
+          lastRefreshReason: 'planning_hash_unchanged',
+          cacheHit: currentCacheUsableForCurrentDate,
         }))
-        return { status: 'cached' }
-      }
-
-      const lastAttempt = lastAiInsightAttemptRef.current
-
-      if (
-        !forceRefresh &&
-        lastAttempt?.semanticHash === semanticHash &&
-        lastAttempt.status === 'error'
-      ) {
-        recordRefreshAttempt({
-          allowed: false,
-          blockedReason: 'previous_error_same_semantic_hash',
+        finishCurrentAttempt({
+          phase: 'blocked',
+          decision,
+          network: {
+            endpointCalled: false,
+            endpointStatus: null,
+          },
+          result: {
+            renderedOutputCount: getRenderedAiOutputCountForAttempt(),
+            successfulRefreshTimeUpdated: false,
+          },
+          failureReason: null,
         })
-        setTrace({
-          aiRefreshTriggered: false,
-          aiRefreshReason: lastAttempt.reason || triggerReason,
-          aiOutputStoredAsValid: false,
-          previousValidOutputKept: Boolean(currentCache.output),
-          semanticDiffSummary: 'Previous AI attempt failed for the same semantic hash; not retrying automatically.',
-          reasonItWouldHaveRefreshedBeforeFix:
-            'The previous auto effect could retry the same failed semantic hash after every minute clock update.',
-          lastDecision: 'skipped-no-semantic-change',
-        })
-        aiRefreshDiagnosticCountersRef.current = {
-          ...aiRefreshDiagnosticCountersRef.current,
-          lastDecision: 'skipped-no-semantic-change',
-        }
-        setAiInsightRuntimeState((currentState) => ({
-          ...currentState,
-          status: currentCache.output ? 'cached' : 'error',
-          isRefreshing: false,
-          lastError: currentCache.output
-            ? ''
-            : lastAttempt.lastError || currentCache.lastError || 'AI insights are unavailable.',
-          lastRefreshReason: lastAttempt.reason || reason,
-          cacheHit: Boolean(currentCache.output),
-        }))
-        return { status: 'skipped', reason: 'previous_error_same_semantic_hash' }
+        return { status: 'cached', reason: 'planning_hash_unchanged' }
       }
 
       if (aiInsightRefreshInProgressRef.current) {
@@ -5991,71 +7421,59 @@ function App() {
           lastDecision: 'skipped-no-semantic-change',
           inFlightDuplicateBlocked: true,
         })
+        updateRulesDecision({
+          decision: {
+            shouldRunAi: false,
+            reason: 'blocked_in_flight',
+            bypassedHash: bypassSemanticHash,
+            bypassedCooldown: bypassCooldown,
+          },
+        })
         aiRefreshDiagnosticCountersRef.current = {
           ...aiRefreshDiagnosticCountersRef.current,
           lastDecision: 'skipped-no-semantic-change',
         }
+        finishCurrentAttempt({
+          phase: 'blocked',
+          decision: {
+            ...decision,
+            shouldRunAi: false,
+            reason: 'blocked_in_flight',
+          },
+          gates: {
+            aiInFlight: true,
+          },
+          failureReason: 'AI refresh is already in flight.',
+        })
         return { status: 'skipped', reason: 'in_progress' }
       }
 
-      const minutesSinceLastAiRefresh = getMinutesSinceIso(lastAiRefreshAt, nowMs)
-      const cooldownBlocked = Boolean(
-          !bypassCooldown &&
-          !isNewLocalDay &&
-          !aiSemanticDiff.hasMajorSemanticChange &&
-          minutesSinceLastAiRefresh !== null &&
-          minutesSinceLastAiRefresh < AI_AUTO_REFRESH_COOLDOWN_MINUTES,
-      )
+      if (!getOpenAiConfigured(backendStatusRef.current)) {
+        const errorMessage =
+          backendStatusRef.current.error ||
+          'OpenAI is not configured in the local backend.'
 
-      if (cooldownBlocked) {
         recordRefreshAttempt({
           allowed: false,
-          cooldownBlocked: true,
-          blockedReason: 'cooldown_blocked',
+          blockedReason: 'blocked_missing_openai_config',
         })
         setTrace({
           aiRefreshTriggered: false,
           aiRefreshReason: triggerReason,
-          cooldownBlocked: true,
-          cooldownBlockReason: 'cooldown_blocked',
-          minutesSinceLastAiRefresh,
-          semanticDiffSummary:
-            currentCache.semanticHash === semanticHash
-              ? 'No meaningful planning context changes; automatic refresh blocked by cooldown.'
-              : 'Planning context changed, but automatic AI refresh is inside the 30-minute cooldown. Manual refresh remains available.',
-          reasonItWouldHaveRefreshedBeforeFix:
-            'The previous path had no automatic AI cooldown, so minute-level app ticks or source refreshes could repeatedly attempt AI refresh.',
-          lastDecision: 'skipped-cooldown',
-        })
-        aiRefreshDiagnosticCountersRef.current = {
-          ...aiRefreshDiagnosticCountersRef.current,
-          lastDecision: 'skipped-cooldown',
-        }
-        setAiInsightRuntimeState((currentState) => ({
-          ...currentState,
-          status: currentCache.output ? 'cached' : 'idle',
-          isRefreshing: false,
-          lastError: '',
-          lastRefreshReason: 'cooldown_blocked',
-          cacheHit: Boolean(currentCache.output),
-        }))
-        return { status: 'skipped', reason: 'cooldown_blocked' }
-      }
-
-      if (!forceRefresh && backendStatusRef.current.status !== 'connected') {
-        const errorMessage = backendStatusRef.current.error || 'AI insights need the local backend to be running.'
-
-        recordRefreshAttempt({
-          allowed: false,
-          blockedReason: 'backend_offline',
-        })
-        setTrace({
-          aiRefreshTriggered: false,
-          aiRefreshReason: triggerReason,
-          semanticDiffSummary: 'Local backend is not connected; deterministic cards continue without AI refresh.',
-          reasonItWouldHaveRefreshedBeforeFix:
-            'The old path could keep re-checking backend availability after minute-level input changes.',
+          semanticDiffSummary: 'OpenAI is not configured in the local backend; AI refresh skipped.',
           lastDecision: 'skipped-no-semantic-change',
+          blockedReason: 'blocked_missing_openai_config',
+        })
+        updateRulesDecision({
+          decision: {
+            shouldRunAi: false,
+            reason: 'blocked_missing_openai_config',
+            bypassedHash: bypassSemanticHash,
+            bypassedCooldown: bypassCooldown,
+          },
+          aiRun: {
+            failureReason: sanitizeDiagnosticMessage(errorMessage),
+          },
         })
         aiRefreshDiagnosticCountersRef.current = {
           ...aiRefreshDiagnosticCountersRef.current,
@@ -6069,7 +7487,56 @@ function App() {
           lastRefreshReason: triggerReason,
           cacheHit: false,
         }))
-        return { status: 'error', reason: 'backend_offline' }
+        finishCurrentAttempt({
+          phase: 'blocked',
+          decision: {
+            ...decision,
+            shouldRunAi: false,
+            reason: 'blocked_missing_openai_config',
+          },
+          failureReason: sanitizeDiagnosticMessage(errorMessage),
+        })
+        return { status: 'error', reason: 'blocked_missing_openai_config' }
+      }
+
+      if (!aiInputDiagnostic.includedCardsCount) {
+        recordRefreshAttempt({
+          allowed: false,
+          blockedReason: 'blocked_no_cards_ready',
+        })
+        setTrace({
+          aiRefreshTriggered: false,
+          aiRefreshReason: triggerReason,
+          semanticDiffSummary: 'No deterministic cards are ready for AI input.',
+          lastDecision: 'skipped-no-semantic-change',
+          blockedReason: 'blocked_no_cards_ready',
+        })
+        updateRulesDecision({
+          decision: {
+            shouldRunAi: false,
+            reason: 'blocked_no_cards_ready',
+            bypassedHash: bypassSemanticHash,
+            bypassedCooldown: bypassCooldown,
+          },
+        })
+        setAiInsightRuntimeState((currentState) => ({
+          ...currentState,
+          status: currentCacheUsableForCurrentDate ? 'cached' : 'idle',
+          isRefreshing: false,
+          lastError: currentCacheUsableForCurrentDate ? '' : 'No deterministic cards are ready for AI input.',
+          lastRefreshReason: triggerReason,
+          cacheHit: currentCacheUsableForCurrentDate,
+        }))
+        finishCurrentAttempt({
+          phase: 'blocked',
+          decision: {
+            ...decision,
+            shouldRunAi: false,
+            reason: 'blocked_no_cards_ready',
+          },
+          failureReason: 'No deterministic cards are ready for AI input.',
+        })
+        return { status: 'skipped', reason: 'blocked_no_cards_ready' }
       }
 
       aiInsightRefreshInProgressRef.current = true
@@ -6090,14 +7557,31 @@ function App() {
         manualRefreshRequested: manualAiButtonClicked,
         manualRefreshBypassedCooldown: bypassCooldown,
         manualRefreshBypassedSemanticHash: bypassSemanticHash,
-        semanticDiffSummary: isNewLocalDay
-          ? 'New local day; refreshing AI despite automatic cooldown.'
-          : semanticHashChanged || aiSemanticDiff.hasMajorSemanticChange
-            ? 'Meaningful planning context changed and cooldown allows automatic refresh.'
-            : forceRefresh
-              ? 'Manual AI refresh requested; semantic hash and cooldown were bypassed.'
-              : 'No prior AI cache exists; running initial AI refresh.',
+        semanticDiffSummary: forceRefresh
+          ? `${triggerReason === 'manual_ai_forced' ? 'Manual AI refresh' : 'First daily all-refresh'} requested; planning hash and cooldown were bypassed.`
+          : semanticHashChanged
+            ? 'Durable planning facts changed; running AI after source/card refresh.'
+            : 'No prior AI cache exists; running AI once for the current planning state.',
         lastDecision: manualAiButtonClicked ? 'manual-refresh' : 'model-called',
+      })
+      updateRulesDecision({
+        decision,
+        aiRun: {
+          endpointCalled: true,
+          failureReason: null,
+        },
+      })
+      updateCurrentAttempt({
+        phase: 'endpoint',
+        decision,
+        gates: {
+          aiInFlight: true,
+        },
+        network: {
+          endpointCalled: true,
+          endpointStatus: null,
+        },
+        failureReason: null,
       })
       aiRefreshDiagnosticCountersRef.current = {
         ...aiRefreshDiagnosticCountersRef.current,
@@ -6121,7 +7605,7 @@ function App() {
       }
       const attemptedCache = saveAiInsightCache({
         ...currentCache,
-        status: currentCache.output ? 'cached' : 'loading',
+        status: currentCacheUsableForCurrentDate ? 'cached' : 'loading',
         refreshReason: triggerReason,
         lastAiAttemptedAt: refreshCheckAt,
       })
@@ -6141,6 +7625,17 @@ function App() {
       }
 
       try {
+        const endpointRequestedAt = new Date().toISOString()
+        updateAiOutputContractDiagnostic({
+          timing: {
+            endpointRequestedAt,
+          },
+          endpoint: {
+            called: true,
+            status: null,
+            failureReason: null,
+          },
+        })
         const response = await fetchNotificationInsights({
           currentDate: new Date().toISOString(),
           localDate: aiInsightInput.localDate,
@@ -6151,8 +7646,41 @@ function App() {
           settings: aiUsageSettings,
         })
         const endpointModelCalled = response.diagnostic?.modelCalled !== false && response.status === 'live'
-        const endpointCompletedAt = response.generatedAt ?? new Date().toISOString()
+        const endpointCompletedAt = new Date().toISOString()
         const responseParsing = normalizeAiResponseDiagnostic(response.diagnostic?.responseParsing)
+        const rawOutputReceived = Boolean(response.output && typeof response.output === 'object')
+        const rawOutputTopLevelKeys = rawOutputReceived ? Object.keys(response.output) : []
+        const rawTodayScheduleContract = getTodayScheduleContractDiagnostic(response.output, {
+          requiredCardId: requiredTodayScheduleCardId,
+          currentCardId: currentTodayScheduleCardId,
+        })
+
+        updateAiOutputContractDiagnostic({
+          timing: {
+            endpointCompletedAt,
+            modelCallStartedAt: endpointModelCalled ? endpointRequestedAt : null,
+            modelCallCompletedAt: endpointModelCalled ? endpointCompletedAt : null,
+          },
+          endpoint: {
+            called: true,
+            status: Number.isFinite(Number(response.endpointStatus ?? response.diagnostic?.endpointStatus))
+              ? Number(response.endpointStatus ?? response.diagnostic?.endpointStatus)
+              : 200,
+            failureReason: null,
+          },
+          model: {
+            called: Boolean(endpointModelCalled),
+            failureReason: endpointModelCalled
+              ? null
+              : sanitizeDiagnosticMessage(response.message || response.status || 'model_not_called', 'model_not_called'),
+          },
+          rawOutput: {
+            received: rawOutputReceived,
+            topLevelKeys: rawOutputTopLevelKeys,
+            redactedPreview: getRedactedOutputPreview(response.output),
+          },
+          todayScheduleContract: rawTodayScheduleContract,
+        })
 
         lastAiPipelineAttemptRef.current = {
           ...lastAiPipelineAttemptRef.current,
@@ -6168,10 +7696,38 @@ function App() {
             responseParsing.schemaValidationFailureReason ||
             null,
         }
+        updateRulesDecision({
+          aiRun: {
+            endpointCalled: true,
+            modelCalled: Boolean(endpointModelCalled),
+            endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+            parsePassed: responseParsing.parseAttempted ? Boolean(responseParsing.parsePassed) : null,
+            validationPassed: null,
+            failureReason: responseParsing.parseFailureReason ||
+              responseParsing.schemaValidationFailureReason ||
+              null,
+          },
+        })
+        updateCurrentAttempt({
+          phase: responseParsing.parseAttempted ? 'parse' : 'model',
+          gates: {
+            aiInFlight: true,
+          },
+          network: {
+            endpointCalled: true,
+            endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+          },
+          result: {
+            parsePassed: responseParsing.parseAttempted ? Boolean(responseParsing.parsePassed) : null,
+          },
+          failureReason: responseParsing.parseFailureReason ||
+            responseParsing.schemaValidationFailureReason ||
+            null,
+        })
 
         if (!endpointModelCalled) {
           const endpointFinishedAt = endpointCompletedAt
-          const previousValidOutputKept = Boolean(currentCache.output)
+          const previousValidOutputKept = currentCacheUsableForCurrentDate && !manualAiButtonClicked
           const message = sanitizeDiagnosticMessage(
             response.message || 'Notification AI endpoint did not call a model.',
             'Notification AI endpoint did not call a model.',
@@ -6240,6 +7796,58 @@ function App() {
             manualRefreshResult: 'failed-request',
             failureReason: message,
           }
+          updateAiOutputContractDiagnostic({
+            timing: {
+              attemptFinishedAt: endpointFinishedAt,
+            },
+            endpoint: {
+              called: true,
+              status: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+              failureReason: null,
+            },
+            model: {
+              called: false,
+              failureReason: message,
+            },
+            validation: {
+              passed: false,
+              failureReasons: getUniqueDiagnosticReasons(['model_not_called', message]),
+              duplicateFailureReasons: [],
+            },
+            mergeRender: {
+              mergeAttempted: false,
+              mergeCompleted: false,
+              renderedOutputCount: getRenderedAiOutputCountForAttempt(),
+              todayScheduleRendered: false,
+            },
+          })
+          updateRulesDecision({
+            aiRun: {
+              endpointCalled: true,
+              modelCalled: false,
+              endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+              failureReason: message,
+            },
+          })
+          finishCurrentAttempt({
+            phase: 'failed',
+            decision: {
+              ...decision,
+              reason: 'failed_endpoint',
+            },
+            network: {
+              endpointCalled: true,
+              endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+            },
+            result: {
+              parsePassed: responseParsing.parseAttempted ? Boolean(responseParsing.parsePassed) : null,
+              validationPassed: null,
+              mergeCompleted: false,
+              renderedOutputCount: getRenderedAiOutputCountForAttempt(),
+              successfulRefreshTimeUpdated: false,
+            },
+            failureReason: message,
+          })
 
           return { status: 'skipped', reason: response.status || 'model_not_called' }
         }
@@ -6252,21 +7860,128 @@ function App() {
             lastModelCallAt: response.generatedAt ?? new Date().toISOString(),
           }
         }
-        const normalizedOutput = normalizeAIInsightOutput(response.output, {
+        if (!rawOutputReceived) {
+          const noRawOutputAt = new Date().toISOString()
+          const message = 'no_raw_output_received'
+
+          updateAiOutputContractDiagnostic({
+            timing: {
+              validationStartedAt: null,
+              validationCompletedAt: null,
+              attemptFinishedAt: noRawOutputAt,
+            },
+            validation: {
+              passed: false,
+              failureReasons: [message],
+              duplicateFailureReasons: [],
+            },
+            mergeRender: {
+              mergeAttempted: false,
+              mergeCompleted: false,
+              renderedOutputCount: getRenderedAiOutputCountForAttempt(),
+              todayScheduleRendered: false,
+            },
+          })
+
+          throw Object.assign(new Error(message), {
+            diagnostic: {
+              endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+              modelCalled: endpointModelCalled,
+              responseParsing: {
+                ...responseParsing,
+                rawResponseWasEmpty: true,
+                parseFailureReason: message,
+              },
+            },
+          })
+        }
+        const validationStartedAt = new Date().toISOString()
+        updateAiOutputContractDiagnostic({
+          timing: {
+            validationStartedAt,
+          },
+        })
+        let normalizedOutput = normalizeAIInsightOutput(response.output, {
           targetCardIds: allTabSuggestions.map((card) => card.id),
           targetCards: allTabSuggestions,
           mandatoryTargetIds: mandatoryAiTargetIds,
           mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
           maxInlineInsights: aiInputDiagnostic.maxInlineInsights,
         })
+        const validationCompletedAt = new Date().toISOString()
+        const devForcedAiFailure = import.meta.env?.DEV
+          ? devForcedAiFailureRef.current
+          : null
+        if (devForcedAiFailure) {
+          devForcedAiFailureRef.current = null
+        }
+        if (devForcedAiFailure === 'validation') {
+          normalizedOutput = {
+            ...normalizedOutput,
+            isValid: false,
+            cardInsights: [],
+            aiCards: [],
+            dailyBrief: null,
+            outputIncompleteReasons: [
+              ...(normalizedOutput.outputIncompleteReasons ?? []),
+              'dev forced validation failure',
+            ],
+            invalidOutputsDropped: Number(normalizedOutput.invalidOutputsDropped ?? 0) + 1,
+            invalidOutputReasons: [
+              ...(normalizedOutput.invalidOutputReasons ?? []),
+              { type: 'output', reason: 'dev forced validation failure' },
+            ].slice(0, 10),
+            droppedEnhancements: [
+              ...(normalizedOutput.droppedEnhancements ?? []),
+              {
+                cardId: '',
+                enhancementType: 'dev_validation',
+                text: '',
+                dropStage: 'product-validation',
+                reason: 'dev forced validation failure',
+              },
+            ].slice(0, 20),
+          }
+        }
+        const staleTargetMessage =
+          normalizedOutput.staleTargetDiagnostics?.[0]?.reason ||
+          ((normalizedOutput.failureReasonCodes ?? []).includes('stale_target_card_id')
+            ? normalizedOutput.outputIncompleteReasons?.[0]
+            : '')
         const invalidOutputMessage = normalizedOutput.isValid
           ? ''
-          : `AI output incomplete: ${(normalizedOutput.outputIncompleteReasons ?? []).join('; ') || 'missing required inline insights'}`
+          : staleTargetMessage ||
+            `AI output incomplete: ${(normalizedOutput.outputIncompleteReasons ?? []).join('; ') || 'missing required inline insights'}`
         const responseStatus = response.status === 'live' && normalizedOutput.isValid ? 'updated' : 'error'
         const outputStoredAsValid = responseStatus === 'updated'
-        const previousValidOutputKept = !outputStoredAsValid && Boolean(currentCache.output)
+        const previousValidOutputKept = !outputStoredAsValid && currentCacheUsableForCurrentDate && !manualAiButtonClicked
         const validationFailureReason = normalizedOutput.isValid ? null : invalidOutputMessage
-        const modelCallFinishedAt = response.generatedAt ?? new Date().toISOString()
+        const dailyPlanRejectionReasons = (normalizedOutput.outputQualityDiagnostic?.scheduleBlocksRejected ?? [])
+          .map((entry) => entry?.reason)
+          .filter(Boolean)
+        const validationReasons = getUniqueDiagnosticReasons([
+          ...(normalizedOutput.outputIncompleteReasons ?? []),
+          ...dailyPlanRejectionReasons,
+        ])
+        const duplicateValidationReasons = getDuplicateDiagnosticReasons(normalizedOutput.outputIncompleteReasons ?? [])
+        updateAiOutputContractDiagnostic({
+          timing: {
+            validationCompletedAt,
+          },
+          todayScheduleContract: normalizedOutput.todayScheduleContractDiagnostic ?? rawTodayScheduleContract,
+          validation: {
+            passed: Boolean(normalizedOutput.isValid),
+            failureReasons: validationReasons,
+            duplicateFailureReasons: duplicateValidationReasons,
+          },
+          mergeRender: {
+            mergeAttempted: outputStoredAsValid,
+            mergeCompleted: false,
+            renderedOutputCount: 0,
+            todayScheduleRendered: false,
+          },
+        })
+        const modelCallFinishedAt = endpointCompletedAt
         const requestFailureResult = !responseParsing.parsePassed
           ? 'failed-parse'
           : !responseParsing.schemaValidationPassed
@@ -6280,6 +7995,32 @@ function App() {
           passed: normalizedOutput.isValid,
           failureReason: validationFailureReason,
         }
+        updateRulesDecision({
+          decision,
+          aiRun: {
+            endpointCalled: true,
+            modelCalled: true,
+            endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+            parsePassed: responseParsing.parseAttempted ? Boolean(responseParsing.parsePassed) : null,
+            validationPassed: Boolean(normalizedOutput.isValid),
+            failureReason: validationFailureReason,
+          },
+        })
+        updateCurrentAttempt({
+          phase: 'validation',
+          gates: {
+            aiInFlight: true,
+          },
+          network: {
+            endpointCalled: true,
+            endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+          },
+          result: {
+            parsePassed: responseParsing.parseAttempted ? Boolean(responseParsing.parsePassed) : null,
+            validationPassed: Boolean(normalizedOutput.isValid),
+          },
+          failureReason: validationFailureReason,
+        })
         setAiResponseDiagnostic(normalizeAiResponseDiagnostic(response.diagnostic?.responseParsing, {
           outputStoredAsValid,
           previousValidOutputKept,
@@ -6297,6 +8038,7 @@ function App() {
         const nextCache = saveAiInsightCache({
           ...(outputStoredAsValid
             ? {
+                ...currentCache,
                 status: responseStatus,
                 semanticHash,
                 previousSemanticHash: currentCache.semanticHash,
@@ -6329,6 +8071,9 @@ function App() {
         aiInsightCacheRef.current = nextCache
         if (outputStoredAsValid) {
           lastAutomaticAiRefreshAtRef.current = nextCache.generatedAt || new Date().toISOString()
+          if (automaticSourceRefreshTriggered || firstDailyAllRefreshTriggered) {
+            lastAutomaticNotificationAiRefreshAtRef.current = nextCache.generatedAt || new Date().toISOString()
+          }
         }
         setAiInsightCache(nextCache)
         setAiInsightRuntimeState({
@@ -6396,21 +8141,77 @@ function App() {
           outputStoredAsValid,
           rawCounts: normalizedOutput.rawCounts,
           droppedEnhancements: normalizedOutput.droppedEnhancements ?? [],
-          targetCardIds: (normalizedOutput.cardInsights ?? []).map((insight) => String(insight.targetCardId ?? insight.cardId ?? '')),
+          targetCardIds: (
+            normalizedOutput.aiOutputTargetIds?.length
+              ? normalizedOutput.aiOutputTargetIds
+              : (normalizedOutput.cardInsights ?? []).map((insight) => String(insight.targetCardId ?? insight.cardId ?? ''))
+          ),
           todayScheduleTargetIds: (normalizedOutput.cardInsights ?? [])
             .filter((insight) => getDeterministicCardInlineKind(allTabSuggestions.find((card) => String(card.id ?? '') === String(insight.targetCardId ?? insight.cardId ?? ''))) === 'today_schedule')
             .map((insight) => String(insight.targetCardId ?? insight.cardId ?? '')),
           lookAheadTargetIds: (normalizedOutput.cardInsights ?? [])
             .filter((insight) => getDeterministicCardInlineKind(allTabSuggestions.find((card) => String(card.id ?? '') === String(insight.targetCardId ?? insight.cardId ?? ''))) === 'lookahead_schedule')
             .map((insight) => String(insight.targetCardId ?? insight.cardId ?? '')),
+          staleTargetIds: normalizedOutput.staleTargetIds ?? [],
+          repairedTargetIds: normalizedOutput.repairedTargetIds ?? [],
           manualRefreshResult: outputStoredAsValid ? null : requestFailureResult,
           failureReason: outputStoredAsValid ? null : validationFailureReason,
+        }
+        if (outputStoredAsValid) {
+          updateCurrentAttempt({
+            phase: 'merge',
+            gates: {
+              aiInFlight: true,
+            },
+            network: {
+              endpointCalled: true,
+              endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+            },
+            result: {
+              parsePassed: responseParsing.parseAttempted ? Boolean(responseParsing.parsePassed) : null,
+              validationPassed: true,
+              mergeCompleted: true,
+              successfulRefreshTimeUpdated: false,
+            },
+            failureReason: null,
+          })
+        } else {
+          finishCurrentAttempt({
+            phase: 'failed',
+            decision: {
+              ...decision,
+              reason: 'failed_validation',
+            },
+            network: {
+              endpointCalled: true,
+              endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+            },
+            result: {
+              parsePassed: responseParsing.parseAttempted ? Boolean(responseParsing.parsePassed) : null,
+              validationPassed: false,
+              mergeCompleted: false,
+              renderedOutputCount: getRenderedAiOutputCountForAttempt(),
+              successfulRefreshTimeUpdated: false,
+            },
+            failureReason: validationFailureReason,
+          })
+          updateAiOutputContractDiagnostic({
+            timing: {
+              attemptFinishedAt: modelCallFinishedAt,
+            },
+            mergeRender: {
+              mergeAttempted: false,
+              mergeCompleted: false,
+              renderedOutputCount: getRenderedAiOutputCountForAttempt(),
+              todayScheduleRendered: false,
+            },
+          })
         }
         return { status: responseStatus }
       } catch (error) {
         const errorDiagnostic = getErrorDiagnostic(error)
         const modelCalledBeforeFailure = Boolean(errorDiagnostic?.modelCalled)
-        const previousValidOutputKept = Boolean(currentCache.output)
+        const previousValidOutputKept = currentCacheUsableForCurrentDate && !manualAiButtonClicked
         const failedAt = new Date().toISOString()
         const safeError = sanitizeDiagnosticMessage(
           error instanceof Error ? error.message : 'Unable to refresh AI insights.',
@@ -6470,6 +8271,40 @@ function App() {
           : failedResponseParsing.schemaValidationFailureReason
             ? 'failed-schema-validation'
             : 'failed-request'
+        const contractFailureReason = modelCalledBeforeFailure
+          ? failedResponseParsing.parseFailureReason ||
+            failedResponseParsing.schemaValidationFailureReason ||
+            safeError
+          : safeError || 'model_not_called'
+        updateAiOutputContractDiagnostic({
+          timing: {
+            endpointCompletedAt: failedAt,
+            modelCallCompletedAt: modelCalledBeforeFailure ? failedAt : null,
+            attemptFinishedAt: failedAt,
+          },
+          endpoint: {
+            called: true,
+            status: Number.isFinite(Number(errorDiagnostic?.endpointStatus))
+              ? Number(errorDiagnostic.endpointStatus)
+              : null,
+            failureReason: modelCalledBeforeFailure ? null : safeError,
+          },
+          model: {
+            called: modelCalledBeforeFailure,
+            failureReason: modelCalledBeforeFailure ? null : contractFailureReason,
+          },
+          validation: {
+            passed: false,
+            failureReasons: getUniqueDiagnosticReasons([contractFailureReason]),
+            duplicateFailureReasons: [],
+          },
+          mergeRender: {
+            mergeAttempted: false,
+            mergeCompleted: false,
+            renderedOutputCount: getRenderedAiOutputCountForAttempt(),
+            todayScheduleRendered: false,
+          },
+        })
         lastAiPipelineAttemptRef.current = {
           ...lastAiPipelineAttemptRef.current,
           manualRefreshFinishedAt: failedAt,
@@ -6488,6 +8323,17 @@ function App() {
           manualRefreshResult: failedResult,
           failureReason: safeError,
         }
+        updateRulesDecision({
+          decision,
+          aiRun: {
+            endpointCalled: true,
+            modelCalled: modelCalledBeforeFailure,
+            endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+            parsePassed: failedResponseParsing.parseAttempted ? Boolean(failedResponseParsing.parsePassed) : null,
+            validationPassed: false,
+            failureReason: safeError,
+          },
+        })
         aiRefreshDiagnosticCountersRef.current = {
           ...aiRefreshDiagnosticCountersRef.current,
           lastFailedRefreshAt: failedAt,
@@ -6523,21 +8369,51 @@ function App() {
           whyAiDidNotRefresh: safeError,
           lastDecision: 'model-request-failed',
         })
+        finishCurrentAttempt({
+          phase: 'failed',
+          decision: {
+            ...decision,
+            reason: failedResult === 'failed-parse' ? 'failed_parse' : 'failed_endpoint',
+          },
+          network: {
+            endpointCalled: true,
+            endpointStatus: lastAiPipelineAttemptRef.current.endpointStatus ?? null,
+          },
+          result: {
+            parsePassed: failedResponseParsing.parseAttempted ? Boolean(failedResponseParsing.parsePassed) : null,
+            validationPassed: false,
+            mergeCompleted: false,
+            renderedOutputCount: getRenderedAiOutputCountForAttempt(),
+            successfulRefreshTimeUpdated: false,
+          },
+          failureReason: safeError,
+        })
         return { status: 'error', reason: 'request_failed' }
       } finally {
         aiInsightRefreshInProgressRef.current = false
+        updateCurrentAttempt({
+          gates: {
+            aiInFlight: false,
+          },
+        })
       }
     },
     [
+      appendAiRefreshAttempt,
       aiInsightInput,
       aiInlineFixtureResult.enabled,
+      aiInputDiagnostic.includedCardsCount,
       aiInputDiagnostic.maxInlineInsights,
       aiSemanticDiff,
       aiUsageSettings,
       allTabSuggestions,
       currentAIInsightInputSummary,
+      getAiRefreshGateSnapshot,
       mandatoryAiTargetIds,
       semanticHash,
+      updateAiOutputContractDiagnostic,
+      updateAiRefreshAttempt,
+      updateAiRefreshRulesDiagnostic,
     ],
   )
 
@@ -6547,219 +8423,73 @@ function App() {
 
   useEffect(() => {
     const pendingIntegrationRefresh = pendingIntegrationAiRefreshRef.current
-    const effectTriggerSource = pendingIntegrationRefresh
-      ? AI_REFRESH_TRIGGER_SOURCES.integrationRefresh
-      : AI_REFRESH_TRIGGER_SOURCES.automaticWatcher
-    const semanticHashRequiredForThisTrigger = true
-    const clearPendingIntegrationRefresh = () => {
-      if (pendingIntegrationRefresh && pendingIntegrationAiRefreshRef.current === pendingIntegrationRefresh) {
-        pendingIntegrationAiRefreshRef.current = null
-      }
-    }
-    const writeAutoTrace = (patch = {}) => {
-      const currentCache = aiInsightCacheRef.current
-      const latestInputSummary = currentAIInsightInputSummaryRef.current ?? {}
-      const latestSemanticDiff = aiSemanticDiffRef.current ?? {}
-      const checkedAt = new Date().toISOString()
-      const previousSemanticHash = currentCache.semanticHash || currentCache.previousSemanticHash || ''
-      const semanticHashChangedForThisCheck = Boolean(previousSemanticHash && previousSemanticHash !== semanticHash)
-
-      aiRefreshDiagnosticCountersRef.current = {
-        ...aiRefreshDiagnosticCountersRef.current,
-        watcherTickCountSinceLoad:
-          aiRefreshDiagnosticCountersRef.current.watcherTickCountSinceLoad + 1,
-        aiRefreshCheckCountSinceLoad:
-          aiRefreshDiagnosticCountersRef.current.aiRefreshCheckCountSinceLoad + 1,
-        aiEligibilityCheckCountSinceLoad:
-          aiRefreshDiagnosticCountersRef.current.aiEligibilityCheckCountSinceLoad + 1,
-        lastRefreshCheckAt: checkedAt,
-        lastDecision: patch.lastDecision || aiRefreshDiagnosticCountersRef.current.lastDecision,
-        currentRefreshDecision: {
-          checkedAt,
-          triggerSource: patch.triggerSource || effectTriggerSource,
-          allowed: Boolean(patch.allowed),
-          blockedReason: patch.blockedReason || patch.whyAiDidNotRefresh || null,
-          apiCallHappened: false,
-        },
-      }
-      recordAiRefreshCallerTrace(aiRefreshCallerTraceRef, {
-        triggerSource: patch.triggerSource || effectTriggerSource,
-        caller: 'src/App.jsx:automaticAIRefreshEffect',
-        reason: patch.aiRefreshReason || 'automatic_check',
-        semanticHash,
-        previousSemanticHash,
-        hashChanged: semanticHashChangedForThisCheck,
-        allowed: Boolean(patch.allowed),
-        blockedReason: patch.blockedReason || patch.whyAiDidNotRefresh || '',
-        cooldownBlocked: Boolean(patch.cooldownBlocked),
-        manualRefresh: false,
-        apiCallHappened: false,
-        forceRefresh: false,
-        bypassedSemanticHash: false,
-        bypassedCooldown: false,
-        semanticHashRequiredForThisTrigger,
-      })
-      const nextTrace = {
-        ...getRefreshTraceBase({
-          currentSemanticHash: semanticHash,
-          previousSemanticHash,
-          lastAiRefreshAt: lastAutomaticAiRefreshAtRef.current || currentCache.generatedAt || null,
-          manualRefresh: false,
-        }),
-        previousAIInsightInputSummary: currentCache.inputSummary ?? null,
-        currentAIInsightInputSummary: latestInputSummary,
-        ...latestSemanticDiff,
-        triggerSource: effectTriggerSource,
-        manualAiButtonClicked: false,
-        integrationRefreshTriggered: effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.integrationRefresh,
-        automaticWatcherTriggered: effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticWatcher,
-        forceRefresh: false,
-        bypassedSemanticHash: false,
-        bypassedCooldown: false,
-        semanticHashRequiredForThisTrigger,
-        refreshAllowed: Boolean(patch.allowed),
-        blockedReason: patch.blockedReason || patch.whyAiDidNotRefresh || null,
-        ...patch,
-      }
-
-      aiRefreshTraceRef.current = nextTrace
-      setAiRefreshTraceDiagnostic(nextTrace)
-      clearPendingIntegrationRefresh()
-    }
-
-    if (!aiInputDiagnostic.includedCardsCount) {
-      writeAutoTrace({
-        aiRefreshReason: 'no_ai_input_cards',
-        semanticDiffSummary: 'No compact planning cards are available for AI input; automatic refresh skipped.',
-        lastDecision: 'skipped-no-semantic-change',
-        blockedReason: 'no_ai_input_cards',
-      })
+    if (!pendingIntegrationRefresh?.completedAt) {
       return
     }
 
+    const effectTriggerSource = normalizeAiRefreshTrigger(
+      pendingIntegrationRefresh.triggerSource,
+      false,
+    )
     const currentCache = aiInsightCacheRef.current
+    const previousSemanticHash =
+      pendingIntegrationRefresh.previousSemanticHash ||
+      currentCache.semanticHash ||
+      currentCache.previousSemanticHash ||
+      ''
 
-    if (aiInlineFixtureResult.enabled) {
-      writeAutoTrace({
-        aiRefreshReason: 'dev_inline_fixture',
-        semanticDiffSummary: 'AI inline fixture is enabled; automatic model refresh is bypassed.',
-        whyAiDidNotRefresh: 'Dev inline fixture is active.',
-        lastDecision: 'skipped-no-semantic-change',
-        blockedReason: 'dev_inline_fixture',
-      })
-      setAiInsightRuntimeState((currentState) => ({
-        ...currentState,
-        status: 'cached',
-        isRefreshing: false,
-        lastError: '',
-        lastRefreshReason: 'dev_inline_fixture',
-        cacheHit: Boolean(currentCache.output),
-      }))
-      return
-    }
+    pendingIntegrationAiRefreshRef.current = null
+    updateAiRefreshRulesDiagnostic({
+      localDate: aiInsightInput.localDate || formatLocalDateKey(new Date()),
+      trigger: effectTriggerSource,
+      allRefreshClicked:
+        effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh ||
+        effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+      manualAiClicked: false,
+      automaticSourceRefreshRan: effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh,
+      lastDailyAllRefreshAiRunLocalDate: currentCache.lastDailyAllRefreshAiRunLocalDate ?? null,
+      firstDailyAllRefreshAiAlreadySucceeded:
+        (currentCache.lastDailyAllRefreshAiRunLocalDate ?? null) === (aiInsightInput.localDate || formatLocalDateKey(new Date())),
+      sourceRefresh: {
+        ran: true,
+        cardsRebuiltAfterSourceRefresh: true,
+      },
+      planningHash: {
+        previous: previousSemanticHash || null,
+        current: semanticHash || null,
+        changed: !previousSemanticHash || previousSemanticHash !== semanticHash,
+        checked: effectTriggerSource !== AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+        bypassed: effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+      },
+    })
 
-    if (currentCache.semanticHash === semanticHash && currentCache.output) {
-      writeAutoTrace({
-        aiRefreshReason: 'cache_hit',
-        semanticDiffSummary: 'No meaningful planning context changes; reused cached AI output.',
-        whyAiDidNotRefresh: 'The cached AI output matches the current semantic hash.',
-        reasonItWouldHaveRefreshedBeforeFix:
-          'The previous auto effect could still re-run after minute-level app ticks because callback dependencies changed.',
-        lastDecision: 'reused-cache',
-        blockedReason: 'cache_matches_current_semantic_hash',
-      })
-      setAiInsightRuntimeState((currentState) => ({
-        ...currentState,
-        status: 'cached',
-        isRefreshing: false,
-        lastError: '',
-        lastRefreshReason: 'cache_hit',
-        cacheHit: true,
-      }))
-      return
-    }
-
-    if (!getOpenAiConfigured(backendStatusRef.current)) {
-      writeAutoTrace({
-        aiRefreshReason: 'openai_not_configured',
-        semanticDiffSummary: 'OpenAI is not configured in the local backend; automatic AI refresh skipped.',
-        whyAiDidNotRefresh: currentCache.output
-          ? 'OpenAI is not configured; preserving the last cached AI output.'
-          : 'OpenAI is not configured and no cached AI output exists.',
-        lastDecision: currentCache.output ? 'reused-cache' : 'skipped-no-semantic-change',
-        blockedReason: 'openai_not_configured',
-      })
-      setAiInsightRuntimeState((currentState) => ({
-        ...currentState,
-        status: currentCache.output ? 'cached' : 'idle',
-        isRefreshing: false,
-        lastRefreshReason: 'openai_not_configured',
-        cacheHit: false,
-      }))
-      return
-    }
-
-    if (
-      effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticWatcher &&
-      !AI_AUTO_REFRESH_ENABLED &&
-      currentCache.output
-    ) {
-      writeAutoTrace({
-        aiRefreshReason: 'auto_refresh_disabled',
-        semanticDiffSummary: aiSemanticDiffRef.current?.semanticDiffSummary ||
-          'Automatic AI refresh is disabled; manual refresh remains available.',
-        whyAiDidNotRefresh:
-          'Automatic AI refresh is disabled by the safety gate; cached AI output is preserved until manual refresh.',
-        lastDecision: 'skipped-no-semantic-change',
-        blockedReason: 'auto_refresh_disabled',
-      })
-      setAiInsightRuntimeState((currentState) => ({
-        ...currentState,
-        status: currentCache.output ? 'cached' : currentState.status,
-        isRefreshing: false,
-        lastRefreshReason: 'auto_refresh_disabled',
-        cacheHit: Boolean(currentCache.output),
-      }))
-      return
-    }
-
-    if (!currentCache.output && startupAiRefreshAttemptedRef.current) {
-      writeAutoTrace({
-        aiRefreshReason: 'startup_missing_cache_already_attempted',
-        semanticDiffSummary: 'Startup AI refresh for missing cache already ran once; not retrying automatically.',
-        whyAiDidNotRefresh: 'Startup missing-cache refresh is one-shot to prevent repeated automatic calls.',
-        lastDecision: 'skipped-no-semantic-change',
-        blockedReason: 'startup_missing_cache_already_attempted',
-      })
-      return
-    }
-
-    if (!currentCache.output) {
-      startupAiRefreshAttemptedRef.current = true
-    }
-
-    clearPendingIntegrationRefresh()
     void refreshNotificationAiInsightsRef.current?.({
       manual: false,
       triggerSource: effectTriggerSource,
-      previousSemanticHashOverride: pendingIntegrationRefresh?.previousSemanticHash || '',
-      reason: currentCache.semanticHash ? 'semantic_change' : 'initial_missing_cache',
+      previousSemanticHashOverride: previousSemanticHash,
+      reason:
+        effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh
+          ? 'first_daily_refresh'
+          : 'source_refresh',
     })
   }, [
-      aiInputDiagnostic.includedCardsCount,
-    aiInlineFixtureResult.enabled,
-    aiSemanticDiffHash,
-    backendStatus.status,
+    aiInsightInput.localDate,
     currentAIInsightInputSummaryHash,
     integrationRefreshCheckToken,
     semanticHash,
+    updateAiRefreshRulesDiagnostic,
   ])
 
   const getManualAiReadiness = useCallback(() => {
     const currentCards = allTabSuggestionsRef.current ?? []
     const currentInputDiagnostic = aiInputDiagnosticRef.current ?? {}
-    const sourceRefreshInFlight = Boolean(sharedSourceRefreshPromise || feedStateRef.current?.isRefreshing)
-    const cardRebuildInFlight = Boolean(pendingIntegrationAiRefreshRef.current)
+    const devBlockers = import.meta.env?.DEV ? devAiRefreshBlockersRef.current : {}
+    const sourceRefreshInFlight = Boolean(
+      sharedSourceRefreshPromise ||
+        feedStateRef.current?.isRefreshing ||
+        devBlockers.sourceRefreshInFlight,
+    )
+    const cardRebuildInFlight = Boolean(pendingIntegrationAiRefreshRef.current || devBlockers.cardRebuildInFlight)
     const aiMergeInFlight = Boolean(
       aiInsightRuntimeStateRef.current?.status === 'updated' &&
         aiInsightCacheRef.current?.generatedAt &&
@@ -6767,23 +8497,263 @@ function App() {
     )
 
     return {
+      aiInFlight: Boolean(aiInsightRefreshInProgressRef.current || devBlockers.aiInFlight),
       deterministicCardsReady: Boolean(
         currentCards.length &&
-          Number(currentInputDiagnostic.includedCardsCount) > 0,
+          Number(currentInputDiagnostic.includedCardsCount) > 0 &&
+          !devBlockers.cardsNotReady,
       ),
       sourceRefreshInFlight,
       cardRebuildInFlight,
       aiMergeInFlight,
-      openAiConfigured: getOpenAiConfigured(backendStatusRef.current),
+      openAiConfigured: Boolean(getOpenAiConfigured(backendStatusRef.current) && !devBlockers.openAiMissing),
     }
   }, [])
 
+  const buildAiRefreshHealthSnapshot = useCallback(() => {
+    const capturedAt = new Date().toISOString()
+    const currentCache = aiInsightCacheRef.current ?? {}
+    const currentSummary = currentAIInsightInputSummaryRef.current ?? null
+    const currentCards = allTabSuggestionsRef.current ?? []
+    const readiness = getManualAiReadiness()
+    const manualAiBlockedReasons = getManualAiBlockedReasons(readiness)
+    const lastRefreshAt = lastAutomaticAiRefreshAtRef.current || currentCache.generatedAt || null
+    const lastRefreshDate = lastRefreshAt ? new Date(lastRefreshAt) : null
+    const cooldownUntilDate =
+      lastRefreshDate && !Number.isNaN(lastRefreshDate.getTime())
+        ? new Date(lastRefreshDate.getTime() + AI_AUTO_REFRESH_COOLDOWN_MS)
+        : null
+    const cooldownActive = Boolean(
+      getAiRefreshGateSnapshot({ cooldownActive: null }).cooldownActive ||
+        (cooldownUntilDate && cooldownUntilDate.getTime() > Date.now()),
+    )
+    const debounceUntilMs = lastSourceRefreshRequestAtRef.current + SOURCE_REFRESH_DEBOUNCE_MS
+    const debounceActive = Boolean(
+      lastSourceRefreshRequestAtRef.current &&
+        debounceUntilMs > Date.now(),
+    )
+    const currentPlanningHash = currentSemanticHashRef.current || semanticHash || null
+    const previousPlanningHash = currentCache.semanticHash || currentCache.previousSemanticHash || null
+    const localStorageFlags = typeof window !== 'undefined'
+      ? {
+          fixtureMode: getStoredValue(window.localStorage, AI_INLINE_FIXTURE_STORAGE_KEY),
+          autoRefreshDisabled: getStoredValue(window.localStorage, 'northline-source-auto-refresh-v1'),
+          lastDailyAllRefreshAiRunLocalDate: currentCache.lastDailyAllRefreshAiRunLocalDate ?? null,
+          otherAiRefreshKeys: getStorageRefreshKeys(window.localStorage, [
+            AI_INLINE_FIXTURE_STORAGE_KEY,
+            'northline-source-auto-refresh-v1',
+          ]),
+        }
+      : {
+          fixtureMode: null,
+          autoRefreshDisabled: null,
+          lastDailyAllRefreshAiRunLocalDate: currentCache.lastDailyAllRefreshAiRunLocalDate ?? null,
+          otherAiRefreshKeys: {},
+        }
+    const sessionStorageFlags = typeof window !== 'undefined'
+      ? {
+          otherAiRefreshKeys: getStorageRefreshKeys(window.sessionStorage, [NORTHLINE_TAB_ID_STORAGE_KEY]),
+        }
+      : { otherAiRefreshKeys: {} }
+    const sourceSnapshots = sourceSnapshotCacheRef.current?.snapshots ?? {}
+    const todayScheduleCard = currentCards.find((card) =>
+      getDeterministicCardInlineKind(card) === 'today_schedule',
+    ) ?? null
+    const lookAheadCard = currentCards.find((card) =>
+      getDeterministicCardInlineKind(card) === 'lookahead_schedule',
+    ) ?? null
+    const todayScheduleCardReady = Boolean(todayScheduleCard)
+    const lookAheadCardReady = Boolean(lookAheadCard)
+    const aiContextReady = Boolean(
+      readiness.deterministicCardsReady &&
+        currentSummary &&
+        currentPlanningHash,
+    )
+    const appLocalDate = currentSummary?.localDate || aiInsightInput.localDate || formatLocalDateKey(new Date())
+    const latestAttempt = lastAiPipelineAttemptRef.current ?? {}
+    const aiOutputTargetIds = [
+      ...(Array.isArray(latestAttempt.targetCardIds) ? latestAttempt.targetCardIds : []),
+      ...(Array.isArray(currentCache.output?.aiOutputTargetIds) ? currentCache.output.aiOutputTargetIds : []),
+    ].map((id) => String(id ?? '').trim()).filter((id, index, list) => id && list.indexOf(id) === index)
+    const staleTargetIds = [
+      ...(Array.isArray(latestAttempt.staleTargetIds) ? latestAttempt.staleTargetIds : []),
+      ...aiOutputTargetIds.filter((id) => {
+        const match = id.match(/^schedule-(?:today|lookahead)-(\d{4}-\d{2}-\d{2})$/)
+        return Boolean(match && match[1] !== appLocalDate)
+      }),
+    ].filter((id, index, list) => id && list.indexOf(id) === index)
+    const repairedTargetIds = Array.isArray(latestAttempt.repairedTargetIds)
+      ? latestAttempt.repairedTargetIds
+      : []
+    const cacheAllowedForTrigger = Boolean(
+      latestAttempt.triggerSource !== AI_REFRESH_TRIGGER_SOURCES.manualAiButton &&
+        currentCache.output &&
+        currentCache.localDate === appLocalDate,
+    )
+    const manualRefreshUsedCache = Boolean(
+      latestAttempt.triggerSource === AI_REFRESH_TRIGGER_SOURCES.manualAiButton &&
+        !latestAttempt.endpointRequested &&
+        aiInsightRuntimeStateRef.current?.cacheHit,
+    )
+    const validationFailureReasons = getUniqueDiagnosticReasons([
+      ...(Array.isArray(currentCache.output?.failureReasonCodes) ? currentCache.output.failureReasonCodes : []),
+      ...(Array.isArray(currentCache.output?.outputIncompleteReasons) ? currentCache.output.outputIncompleteReasons : []),
+      latestAttempt.validationFailureReason,
+      latestAttempt.failureReason,
+    ])
+    const dateTargetDiagnostic = {
+      timezone: APP_LOCAL_TIMEZONE,
+      nowIso: capturedAt,
+      localDate: appLocalDate,
+      dateKeys: {
+        appLocalDate,
+        deterministicCardsLocalDate:
+          todayScheduleCard?.sourcePayload?.scheduleContext?.today?.date ??
+          String(todayScheduleCard?.id ?? '').match(/^schedule-today-(\d{4}-\d{2}-\d{2})$/)?.[1] ??
+          null,
+        aiInputLocalDate: aiInsightInput.localDate ?? null,
+        semanticHashLocalDate: currentSummary?.localDate ?? null,
+        aiCacheLocalDate: currentCache.localDate || currentCache.inputSummary?.localDate || null,
+        lastDailyAllRefreshAiRunLocalDate: currentCache.lastDailyAllRefreshAiRunLocalDate ?? null,
+      },
+      todaySchedule: {
+        currentCardId: todayScheduleCard ? String(todayScheduleCard.id ?? '') : null,
+        requiredCardId: `schedule-today-${appLocalDate}`,
+        aiOutputTargetIds,
+        staleTargetIds,
+        repairedTargetIds,
+      },
+      cacheUse: {
+        manualRefreshUsedCache,
+        cacheAllowedForTrigger,
+        cacheInvalidatedForLocalDateMismatch: Boolean(
+          currentCache.output &&
+            appLocalDate &&
+            (currentCache.localDate || currentCache.inputSummary?.localDate) &&
+            (currentCache.localDate || currentCache.inputSummary?.localDate) !== appLocalDate,
+        ),
+        cacheSemanticHash: currentCache.semanticHash || null,
+        currentSemanticHash: currentPlanningHash,
+      },
+      validation: {
+        passed: Boolean(
+          !staleTargetIds.length &&
+            (
+              latestAttempt.productValidationPassed ||
+              (
+                currentCache.output?.isValid &&
+                (currentCache.localDate || currentCache.inputSummary?.localDate) === appLocalDate
+              )
+            ),
+        ),
+        failureReasons: validationFailureReasons,
+      },
+    }
+
+    return {
+      capturedAt,
+      localDate: appLocalDate,
+      canManualAiRefreshRunNow: manualAiBlockedReasons.length === 0,
+      manualAiBlockedReasons,
+      dateTargetDiagnostic,
+      runtimeLocks: {
+        aiInFlight: readiness.aiInFlight,
+        sourceRefreshInFlight: readiness.sourceRefreshInFlight,
+        cardRebuildInFlight: readiness.cardRebuildInFlight,
+        aiMergeInFlight: readiness.aiMergeInFlight,
+      },
+      timersAndCooldowns: {
+        cooldownActive,
+        cooldownUntil: cooldownActive && cooldownUntilDate ? cooldownUntilDate.toISOString() : null,
+        debounceActive,
+        throttleActive: debounceActive,
+        nextAllowedAiRunAt: cooldownActive && cooldownUntilDate ? cooldownUntilDate.toISOString() : null,
+      },
+      readiness: {
+        openAiConfigured: readiness.openAiConfigured,
+        deterministicCardsReady: readiness.deterministicCardsReady,
+        todayScheduleCardReady,
+        lookAheadCardReady,
+        aiContextReady,
+        sourceSnapshotsReady: Boolean(
+          latestSourceRefreshSummaryRef.current ||
+            Object.keys(sourceSnapshots).length ||
+            sourceAutoRefreshStateRef.current.lastSourceRefreshCompletedAt,
+        ),
+      },
+      lastStates: {
+        lastAiAttemptAt: currentCache.lastAiAttemptedAt ?? null,
+        lastAiSuccessAt: currentCache.lastAiSuccessfulRefreshAt ?? currentCache.generatedAt ?? null,
+        lastAiFailureAt: aiRefreshDiagnosticCountersRef.current.lastFailedRefreshAt ?? null,
+        lastAiFailureReason:
+          currentCache.lastError ||
+          aiRefreshRulesDiagnosticRef.current.aiRun?.failureReason ||
+          aiManualRefreshDiagnosticRef.current.failureReason ||
+          null,
+        lastAutomaticRefreshAt: lastAutomaticNotificationAiRefreshAtRef.current,
+        lastSourceRefreshAt:
+          sourceAutoRefreshStateRef.current.lastSourceRefreshCompletedAt ||
+          refreshDiagnostic.lastRefreshFinishedAt ||
+          null,
+        lastCardRebuildAt:
+          aiRefreshRulesDiagnosticRef.current.sourceRefresh?.cardsRebuiltAfterSourceRefresh
+            ? aiRefreshRulesDiagnosticRef.current.sourceRefresh.completedAt ?? null
+            : aiRefreshRulesDiagnosticRef.current.sourceRefresh?.completedAt ?? null,
+      },
+      localStorageFlags,
+      sessionStorageFlags,
+      planningHash: {
+        current: currentPlanningHash,
+        previous: previousPlanningHash,
+        changed:
+          currentPlanningHash && previousPlanningHash
+            ? currentPlanningHash !== previousPlanningHash
+            : null,
+      },
+      browserState: {
+        origin: typeof window !== 'undefined' ? window.location.origin : '',
+        loadedAt: browserLoadedAtRef.current,
+        buildId:
+          import.meta.env?.VITE_BUILD_ID ||
+          import.meta.env?.VITE_GIT_SHA ||
+          null,
+        serviceWorkerControlled: Boolean(
+          typeof navigator !== 'undefined' && navigator.serviceWorker?.controller,
+        ),
+        visibilityState: typeof document !== 'undefined' ? document.visibilityState : 'unknown',
+        tabId: northlineTabIdRef.current,
+      },
+    }
+  }, [
+    aiInsightInput.localDate,
+    getAiRefreshGateSnapshot,
+    getManualAiReadiness,
+    refreshDiagnostic.lastRefreshFinishedAt,
+    semanticHash,
+  ])
+
   const waitForManualAiReadiness = useCallback(async (initialCardsHash) => {
     if (sharedSourceRefreshPromise) {
+      let sourceRefreshSettled = false
+
       try {
-        await sharedSourceRefreshPromise
+        await Promise.race([
+          sharedSourceRefreshPromise
+            .catch(() => null)
+            .then(() => {
+              sourceRefreshSettled = true
+            }),
+          new Promise((resolve) => window.setTimeout(resolve, MANUAL_AI_READINESS_WAIT_TIMEOUT_MS)),
+        ])
       } catch {
         // The refresh path records source failures separately; manual AI will report readiness/backend state below.
+      }
+
+      if (!sourceRefreshSettled && sharedSourceRefreshPromise) {
+        return {
+          ...getManualAiReadiness(),
+          sourceRefreshWaitTimedOut: true,
+        }
       }
     }
 
@@ -6817,22 +8787,89 @@ function App() {
       await new Promise((resolve) => window.setTimeout(resolve, 100))
     }
 
-    return getManualAiReadiness()
+    const finalReadiness = getManualAiReadiness()
+
+    return {
+      ...finalReadiness,
+      sourceRefreshWaitTimedOut: Boolean(finalReadiness.sourceRefreshInFlight),
+      cardRebuildWaitTimedOut: Boolean(finalReadiness.cardRebuildInFlight),
+    }
   }, [getManualAiReadiness])
+
+  useEffect(() => {
+    if (!import.meta.env?.DEV || typeof window === 'undefined') {
+      return undefined
+    }
+
+    const publishHealthSnapshot = () => {
+      const snapshot = buildAiRefreshHealthSnapshot()
+      const historyEntry = getAiRefreshHealthHistoryEntry(snapshot)
+
+      window.__NORTHLINE_AI_REFRESH_HEALTH__ = snapshot
+      window.__NORTHLINE_AI_DATE_TARGET_DIAGNOSTIC__ = snapshot.dateTargetDiagnostic
+      setAiRefreshHealthSnapshot(snapshot)
+      setAiRefreshHealthHistory((currentHistory) => {
+        const nextHistory = [...currentHistory, historyEntry].slice(-AI_REFRESH_HEALTH_HISTORY_LIMIT)
+        window.__NORTHLINE_AI_REFRESH_HEALTH_HISTORY__ = nextHistory
+        return nextHistory
+      })
+    }
+
+    publishHealthSnapshot()
+
+    const intervalId = window.setInterval(publishHealthSnapshot, AI_REFRESH_HEALTH_INTERVAL_MS)
+
+    return () => window.clearInterval(intervalId)
+  }, [
+    aiRefreshHealthTick,
+    aiRefreshRulesDiagnosticVersion,
+    aiInsightCache,
+    aiInsightRuntimeState,
+    backendStatus,
+    buildAiRefreshHealthSnapshot,
+    feedState,
+    refreshDiagnostic,
+    sourceAutoRefreshState,
+    sourceSnapshotCache,
+  ])
 
   const handleRefreshAiInsights = useCallback(() => {
     const clickedAt = new Date().toISOString()
     const readinessAtClick = getManualAiReadiness()
+    const manualDecision = getAiRefreshDecision({
+      triggerSource: AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+      semanticHashChanged: false,
+    })
+    const manualPlanningHash = {
+      previous: aiInsightCacheRef.current.semanticHash || aiInsightCacheRef.current.previousSemanticHash || null,
+      current: semanticHash || null,
+      changedFields: [],
+    }
+    const manualAttempt = appendAiRefreshAttempt({
+      startedAt: clickedAt,
+      trigger: AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+      phase: 'clicked',
+      decision: manualDecision,
+      gates: getAiRefreshGateSnapshot({
+        hashChanged: null,
+        alreadyRefreshedToday:
+          (aiInsightCacheRef.current.lastDailyAllRefreshAiRunLocalDate ?? null) ===
+            (aiInsightInput.localDate || formatLocalDateKey(new Date())),
+        cooldownActive: false,
+      }),
+      planningHash: manualPlanningHash,
+    })
+    const manualAttemptId = manualAttempt.attemptId
+    const readinessBlockedReasonsAtClick = getManualAiBlockedReasons(readinessAtClick)
+    const manualClickCount = aiManualRefreshDiagnosticRef.current.clickCountSinceLoad + 1
     const shouldQueueForCards = Boolean(
-      !readinessAtClick.deterministicCardsReady ||
-        readinessAtClick.sourceRefreshInFlight ||
+      readinessAtClick.sourceRefreshInFlight ||
         readinessAtClick.cardRebuildInFlight,
     )
 
     aiManualRefreshDiagnosticRef.current = {
       ...createInitialAiManualRefreshDiagnostic(),
-      ...aiManualRefreshDiagnosticRef.current,
-      clickCountSinceLoad: aiManualRefreshDiagnosticRef.current.clickCountSinceLoad + 1,
+      clickCountSinceLoad: manualClickCount,
       lastClick: {
         clickedAt,
         forceRefresh: true,
@@ -6842,16 +8879,167 @@ function App() {
       readinessAtClick,
       queuedAfterCardRebuild: shouldQueueForCards,
       queuedRunStartedAt: null,
-      failureStage: readinessAtClick.openAiConfigured ? 'none' : 'readiness',
-      failureReason: readinessAtClick.openAiConfigured ? null : 'OpenAI is not configured.',
+      failureStage: readinessBlockedReasonsAtClick.length ? 'readiness' : 'none',
+      failureReason: readinessBlockedReasonsAtClick.join(' | ') || null,
+    }
+    setAiRefreshHealthTick((currentTick) => currentTick + 1)
+    updateAiRefreshRulesDiagnostic({
+      localDate: aiInsightInput.localDate || formatLocalDateKey(new Date()),
+      trigger: AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+      allRefreshClicked: false,
+      manualAiClicked: true,
+      automaticSourceRefreshRan: false,
+      lastDailyAllRefreshAiRunLocalDate:
+        aiInsightCacheRef.current.lastDailyAllRefreshAiRunLocalDate ?? null,
+      firstDailyAllRefreshAiAlreadySucceeded:
+        (aiInsightCacheRef.current.lastDailyAllRefreshAiRunLocalDate ?? null) ===
+          (aiInsightInput.localDate || formatLocalDateKey(new Date())),
+      sourceRefresh: {
+        ran: false,
+        succeeded: null,
+        completedAt: null,
+        cardsRebuiltAfterSourceRefresh: false,
+      },
+      planningHash: {
+        previous: aiInsightCacheRef.current.semanticHash || aiInsightCacheRef.current.previousSemanticHash || null,
+        current: semanticHash || null,
+        changed: Boolean(
+          (aiInsightCacheRef.current.semanticHash || aiInsightCacheRef.current.previousSemanticHash) &&
+            (aiInsightCacheRef.current.semanticHash || aiInsightCacheRef.current.previousSemanticHash) !== semanticHash,
+        ),
+        checked: false,
+        bypassed: true,
+      },
+      decision: {
+        shouldRunAi: true,
+        reason: 'manual_ai_forced',
+        bypassedHash: true,
+        bypassedCooldown: true,
+        hashChecked: false,
+        cooldownChecked: false,
+      },
+      aiRun: {
+        endpointCalled: false,
+        modelCalled: false,
+        endpointStatus: null,
+        parsePassed: null,
+        validationPassed: null,
+        mergeCompleted: false,
+        renderedOutputCount: 0,
+        successfulRefreshTimeUpdated: false,
+        failureReason: null,
+      },
+    })
+
+    if (readinessAtClick.aiInFlight) {
+      aiManualRefreshDiagnosticRef.current = {
+        ...aiManualRefreshDiagnosticRef.current,
+        failureStage: 'in-flight',
+        failureReason: 'AI refresh is already in flight.',
+      }
+      updateAiRefreshRulesDiagnostic({
+        decision: {
+          shouldRunAi: false,
+          reason: 'blocked_in_flight',
+          bypassedHash: true,
+          bypassedCooldown: true,
+          hashChecked: false,
+          cooldownChecked: false,
+        },
+        aiRun: {
+          failureReason: 'AI refresh is already in flight.',
+        },
+      })
+      updateAiRefreshAttempt(manualAttemptId, {
+        phase: 'blocked',
+        finishedAt: new Date().toISOString(),
+        decision: {
+          ...manualDecision,
+          shouldRunAi: false,
+          reason: 'blocked_in_flight',
+        },
+        gates: {
+          ...getAiRefreshGateSnapshot({ hashChanged: null, cooldownActive: false }),
+          aiInFlight: true,
+        },
+        planningHash: manualPlanningHash,
+        failureReason: 'AI refresh is already in flight.',
+      })
+      setAiRefreshHealthTick((currentTick) => currentTick + 1)
+      return
+    }
+
+    if (!readinessAtClick.openAiConfigured || !readinessAtClick.deterministicCardsReady) {
+      const blockedReason = readinessAtClick.openAiConfigured
+        ? 'Deterministic cards were not ready for AI input.'
+        : 'OpenAI is not configured.'
+
+      updateAiRefreshRulesDiagnostic({
+        decision: {
+          shouldRunAi: false,
+          reason: readinessAtClick.openAiConfigured ? 'blocked_no_cards_ready' : 'blocked_missing_openai_config',
+          bypassedHash: true,
+          bypassedCooldown: true,
+          hashChecked: false,
+          cooldownChecked: false,
+        },
+        aiRun: {
+          failureReason: blockedReason,
+        },
+      })
+      updateAiRefreshAttempt(manualAttemptId, {
+        phase: 'blocked',
+        finishedAt: new Date().toISOString(),
+        decision: {
+          ...manualDecision,
+          shouldRunAi: false,
+          reason: readinessAtClick.openAiConfigured ? 'blocked_no_cards_ready' : 'blocked_missing_openai_config',
+        },
+        gates: {
+          ...getAiRefreshGateSnapshot({ hashChanged: null, cooldownActive: false }),
+          openAiConfigured: readinessAtClick.openAiConfigured,
+        },
+        planningHash: manualPlanningHash,
+        failureReason: blockedReason,
+      })
+      setAiRefreshHealthTick((currentTick) => currentTick + 1)
+      return
     }
 
     if (manualAiRefreshQueuedRef.current) {
       aiManualRefreshDiagnosticRef.current = {
         ...aiManualRefreshDiagnosticRef.current,
         failureStage: 'in-flight',
-        failureReason: 'Manual AI refresh is already queued.',
+        failureReason: 'Manual AI refresh is already queued after source/card rebuild.',
       }
+      updateAiRefreshRulesDiagnostic({
+        decision: {
+          shouldRunAi: false,
+          reason: 'blocked_manual_queue_in_flight',
+          bypassedHash: true,
+          bypassedCooldown: true,
+          hashChecked: false,
+          cooldownChecked: false,
+        },
+        aiRun: {
+          failureReason: 'Manual AI refresh is already queued after source/card rebuild.',
+        },
+      })
+      updateAiRefreshAttempt(manualAttemptId, {
+        phase: 'blocked',
+        finishedAt: new Date().toISOString(),
+        decision: {
+          ...manualDecision,
+          shouldRunAi: false,
+          reason: 'blocked_manual_queue_in_flight',
+        },
+        gates: {
+          ...getAiRefreshGateSnapshot({ hashChanged: null, cooldownActive: false }),
+        },
+        planningHash: manualPlanningHash,
+        failureReason: 'Manual AI refresh is already queued after source/card rebuild.',
+      })
+      setAiRefreshHealthTick((currentTick) => currentTick + 1)
       return
     }
 
@@ -6867,15 +9055,61 @@ function App() {
           ...aiManualRefreshDiagnosticRef.current,
           readinessAtClick,
           queuedRunStartedAt: shouldQueueForCards ? new Date().toISOString() : null,
-          failureStage: readiness.deterministicCardsReady && readiness.openAiConfigured ? 'none' : 'readiness',
-          failureReason: readiness.openAiConfigured
-            ? readiness.deterministicCardsReady
-              ? null
-              : 'Deterministic cards were not ready for AI input.'
-            : 'OpenAI is not configured.',
+          failureStage: getManualAiBlockedReasons(readiness).length ? 'readiness' : 'none',
+          failureReason: getManualAiBlockedReasons(readiness).join(' | ') || null,
         }
+        setAiRefreshHealthTick((currentTick) => currentTick + 1)
 
-        if (!readiness.openAiConfigured || !readiness.deterministicCardsReady) {
+        if (
+          readiness.aiInFlight ||
+          !readiness.openAiConfigured ||
+          !readiness.deterministicCardsReady ||
+          readiness.sourceRefreshInFlight ||
+          readiness.cardRebuildInFlight
+        ) {
+          const blockedReasons = getManualAiBlockedReasons(readiness)
+          const blockedReason = blockedReasons.join(' | ') || 'Manual AI refresh is blocked by current runtime state.'
+          const blockedDecisionReason = readiness.aiInFlight
+            ? 'blocked_in_flight'
+            : !readiness.openAiConfigured
+              ? 'blocked_missing_openai_config'
+              : !readiness.deterministicCardsReady
+                ? 'blocked_no_cards_ready'
+                : readiness.sourceRefreshInFlight
+                  ? 'blocked_source_refresh_in_flight'
+                  : 'blocked_card_rebuild_in_flight'
+
+          updateAiRefreshRulesDiagnostic({
+            decision: {
+              shouldRunAi: false,
+              reason: blockedDecisionReason,
+              bypassedHash: true,
+              bypassedCooldown: true,
+              hashChecked: false,
+              cooldownChecked: false,
+            },
+            aiRun: {
+              failureReason: blockedReason,
+            },
+          })
+          updateAiRefreshAttempt(manualAttemptId, {
+            phase: 'blocked',
+            finishedAt: new Date().toISOString(),
+            decision: {
+              ...manualDecision,
+              shouldRunAi: false,
+              reason: blockedDecisionReason,
+            },
+            gates: {
+              ...getAiRefreshGateSnapshot({ hashChanged: null, cooldownActive: false }),
+              aiInFlight: readiness.aiInFlight,
+              openAiConfigured: readiness.openAiConfigured,
+              sourceRefreshInFlight: readiness.sourceRefreshInFlight,
+              cardRebuildInFlight: readiness.cardRebuildInFlight,
+            },
+            planningHash: manualPlanningHash,
+            failureReason: blockedReason,
+          })
           return
         }
 
@@ -6883,12 +9117,23 @@ function App() {
           manual: true,
           reason: 'manual',
           triggerSource: AI_REFRESH_TRIGGER_SOURCES.manualAiButton,
+          attemptId: manualAttemptId,
         })
       } finally {
         manualAiRefreshQueuedRef.current = false
+        setAiRefreshHealthTick((currentTick) => currentTick + 1)
       }
     })()
-  }, [getManualAiReadiness, waitForManualAiReadiness])
+  }, [
+    appendAiRefreshAttempt,
+    aiInsightInput.localDate,
+    getAiRefreshGateSnapshot,
+    getManualAiReadiness,
+    semanticHash,
+    updateAiRefreshAttempt,
+    updateAiRefreshRulesDiagnostic,
+    waitForManualAiReadiness,
+  ])
 
   const renderPerformanceDiagnostic = useMemo(() => {
     const sectionCounts = getSectionCounts(visibleSuggestions)
@@ -6936,6 +9181,10 @@ function App() {
           aiInsightRuntimeState.status === 'cached',
       ),
       cacheMatchesCurrentSemanticHash: aiCacheMatchesCurrentSemanticHash,
+      cacheLocalDate: aiCacheLocalDate || null,
+      currentLocalDate: aiInsightInput.localDate || null,
+      cacheLocalDateMatchesCurrent: aiCacheLocalDateMatchesCurrent,
+      cacheInvalidatedForLocalDateMismatch: aiCacheInvalidatedForLocalDateMismatch,
       aiRefreshReason: aiInsightRuntimeState.lastRefreshReason || aiInsightCache.refreshReason || '',
       refreshReason: aiInsightRuntimeState.lastRefreshReason || aiInsightCache.refreshReason || '',
       cooldownBlocked: Boolean(aiRefreshTraceDiagnostic.cooldownBlocked),
@@ -6958,7 +9207,11 @@ function App() {
       aiInsightCache.previousSemanticHash,
       aiInsightCache.refreshReason,
       aiInsightCache.semanticHash,
+      aiCacheInvalidatedForLocalDateMismatch,
+      aiCacheLocalDate,
+      aiCacheLocalDateMatchesCurrent,
       aiCacheMatchesCurrentSemanticHash,
+      aiInsightInput.localDate,
       aiRefreshTraceDiagnostic.cooldownBlocked,
       aiRefreshTraceDiagnostic.lastAiRefreshAt,
       aiRefreshTraceDiagnostic.minutesSinceLastAiRefresh,
@@ -7174,44 +9427,27 @@ function App() {
   const aiSemanticHashDiagnostic = useMemo(() => {
     const volatileFieldsExcluded = collectVolatileFieldPaths(aiInsightInput)
     const aiRefreshBlockedReason = !aiNeedsRefresh
-      ? 'semantic_hash_matches_cache'
-      : !AI_AUTO_REFRESH_ENABLED && aiInsightCache.output
-        ? 'auto_refresh_disabled'
-        : aiInsightRuntimeState.isRefreshing
-          ? 'refresh_in_progress'
-          : ''
+      ? 'planning_hash_unchanged'
+      : aiInsightRuntimeState.isRefreshing
+        ? 'refresh_in_progress'
+        : ''
 
     return {
       semanticHash,
       previousSemanticHash: aiInsightCache.semanticHash || aiInsightCache.previousSemanticHash || '',
       hashChanged: Boolean(aiInsightCache.semanticHash && aiInsightCache.semanticHash !== semanticHash),
-      fieldsIncluded: [
-        'localDate',
-        'todayScheduleSignature',
-        'lookAheadSignature',
-        'activeCardSignatures',
-        'needsReviewCardSignatures',
-        'focusBlockSignatures',
-        'overdueItemSignatures',
-        'passedButIncompleteExamSignatures',
-        'staleWaitingItemSignatures',
-        'healthContextSignature',
-        'weatherImpactSignatures',
-        'examTopicReadinessSignatures',
-      ],
+      fieldsIncluded: [...AI_PLANNING_HASH_INCLUDED_FIELDS_SUMMARY],
       volatileFieldsExcluded,
       semanticDiffSummary: toDiagnosticSummaryList(aiSemanticDiff.semanticDiffSummary),
       aiNeedsRefresh,
       aiRefreshAllowed: Boolean(
         aiNeedsRefresh &&
-          (AI_AUTO_REFRESH_ENABLED || !aiInsightCache.output) &&
           !aiInsightRuntimeState.isRefreshing,
       ),
       aiRefreshBlockedReason,
-      autoRefreshEnabled: AI_AUTO_REFRESH_ENABLED,
+      autoRefreshEnabled: sourceAutoRefreshState.autoRefreshEnabled,
     }
   }, [
-    aiInsightCache.output,
     aiInsightCache.previousSemanticHash,
     aiInsightCache.semanticHash,
     aiInsightInput,
@@ -7219,6 +9455,7 @@ function App() {
     aiNeedsRefresh,
     aiSemanticDiff.semanticDiffSummary,
     semanticHash,
+    sourceAutoRefreshState.autoRefreshEnabled,
   ])
   const aiEnrichmentDiagnostic = useMemo(() => {
     const selectedTargets = renderableAiOutput.cardInsights.map((insight) => {
@@ -7720,6 +9957,7 @@ function App() {
         ? aiRefreshTraceDiagnostic.previousValidOutputKept
         : false
     const latestAiPipelineAttempt = lastAiPipelineAttemptRef.current ?? createInitialAiPipelineAttempt()
+    const currentRulesAiRun = aiRefreshRulesDiagnosticRef.current.aiRun ?? {}
     const lastTriggerSource =
       aiRefreshTraceDiagnostic.triggerSource ||
       lastRefreshEvent?.triggerSource ||
@@ -7754,11 +9992,12 @@ function App() {
       ),
       integrationRefreshTriggered: Boolean(
         aiRefreshTraceDiagnostic.integrationRefreshTriggered ||
-          lastTriggerSource === AI_REFRESH_TRIGGER_SOURCES.integrationRefresh,
+          lastTriggerSource === AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh ||
+          lastTriggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
       ),
       automaticWatcherTriggered: Boolean(
         aiRefreshTraceDiagnostic.automaticWatcherTriggered ||
-          lastTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticWatcher,
+          lastTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh,
       ),
       forceRefresh: Boolean(aiRefreshTraceDiagnostic.forceRefresh),
       bypassedSemanticHash: Boolean(aiRefreshTraceDiagnostic.bypassedSemanticHash),
@@ -7805,7 +10044,7 @@ function App() {
       lastAiFailedRefreshAt,
       watcherTickCountSinceLoad: aiRefreshCounters.watcherTickCountSinceLoad,
       aiEligibilityCheckCountSinceLoad: aiRefreshCounters.aiEligibilityCheckCountSinceLoad,
-      automaticRefreshEnabled: AI_AUTO_REFRESH_ENABLED,
+      automaticRefreshEnabled: sourceAutoRefreshState.autoRefreshEnabled,
       configReady: backendStatus.status === 'connected',
       openAiConfigured: getOpenAiConfigured(backendStatus),
       currentRefreshDecision: {
@@ -7886,7 +10125,7 @@ function App() {
       lastDecision: aiRefreshCounters.lastDecision,
       previousAIInsightInputSummary: aiSemanticRefreshDiagnostic.previousAIInsightInputSummary,
       currentAIInsightInputSummary: aiSemanticRefreshDiagnostic.currentAIInsightInputSummary,
-      autoRefreshEnabled: AI_AUTO_REFRESH_ENABLED,
+      autoRefreshEnabled: sourceAutoRefreshState.autoRefreshEnabled,
       previousMinuteRefreshCause: aiRefreshCallerTrace.previousMinuteRefreshCause,
       aiCreatedCardsReceived: normalizedAiOutput.aiCards.length,
       aiCreatedCardsRendered: renderedStandaloneAiCards.length,
@@ -7894,6 +10133,50 @@ function App() {
       aiCreatedCardsRenderedDetails: renderedStandaloneAiCards,
       aiCreatedCardsSuppressedDetails: suppressedStandaloneAiCards,
     }
+    const aiRefreshRulesDiagnostic = mergeAiRefreshRulesDiagnostic(
+      aiRefreshRulesDiagnosticRef.current,
+      {
+        localDate: aiInsightInput.localDate || todayKey,
+        lastDailyAllRefreshAiRunLocalDate:
+          aiInsightCache.lastDailyAllRefreshAiRunLocalDate ?? null,
+        firstDailyAllRefreshAiAlreadySucceeded:
+          (aiInsightCache.lastDailyAllRefreshAiRunLocalDate ?? null) === (aiInsightInput.localDate || todayKey),
+        planningHash: {
+          current: semanticHash || null,
+          includedFieldsSummary: [...AI_PLANNING_HASH_INCLUDED_FIELDS_SUMMARY],
+          excludedVolatileFieldsSummary: [...AI_PLANNING_HASH_EXCLUDED_VOLATILE_FIELDS_SUMMARY],
+        },
+        aiRun: {
+          endpointCalled: Boolean(currentRulesAiRun.endpointCalled),
+          modelCalled: currentRulesAiRun.endpointCalled
+            ? Boolean(currentRulesAiRun.modelCalled || latestAiPipelineAttempt.modelCalled)
+            : false,
+          endpointStatus: currentRulesAiRun.endpointCalled
+            ? (latestAiPipelineAttempt.endpointStatus ?? currentRulesAiRun.endpointStatus ?? null)
+            : null,
+          parsePassed: currentRulesAiRun.endpointCalled
+            ? (typeof currentRulesAiRun.parsePassed === 'boolean'
+                ? currentRulesAiRun.parsePassed
+                : Boolean(latestAiPipelineAttempt.parsePassed))
+            : currentRulesAiRun.parsePassed ?? null,
+          validationPassed: currentRulesAiRun.endpointCalled
+            ? (typeof currentRulesAiRun.validationPassed === 'boolean'
+                ? currentRulesAiRun.validationPassed
+                : Boolean(latestAiPipelineAttempt.productValidationPassed))
+            : currentRulesAiRun.validationPassed ?? null,
+          mergeCompleted: Boolean(
+            (latestAiPipelineAttempt.outputStoredAsValid && renderedOutputCount > 0) ||
+              currentRulesAiRun.mergeCompleted,
+          ),
+          renderedOutputCount,
+          successfulRefreshTimeUpdated: Boolean(currentRulesAiRun.successfulRefreshTimeUpdated || successfulRefreshTimeUpdated),
+          failureReason:
+            currentRulesAiRun.failureReason ||
+            (currentRulesAiRun.endpointCalled ? latestAiPipelineAttempt.failureReason : null) ||
+            null,
+        },
+      },
+    )
     const aiCreatedCardsDiagnostic = {
       aiCreatedCardsReceived: normalizedAiOutput.aiCards.length,
       aiCreatedCardsRendered: renderedStandaloneAiCards.length,
@@ -8332,6 +10615,205 @@ function App() {
         ],
       },
     }
+    const finalDailyScheduleRows = todayDailyPlan?.items ?? []
+    const finalDailyBrief = compactDiagnosticText(todayDailyPlan?.brief)
+    const scheduleRowText = finalDailyScheduleRows.map((item) => compactDiagnosticText(item.title)).join(' ')
+    const dailyBriefMatchesSchedule = Boolean(
+      finalDailyBrief &&
+        scheduleRowText &&
+        finalDailyBrief
+          .split(/\s+/)
+          .some((token) => token.length >= 5 && normalizeDiagnosticKey(scheduleRowText).includes(normalizeDiagnosticKey(token))),
+    )
+    const topicAndProjectCards = visibleSuggestions.filter((card) =>
+      ['topic', 'project'].includes(getDiagnosticCardType(card)),
+    )
+    const cardTimingConflicts = topicAndProjectCards
+      .map((card) => {
+        const enhancements = getAiEnhancementsForDiagnostic(card)
+        const cardText = compactDiagnosticText(
+          enhancements.nativeNextAction ||
+            enhancements.nativeTimingHint ||
+            enhancements.fallbackSuggestion ||
+            getInlineAiInsightTextForDiagnostic(card),
+        )
+        const matchingRows = getDiagnosticScheduleRowsMatchingCard(finalDailyScheduleRows, card)
+        const matchingMinutes = matchingRows.reduce((total, row) => total + getDiagnosticScheduleMinutes(row), 0)
+        const claimedMinutes = getDiagnosticClaimedMinutes(cardText)
+        const type = getDiagnosticCardType(card)
+        const topicTimingConflict = type === 'topic' &&
+          /\b(today|tonight|this evening|active recall|scheduled|schedule row)\b/i.test(cardText) &&
+          matchingRows.length === 0
+        const projectDurationConflict = type === 'project' &&
+          claimedMinutes !== null &&
+          matchingMinutes + 10 < claimedMinutes
+
+        if (!topicTimingConflict && !projectDurationConflict) {
+          return null
+        }
+
+        return {
+          cardTitle: compactDiagnosticText(card.title),
+          cardText,
+          claimedTimeOrDuration: claimedMinutes !== null ? `${claimedMinutes} min` : 'today-specific action',
+          matchingScheduleRows: matchingRows.map((row) => `${row.start}-${row.end} ${row.title}`),
+          repaired: !/120\s*min|active recall today/i.test(cardText),
+        }
+      })
+      .filter(Boolean)
+    const aiConsistencyDiagnostic = {
+      dailyBriefMatchesSchedule,
+      briefMentionsMissingScheduleItems: todayDailyPlanValidation.briefMentionsMissingScheduleItems ?? [],
+      cardTimingConflicts,
+      mixedWorkTypeRows: (todayDailyPlanValidation.mixedWorkTypeRows ?? []).map((row) => ({
+        row: String(row.row ?? ''),
+        issue: String(row.issue ?? 'mixed unrelated work types'),
+        repaired: Boolean(row.repaired),
+      })),
+    }
+    const scheduleContextForDiagnostics = lookAheadCard?.sourcePayload?.scheduleContext ??
+      todayScheduleCard?.sourcePayload?.scheduleContext ??
+      {}
+    const allDayEventsForDiagnostic = getAllDayEventsFromScheduleContext(scheduleContextForDiagnostics)
+    const allDayEventDiagnostic = {
+      allDayEvents: allDayEventsForDiagnostic.map((event) => {
+        const expandedDates = Array.isArray(event.expandedDates) ? event.expandedDates : []
+        const renderedInLookAheadDates = lookAheadDaysRendered
+          .filter((day) => day.events.some((row) => row.toLowerCase().includes(String(event.title ?? '').toLowerCase())))
+          .map((day) => day.date)
+          .filter(Boolean)
+
+        return {
+          id: String(event.id ?? ''),
+          title: String(event.title ?? ''),
+          rawStart: String(event.start ?? ''),
+          rawEnd: String(event.end ?? ''),
+          timezone: scheduleContextForDiagnostics.today?.timezone ?? APP_LOCAL_TIMEZONE,
+          localStartDate: String(event.localStartDate ?? expandedDates[0] ?? ''),
+          localEndDateExclusive: String(event.localEndDateExclusive ?? ''),
+          expandedDates,
+          renderedInLookAheadDates,
+          missingRenderedDates: expandedDates.filter((date) =>
+            lookAheadDaysRendered.some((day) => day.date === date) &&
+              !renderedInLookAheadDates.includes(date),
+          ),
+        }
+      }),
+      planningTreatment: allDayEventsForDiagnostic.flatMap((event) =>
+        (Array.isArray(event.expandedDates) ? event.expandedDates : []).map((date) => ({
+          date,
+          title: String(event.title ?? ''),
+          treatment: 'contextual_constraint',
+          allowedWorkTypes: ['quick Todoist tasks', 'topic review', 'light admin', 'short reading', 'rest'],
+          avoidedWorkTypes: ['large deep work', 'major project block', 'assignment marathon'],
+        })),
+      ),
+    }
+    const applicationCardsByTitle = new Map(
+      allTabSuggestions
+        .filter((card) => getDiagnosticCardType(card) === 'application')
+        .map((card) => [normalizeDiagnosticKey(card.title), card]),
+    )
+    const applicationRows = Array.isArray(googleSheetsState.tabs.applications)
+      ? googleSheetsState.tabs.applications
+      : []
+    const applicationDiagnosticEntries = applicationRows.map((application) => {
+      const title = compactDiagnosticText([application.company, application.position].filter(Boolean).join(' - '))
+      const normalizedTitle = normalizeDiagnosticKey(title)
+      const matchingCard = applicationCardsByTitle.get(normalizedTitle) ??
+        allTabSuggestions.find((card) => {
+          const key = normalizeDiagnosticKey(card.title)
+          return getDiagnosticCardType(card) === 'application' &&
+            key &&
+            normalizedTitle &&
+            (key.includes(normalizedTitle) || normalizedTitle.includes(key))
+        }) ??
+        null
+      const normalizedPlanningState = getApplicationPlanningState(application.status)
+      const cardText = getDiagnosticCardText(matchingCard ?? {})
+      const activeCardGenerated = Boolean(
+        matchingCard &&
+          ![APPLICATION_PLANNING_STATES.waiting, APPLICATION_PLANNING_STATES.completed].includes(normalizedPlanningState),
+      )
+      const includedInAiScheduleCandidates = (Array.isArray(rankedSchedulingItemsForDiagnostic) ? rankedSchedulingItemsForDiagnostic : [])
+        .some((item) =>
+          String(item.sourceType ?? '') === 'application' &&
+            normalizeDiagnosticKey(item.title) === normalizedTitle,
+        )
+
+      return {
+        id: String(application.id ?? title),
+        title,
+        rawStatus: compactDiagnosticText(application.status) || null,
+        normalizedPlanningState,
+        dueDate: application.deadline ? String(application.deadline) : null,
+        appearsAsOverdue: /\boverdue\b/i.test(cardText),
+        activeCardGenerated,
+        includedInAiScheduleCandidates,
+        reason: matchingCard
+          ? `Rendered as ${normalizedPlanningState}.`
+          : normalizedPlanningState === APPLICATION_PLANNING_STATES.completed
+            ? 'Completed application hidden from active cards.'
+            : 'No active application card generated.',
+      }
+    })
+    const finalScheduleTextForApplications = finalDailyScheduleRows.map((row) => row.title).join(' ')
+    const applicationViolations = applicationDiagnosticEntries.flatMap((entry) => {
+      const violations = []
+      const rawStatus = String(entry.rawStatus ?? '').toLowerCase()
+      const scheduled = normalizeDiagnosticKey(finalScheduleTextForApplications).includes(normalizeDiagnosticKey(entry.title))
+
+      if (entry.normalizedPlanningState === APPLICATION_PLANNING_STATES.waiting && entry.appearsAsOverdue) {
+        violations.push({
+          title: entry.title,
+          rawStatus: entry.rawStatus,
+          issue: rawStatus.includes('review') ? 'reviewing_marked_overdue' : 'submitted_marked_overdue',
+          repaired: false,
+        })
+      }
+
+      if (entry.normalizedPlanningState === APPLICATION_PLANNING_STATES.waiting && (entry.includedInAiScheduleCandidates || scheduled)) {
+        violations.push({
+          title: entry.title,
+          rawStatus: entry.rawStatus,
+          issue: 'waiting_app_scheduled',
+          repaired: !scheduled && !entry.includedInAiScheduleCandidates,
+        })
+      }
+
+      if (entry.normalizedPlanningState === APPLICATION_PLANNING_STATES.completed && entry.activeCardGenerated) {
+        violations.push({
+          title: entry.title,
+          rawStatus: entry.rawStatus,
+          issue: 'completed_app_card_generated',
+          repaired: false,
+        })
+      }
+
+      if (rawStatus.includes('interview') && entry.normalizedPlanningState !== APPLICATION_PLANNING_STATES.interviewPrep) {
+        violations.push({
+          title: entry.title,
+          rawStatus: entry.rawStatus,
+          issue: 'interviewing_not_prep',
+          repaired: false,
+        })
+      }
+
+      if (rawStatus.includes('offer') && entry.normalizedPlanningState !== APPLICATION_PLANNING_STATES.decisionNeeded) {
+        violations.push({
+          title: entry.title,
+          rawStatus: entry.rawStatus,
+          issue: 'offered_not_decision',
+          repaired: false,
+        })
+      }
+
+      return violations
+    })
+    const applicationStatusDiagnostic = {
+      applications: applicationDiagnosticEntries,
+      violations: applicationViolations,
+    }
     const aiFormattingModels = visibleSuggestions
       .filter((card) => !card.sourcePayload?.aiGenerated)
       .map((card) => getSuggestionFormattingModelForDiagnostic(card))
@@ -8436,6 +10918,132 @@ function App() {
           : []),
       ],
     }
+    const scheduledRowsForContentQuality = todayDailyPlan?.items ?? []
+    const scheduledRowsTextForContentQuality = scheduledRowsForContentQuality
+      .map((item) => `${item.start ?? ''}-${item.end ?? ''} ${item.title ?? ''}`.trim())
+      .filter(Boolean)
+    const scheduledMinutesByTitle = scheduledRowsForContentQuality.reduce((entries, item) => {
+      const key = normalizeDiagnosticKey(item.title)
+      const minutes = getDiagnosticScheduleMinutes(item)
+      if (key && minutes) {
+        entries[key] = (entries[key] ?? 0) + minutes
+      }
+      return entries
+    }, {})
+    const visibleCardsByTitle = new Map(
+      visibleSuggestions.map((card) => [normalizeDiagnosticKey(card.title), card]),
+    )
+    const highPriorityOverdueItems = (Array.isArray(rankedSchedulingItemsForDiagnostic) ? rankedSchedulingItemsForDiagnostic : [])
+      .filter((item) =>
+        Number(item.overdueDays) > 0 &&
+          (
+            item.urgentTodoist ||
+            /^p?1$/i.test(String(item.priority ?? '')) ||
+            Number(item.urgencyTier) <= 2
+          ),
+      )
+      .slice(0, 12)
+      .map((item) => {
+        const scheduledMinutes = scheduledMinutesByTitle[normalizeDiagnosticKey(item.title)] ??
+          (Number(item.scheduledMinutes) || 0)
+        return {
+          title: String(item.title ?? ''),
+          sourceType: String(item.sourceType ?? ''),
+          scheduledMinutes,
+          skippedReason: scheduledMinutes > 0 ? null : String(item.reason || 'not scheduled in final Daily Schedule'),
+        }
+      })
+    const contradictoryDurations = (Array.isArray(rankedSchedulingItemsForDiagnostic) ? rankedSchedulingItemsForDiagnostic : [])
+      .map((item) => {
+        const matchingCard = visibleCardsByTitle.get(normalizeDiagnosticKey(item.title))
+        const visibleEstimate = compactDiagnosticText(matchingCard?.estimate || matchingCard?.estimatedTime || matchingCard?.status || '')
+        const durationLabel = compactDiagnosticText(item.todoistDurationLabel)
+        const scheduledMinutes = scheduledMinutesByTitle[normalizeDiagnosticKey(item.title)] ??
+          (Number(item.scheduledMinutes) || 0)
+        const hasTenMinuteDisplay = /\b10\s*min\b/i.test(visibleEstimate)
+        const hasModerateLabel = /^moderate$/i.test(durationLabel)
+
+        if (!hasTenMinuteDisplay || !hasModerateLabel || scheduledMinutes < 30) {
+          return null
+        }
+
+        return {
+          title: String(item.title ?? ''),
+          visibleEstimate,
+          durationLabel,
+          scheduledMinutes,
+          issue: 'Visible compact estimate says 10 min while Todoist duration label Moderate supports 30-60 min scheduling.',
+        }
+      })
+      .filter(Boolean)
+      .slice(0, 12)
+    const aiEnhancedTodoistCards = visibleSuggestions
+      .filter((card) =>
+        /todoist/i.test(`${card.source ?? ''} ${card.sourceMetadata?.sourceType ?? ''}`) &&
+          cardsWithHeaderAiMarker.some((entry) => String(entry.id) === String(card.id)),
+      )
+      .slice(0, 12)
+      .map((card) => {
+        const enhancements = getAiEnhancementsForDiagnostic(card)
+        const bodyNextMove = compactDiagnosticText(
+          enhancements.nativeNextAction ||
+            enhancements.nativeTimingHint ||
+            getInlineAiInsightTextForDiagnostic(card) ||
+            '',
+        ) || null
+        const stillShowsClarifyNextAction = /\bnext move\b[\s\S]*\bclarify next action\b/i.test(getDiagnosticCardText(card))
+
+        return {
+          title: String(card.title ?? ''),
+          bodyNextMove,
+          stillShowsClarifyNextAction,
+          shouldHaveBeenSelected: Boolean(bodyNextMove && !stillShowsClarifyNextAction),
+          reason: stillShowsClarifyNextAction
+            ? 'AI-enhanced Todoist card still renders the native fallback instead of a useful scheduled next move.'
+            : 'AI-enhanced Todoist card renders a specific next move.',
+        }
+      })
+    const awkwardNotesDetected = lookAheadDaysRendered
+      .filter((day) => {
+        const note = String(day.note ?? '').replace(/[\u2010-\u2015]/g, '-')
+        return /\bday\s*(?:\(|:)|^\(?all-day\)?\s*[:;,-]|\([^)]*\)\s*[:;,-]|^heavy day\.?$/i.test(note)
+      })
+      .map((day) => ({
+        day: String(day.label ?? day.date ?? ''),
+        note: String(day.note ?? ''),
+        issue: 'Look Ahead note contains a template fragment instead of a natural sentence.',
+      }))
+    const aiContentQualityDiagnostic = {
+      dailySchedule: {
+        usableBlocksSeen: (todayDailyPlanValidation.usableBlocksSeen ?? todayUsableBlocks).map((block) => ({
+          start: String(block.start ?? block.startLabel ?? ''),
+          end: String(block.end ?? block.endLabel ?? ''),
+          durationMinutes: Number(block.durationMinutes) || 0,
+        })),
+        scheduledRows: scheduledRowsTextForContentQuality,
+        unscheduledMajorTime: (todayDailyPlanValidation.omittedMajorBlocks ?? []).map((block) => ({
+          start: String(block.start ?? ''),
+          end: String(block.end ?? ''),
+          durationMinutes: Number(block.durationMinutes) || 0,
+          reason: block.reason ? String(block.reason) : null,
+        })),
+        highPriorityOverdueItems,
+        contradictoryDurations,
+      },
+      taskCards: {
+        aiEnhancedTodoistCards,
+      },
+      lookAhead: {
+        awkwardNotesDetected,
+        repairedNotes: [
+          ...(normalizedAiOutput.outputQualityDiagnostic?.lookAheadRowsRepaired ?? []),
+        ].map((entry) => ({
+          day: String(entry.day ?? entry.date ?? ''),
+          before: String(entry.original ?? entry.before ?? ''),
+          after: String(entry.repaired ?? entry.after ?? ''),
+        })),
+      },
+    }
     const visibleAiCreatedCards = visibleSuggestions
       .filter((card) => card.sourcePayload?.aiGenerated && card.sourcePayload?.aiKind !== 'dailyBrief')
       .map((card) => ({
@@ -8510,6 +11118,12 @@ function App() {
         cardsWithHeaderAiMarker.length ||
         visibleAiCreatedCards.length,
     )
+    const renderedOutputCountForRules = (
+      nativeEnhancementsRendered.length +
+      cardsWithHeaderAiMarker.length +
+      visibleAiCreatedCards.length +
+      (todayScheduleDailyPlanRendered ? 1 : 0)
+    )
     const validOutputGeneratedAt = aiInsightCache.generatedAt ?? null
     const outputIsAwaitingRenderSuccess = Boolean(
       validOutputGeneratedAt &&
@@ -8530,6 +11144,11 @@ function App() {
         ? aiInsightCache.lastAiSuccessfulRefreshAt
         : lastAiRenderedAt)
       : aiInsightCache.lastAiSuccessfulRefreshAt
+    const lastDailyAllRefreshAiRunLocalDate =
+      renderSuccess &&
+      currentAttempt.triggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh
+        ? (aiInsightCache.localDate || aiInsightInput.localDate || todayKey)
+        : aiInsightCache.lastDailyAllRefreshAiRunLocalDate
 
     if (outputIsAwaitingRenderSuccess && !aiInsightRuntimeState.isRefreshing) {
       const renderStatusPatch = renderSuccess
@@ -8539,6 +11158,7 @@ function App() {
             lastAiMergedAt,
             lastAiRenderedAt,
             lastAiSuccessfulRefreshAt,
+            lastDailyAllRefreshAiRunLocalDate,
           }
         : {
             status: 'error',
@@ -8566,6 +11186,60 @@ function App() {
         manualRefreshResult: renderSuccess ? 'success-rendered' : 'failed-no-rendered-output',
         failureReason: renderSuccess ? null : renderStatusPatch.lastError,
       }
+      updateAiRefreshRulesDiagnostic({
+        lastDailyAllRefreshAiRunLocalDate,
+        firstDailyAllRefreshAiAlreadySucceeded:
+          lastDailyAllRefreshAiRunLocalDate === (aiInsightInput.localDate || todayKey),
+        decision: aiRefreshRulesDiagnosticRef.current.decision,
+        aiRun: {
+          endpointStatus: currentAttempt.endpointStatus ?? aiRefreshRulesDiagnosticRef.current.aiRun.endpointStatus ?? null,
+          mergeCompleted: Boolean(mergedCardIds.size || renderSuccess),
+          renderedOutputCount: renderedOutputCountForRules,
+          successfulRefreshTimeUpdated: renderSuccess,
+          failureReason: renderSuccess ? null : renderStatusPatch.lastError,
+        },
+      })
+      if (currentAttempt.attemptId) {
+        updateAiRefreshAttempt(currentAttempt.attemptId, {
+          phase: renderSuccess ? 'success' : 'failed',
+          finishedAt: new Date().toISOString(),
+          gates: {
+            aiInFlight: false,
+            sourceRefreshInFlight: false,
+            cardRebuildInFlight: false,
+          },
+          network: {
+            endpointCalled: Boolean(currentAttempt.endpointRequested),
+            endpointStatus: currentAttempt.endpointStatus ?? aiRefreshRulesDiagnosticRef.current.aiRun.endpointStatus ?? null,
+          },
+          result: {
+            parsePassed: currentAttempt.endpointRequested ? Boolean(currentAttempt.parsePassed) : null,
+            validationPassed: currentAttempt.endpointRequested ? Boolean(currentAttempt.productValidationPassed) : null,
+            mergeCompleted: Boolean(mergedCardIds.size || renderSuccess),
+            renderedOutputCount: renderedOutputCountForRules,
+            successfulRefreshTimeUpdated: renderSuccess,
+          },
+          failureReason: renderSuccess ? null : renderStatusPatch.lastError,
+        })
+      }
+      updateAiOutputContractDiagnostic({
+        timing: {
+          attemptFinishedAt: lastAiRenderedAt || new Date().toISOString(),
+        },
+        mergeRender: {
+          mergeAttempted: Boolean(currentAttempt.outputStoredAsValid),
+          mergeCompleted: Boolean(mergedCardIds.size || renderSuccess),
+          renderedOutputCount: renderedOutputCountForRules,
+          todayScheduleRendered: Boolean(todayScheduleDailyPlanRendered),
+        },
+        validation: {
+          passed: Boolean(currentAttempt.productValidationPassed && renderSuccess),
+          failureReasons: renderSuccess
+            ? []
+            : getUniqueDiagnosticReasons([renderStatusPatch.lastError]),
+          duplicateFailureReasons: [],
+        },
+      })
     }
 
     const currentManualResult = currentAttempt.outputStoredAsValid && renderSuccess && validOutputGeneratedAt
@@ -8843,7 +11517,7 @@ function App() {
         hashChanged: aiSemanticHashDiagnostic.hashChanged,
         blockedReason: aiSemanticHashDiagnostic.aiRefreshBlockedReason || aiRefreshCallerTrace.lastBlockedReason,
         manualRefreshAvailable: true,
-        autoRefreshEnabled: AI_AUTO_REFRESH_ENABLED,
+        autoRefreshEnabled: sourceAutoRefreshState.autoRefreshEnabled,
         previousMinuteRefreshCause: aiRefreshCallerTrace.previousMinuteRefreshCause,
         lastAttemptedRefreshes: aiRefreshCallerTrace.lastAttemptedRefreshes,
       },
@@ -8891,6 +11565,7 @@ function App() {
     window.__NORTHLINE_AI_INPUT_DIAGNOSTIC__ = aiInputDiagnostic
     window.__NORTHLINE_AI_CACHE_DIAGNOSTIC__ = aiCacheDiagnostic
     window.__NORTHLINE_AI_OUTPUT_DIAGNOSTIC__ = aiOutputDiagnostic
+    window.__NORTHLINE_AI_OUTPUT_CONTRACT_DIAGNOSTIC__ = aiOutputContractDiagnosticRef.current
     window.__NORTHLINE_AI_RESPONSE_DIAGNOSTIC__ = aiResponseDiagnostic
     window.__NORTHLINE_AI_RENDER_DIAGNOSTIC__ = aiRenderDiagnostic
     window.__NORTHLINE_AI_REFRESH_TRACE_DIAGNOSTIC__ = aiRefreshTraceDiagnostic
@@ -8898,7 +11573,10 @@ function App() {
     window.__NORTHLINE_AI_SEMANTIC_REFRESH_DIAGNOSTIC__ = aiSemanticRefreshDiagnostic
     window.__NORTHLINE_AI_SEMANTIC_HASH_DIAGNOSTIC__ = aiSemanticHashDiagnostic
     window.__NORTHLINE_AI_REFRESH_DIAGNOSTIC__ = aiRefreshDiagnostic
+    window.__NORTHLINE_AI_REFRESH_RULES_DIAGNOSTIC__ = aiRefreshRulesDiagnostic
+    window.__NORTHLINE_AI_REFRESH_ATTEMPT_LOG__ = cloneDiagnosticValue(aiRefreshAttemptLogRef.current)
     window.__NORTHLINE_AI_OUTPUT_QUALITY_DIAGNOSTIC__ = aiOutputQualityDiagnostic
+    window.__NORTHLINE_AI_CONTENT_QUALITY_DIAGNOSTIC__ = aiContentQualityDiagnostic
     window.__NORTHLINE_AI_REFRESH_CALLER_TRACE__ = aiRefreshCallerTrace
     window.__NORTHLINE_AI_CREATED_CARDS_DIAGNOSTIC__ = aiCreatedCardsDiagnostic
     window.__NORTHLINE_MANDATORY_AI_TARGET_DIAGNOSTIC__ = mandatoryAiTargetDiagnostic
@@ -8913,6 +11591,9 @@ function App() {
     window.__NORTHLINE_LOOKAHEAD_FORMAT_DIAGNOSTIC__ = lookAheadFormatDiagnostic
     window.__NORTHLINE_AI_DAILY_PLAN_DIAGNOSTIC__ = northlineAiDailyPlanDiagnostic
     window.__NORTHLINE_AI_SCHEDULING_LOGIC_DIAGNOSTIC__ = schedulingLogicDiagnostic
+    window.__NORTHLINE_APPLICATION_STATUS_DIAGNOSTIC__ = applicationStatusDiagnostic
+    window.__NORTHLINE_ALL_DAY_EVENT_DIAGNOSTIC__ = allDayEventDiagnostic
+    window.__NORTHLINE_AI_CONSISTENCY_DIAGNOSTIC__ = aiConsistencyDiagnostic
     window.__NORTHLINE_SHEETS_REFRESH_DIAGNOSTIC__ = sheetsRefreshDiagnostic
     window.__NORTHLINE_AI_SOURCE_FRESHNESS_DIAGNOSTIC__ = aiSourceFreshnessDiagnostic
     window.__NORTHLINE_AI_REGRESSION_DIAGNOSTIC__ = regressionDiagnostic
@@ -8924,6 +11605,7 @@ function App() {
     writeHiddenDiagnosticDom('data-time-diagnostic', timeDiagnostic)
     writeHiddenDiagnosticDom('data-ai-response-diagnostic', aiResponseDiagnostic)
     writeHiddenDiagnosticDom('data-ai-refresh-diagnostic', aiRefreshDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-refresh-rules-diagnostic', aiRefreshRulesDiagnostic)
     writeHiddenDiagnosticDom('data-ai-output-quality-diagnostic', aiOutputQualityDiagnostic)
     writeHiddenDiagnosticDom('data-ai-created-cards-diagnostic', aiCreatedCardsDiagnostic)
     writeHiddenDiagnosticDom('data-ai-semantic-hash-diagnostic', aiSemanticHashDiagnostic)
@@ -8931,6 +11613,9 @@ function App() {
     writeHiddenDiagnosticDom('data-ai-integration-diagnostic', nativeAiIntegrationDiagnostic)
     writeHiddenDiagnosticDom('data-ai-daily-plan-diagnostic', northlineAiDailyPlanDiagnostic)
     writeHiddenDiagnosticDom('data-ai-scheduling-logic-diagnostic', schedulingLogicDiagnostic)
+    writeHiddenDiagnosticDom('data-application-status-diagnostic', applicationStatusDiagnostic)
+    writeHiddenDiagnosticDom('data-all-day-event-diagnostic', allDayEventDiagnostic)
+    writeHiddenDiagnosticDom('data-ai-consistency-diagnostic', aiConsistencyDiagnostic)
     writeHiddenDiagnosticDom('data-sheets-refresh-diagnostic', sheetsRefreshDiagnostic)
     writeHiddenDiagnosticDom('data-ai-source-freshness-diagnostic', aiSourceFreshnessDiagnostic)
     writeHiddenDiagnosticDom('data-ai-regression-diagnostic', regressionDiagnostic)
@@ -8980,6 +11665,7 @@ function App() {
     aiInsightRuntimeState.isRefreshing,
     aiInsightRuntimeState.lastError,
     aiInsightRuntimeState.status,
+    aiRefreshRulesDiagnosticVersion,
     aiInlineDisplayDiagnostic,
     aiIntegrationDiagnostic,
     aiIntegrationDebugDiagnostic,
@@ -9003,11 +11689,17 @@ function App() {
     backendStatus.status,
     cardHistoryDiagnostic,
     currentAIInsightInputSummary,
+    googleSheetsState.tabs.applications,
     refreshDiagnostic,
     renderableAiOutput.cardInsights,
     renderPerformanceDiagnostic,
     semanticHash,
     sheetsRefreshDiagnostic,
+    sourceAutoRefreshState.autoRefreshEnabled,
+    todayKey,
+    updateAiRefreshAttempt,
+    updateAiRefreshRulesDiagnostic,
+    updateAiOutputContractDiagnostic,
     visibleSuggestions,
     whoopTrustDiagnostic,
   ])
@@ -9968,6 +12660,7 @@ function App() {
       preserveTab: true,
       preserveRestoredCards: true,
       silent: true,
+      triggerAiAfterSourceRefresh: false,
     }))
     const weatherForBriefing = sourceRefreshSummary.weatherSnapshot?.weather ?? weather
 
@@ -10173,6 +12866,7 @@ function App() {
       preserveTab: true,
       preserveRestoredCards: true,
       silent: true,
+      triggerAiAfterSourceRefresh: false,
     })
     const weatherForForecast = sourceRefreshSummary.weatherSnapshot?.weather ?? weather
     const nextUsageState = recordWeekForecast(todayAiUsage, todayKey, requestStartedAt)
@@ -10286,10 +12980,19 @@ function App() {
       preserveRestoredCards = false,
       silent = false,
       reason = 'manual',
+      triggerAiAfterSourceRefresh = true,
     } = options
     const isJoiningExistingRefresh = Boolean(sharedSourceRefreshPromise)
     const startedAt = new Date()
     const isAutomaticRefresh = reason !== 'manual'
+    const sourceRefreshLocalDate = formatLocalDateKey(startedAt)
+    const sourceRefreshAiTrigger = !triggerAiAfterSourceRefresh || reason === 'join_existing'
+      ? null
+      : reason === 'manual'
+        ? aiInsightCacheRef.current.lastDailyAllRefreshAiRunLocalDate === sourceRefreshLocalDate
+          ? AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh
+          : AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh
+        : AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh
 
     if (
       isAutomaticRefresh &&
@@ -10317,12 +13020,59 @@ function App() {
     }
 
     sourceRefreshAttemptedThisLoadRef.current = true
-    if (reason === 'manual') {
+    if (sourceRefreshAiTrigger) {
       pendingIntegrationAiRefreshRef.current = {
         triggeredAt: startedAt.toISOString(),
+        triggerSource: sourceRefreshAiTrigger,
         previousSemanticHash: currentSemanticHashRef.current || semanticHash,
         sourceSnapshotHash: snapshotHashRef.current,
+        cardsHashBefore: deterministicCardsHashRef.current,
       }
+      updateAiRefreshRulesDiagnostic({
+        localDate: sourceRefreshLocalDate,
+        trigger: sourceRefreshAiTrigger,
+        allRefreshClicked:
+          sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh ||
+          sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+        manualAiClicked: false,
+        automaticSourceRefreshRan: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh,
+        lastDailyAllRefreshAiRunLocalDate:
+          aiInsightCacheRef.current.lastDailyAllRefreshAiRunLocalDate ?? null,
+        firstDailyAllRefreshAiAlreadySucceeded:
+          aiInsightCacheRef.current.lastDailyAllRefreshAiRunLocalDate === sourceRefreshLocalDate,
+        sourceRefresh: {
+          ran: true,
+          succeeded: null,
+          completedAt: null,
+          cardsRebuiltAfterSourceRefresh: false,
+        },
+        planningHash: {
+          previous: currentSemanticHashRef.current || semanticHash || null,
+          current: null,
+          changed: false,
+          checked: false,
+          bypassed: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+        },
+        decision: {
+          shouldRunAi: false,
+          reason: null,
+          bypassedHash: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+          bypassedCooldown: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+          hashChecked: sourceRefreshAiTrigger !== AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+          cooldownChecked: false,
+        },
+        aiRun: {
+          endpointCalled: false,
+          modelCalled: false,
+          endpointStatus: null,
+          parsePassed: null,
+          validationPassed: null,
+          mergeCompleted: false,
+          renderedOutputCount: 0,
+          successfulRefreshTimeUpdated: false,
+          failureReason: null,
+        },
+      })
     }
 
     const sheetsCardsBeforeRefresh = allTabSuggestions.filter(isSheetsBackedCard).length
@@ -10394,6 +13144,31 @@ function App() {
       }
 
       latestSourceRefreshSummaryRef.current = offlineSummary
+      if (pendingIntegrationAiRefreshRef.current?.triggeredAt === startedAt.toISOString()) {
+        pendingIntegrationAiRefreshRef.current = null
+      }
+      updateAiRefreshRulesDiagnostic({
+        localDate: sourceRefreshLocalDate,
+        sourceRefresh: {
+          ran: true,
+          succeeded: false,
+          completedAt: completedAt.toISOString(),
+          cardsRebuiltAfterSourceRefresh: false,
+        },
+        decision: sourceRefreshAiTrigger
+          ? {
+              shouldRunAi: false,
+              reason: 'blocked_missing_openai_config',
+              bypassedHash: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+              bypassedCooldown: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+              hashChecked: sourceRefreshAiTrigger !== AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+              cooldownChecked: false,
+            }
+          : undefined,
+        aiRun: {
+          failureReason: 'Local backend is offline.',
+        },
+      })
       setSheetsRefreshDiagnostic((currentDiagnostic) => ({
         ...currentDiagnostic,
         sheetsRefreshCompletedAt: completedAt.toISOString(),
@@ -10518,17 +13293,456 @@ function App() {
       sourceSemanticDiffSummary: getRefreshSemanticDiffSummary(sourceHashChangedBySource),
     }))
 
-    if (reason === 'manual') {
+    if (sourceRefreshAiTrigger) {
       pendingIntegrationAiRefreshRef.current = {
         ...(pendingIntegrationAiRefreshRef.current ?? {}),
         completedAt: completedAt.toISOString(),
+        triggerSource: sourceRefreshAiTrigger,
         sourceSnapshotHash: nextSnapshotHash,
       }
+      updateAiRefreshRulesDiagnostic({
+        localDate: sourceRefreshLocalDate,
+        sourceRefresh: {
+          ran: true,
+          succeeded: sourceRefreshSummary.failedSources.length === 0,
+          completedAt: completedAt.toISOString(),
+          cardsRebuiltAfterSourceRefresh: false,
+        },
+      })
       setIntegrationRefreshCheckToken((currentToken) => currentToken + 1)
     }
 
     return sourceRefreshSummary
   }
+
+  handleRefreshFeedRef.current = handleRefreshFeed
+
+  useEffect(() => {
+    if (!import.meta.env?.DEV || typeof window === 'undefined') {
+      return undefined
+    }
+
+    const setDailyAllRefreshLocalDateForTest = (dateValue) => {
+      const localDate = aiInsightInput.localDate || formatLocalDateKey(new Date())
+      const normalizedDate = dateValue || null
+      const nextCache = saveAiInsightCache({
+        ...aiInsightCacheRef.current,
+        lastDailyAllRefreshAiRunLocalDate: normalizedDate,
+      })
+
+      aiInsightCacheRef.current = nextCache
+      setAiInsightCache(nextCache)
+      updateAiRefreshRulesDiagnostic({
+        localDate,
+        lastDailyAllRefreshAiRunLocalDate: normalizedDate,
+        firstDailyAllRefreshAiAlreadySucceeded: normalizedDate === localDate,
+      })
+
+      return normalizedDate
+    }
+
+    const controls = {
+      resetFirstDailyAiRunForLocalDate: () => setDailyAllRefreshLocalDateForTest(null),
+      setLastDailyAllRefreshAiRunLocalDate: (dateValue) =>
+        setDailyAllRefreshLocalDateForTest(typeof dateValue === 'string' && dateValue ? dateValue : null),
+      forceSetPreviousPlanningHash: (hashValue) => {
+        const normalizedHash = typeof hashValue === 'string' && hashValue ? hashValue : null
+        devForcedPreviousPlanningHashRef.current = normalizedHash
+        devForcedPreviousPlanningSummaryRef.current = null
+        updateAiRefreshRulesDiagnostic({
+          planningHash: {
+            previous: normalizedHash,
+            current: currentSemanticHashRef.current || semanticHash || null,
+            changed: Boolean(normalizedHash && normalizedHash !== (currentSemanticHashRef.current || semanticHash)),
+          },
+        })
+        return normalizedHash
+      },
+      getCurrentPlanningHashInput: () => currentAIInsightInputSummaryRef.current ?? currentAIInsightInputSummary,
+      getCurrentPlanningHash: () => currentSemanticHashRef.current || semanticHash || null,
+      simulatePlanningHashChangeForNextRefresh: () => {
+        const currentSummary = cloneDiagnosticValue(currentAIInsightInputSummaryRef.current ?? currentAIInsightInputSummary)
+        const forcedSummary = {
+          ...currentSummary,
+          cards: Array.isArray(currentSummary?.cards) && currentSummary.cards.length
+            ? currentSummary.cards.map((card, index) =>
+                index === 0
+                  ? {
+                      ...card,
+                      title: `${card.title || 'dev planning item'} (previous dev value)`,
+                    }
+                  : card,
+              )
+            : [
+                {
+                  id: 'dev-planning-item',
+                  title: 'Previous dev planning item',
+                  type: 'task',
+                  sourceType: 'dev',
+                },
+              ],
+        }
+        const forcedHash = createSemanticHash(forcedSummary)
+        devForcedPreviousPlanningHashRef.current = forcedHash
+        devForcedPreviousPlanningSummaryRef.current = forcedSummary
+        updateAiRefreshRulesDiagnostic({
+          planningHash: {
+            previous: forcedHash,
+            current: currentSemanticHashRef.current || semanticHash || null,
+            changed: true,
+            changedFields: getPlanningHashChangedFields(forcedSummary, currentSummary, {
+              previousHash: forcedHash,
+              currentHash: currentSemanticHashRef.current || semanticHash || null,
+            }),
+          },
+        })
+        return forcedHash
+      },
+      runAutomaticSourceRefreshForTest: () =>
+        handleRefreshFeedRef.current?.({
+          preserveTab: true,
+          preserveRestoredCards: true,
+          silent: true,
+          reason: 'dev_automatic_source_refresh',
+          triggerAiAfterSourceRefresh: true,
+        }),
+      simulateValidationFailureForNextAiRun: () => {
+        devForcedAiFailureRef.current = 'validation'
+        return true
+      },
+      setAiRefreshSimulatedBlockers: (blockers = {}) => {
+        devAiRefreshBlockersRef.current = {
+          aiInFlight: Boolean(blockers.aiInFlight),
+          sourceRefreshInFlight: Boolean(blockers.sourceRefreshInFlight),
+          cardRebuildInFlight: Boolean(blockers.cardRebuildInFlight),
+          openAiMissing: Boolean(blockers.openAiMissing),
+          cardsNotReady: Boolean(blockers.cardsNotReady),
+          cooldownActive: Boolean(blockers.cooldownActive),
+        }
+        setAiRefreshHealthTick((currentTick) => currentTick + 1)
+        return devAiRefreshBlockersRef.current
+      },
+      clearAiRefreshSimulatedBlockers: () => {
+        devAiRefreshBlockersRef.current = {
+          aiInFlight: false,
+          sourceRefreshInFlight: false,
+          cardRebuildInFlight: false,
+          openAiMissing: false,
+          cardsNotReady: false,
+          cooldownActive: false,
+        }
+        setAiRefreshHealthTick((currentTick) => currentTick + 1)
+        return devAiRefreshBlockersRef.current
+      },
+      simulateStaleTodayScheduleTargetValidation: (staleDateValue = '2026-07-01') => {
+        const currentCards = allTabSuggestionsRef.current ?? []
+        const currentInputDiagnostic = aiInputDiagnosticRef.current ?? {}
+        const currentLocalDate = aiInsightInput.localDate || formatLocalDateKey(new Date())
+        const currentTodayTarget = (Array.isArray(aiInsightInput.mandatoryInsightTargets)
+          ? aiInsightInput.mandatoryInsightTargets
+          : []
+        ).find((target) =>
+          target?.type === 'today_schedule' ||
+            String(target?.id ?? '').startsWith('schedule-today-'),
+        )
+        const staleDate = typeof staleDateValue === 'string' && staleDateValue
+          ? staleDateValue
+          : '2026-07-01'
+        const staleTargetId = `schedule-today-${staleDate}`
+        const normalizedOutput = normalizeAIInsightOutput({
+          cardInsights: [
+            {
+              cardId: staleTargetId,
+              targetCardId: staleTargetId,
+              insight: 'Use the current Today Schedule plan.',
+              aiEnhancements: {
+                nativeTimingHint: 'Use the current Today Schedule plan.',
+              },
+            },
+          ],
+        }, {
+          targetCardIds: currentCards.map((card) => card.id),
+          targetCards: currentCards,
+          mandatoryTargetIds: mandatoryAiTargetIds,
+          mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
+          maxInlineInsights: currentInputDiagnostic.maxInlineInsights,
+        })
+        const result = {
+          currentLocalDate,
+          currentTodayScheduleCardId: currentTodayTarget?.id ?? null,
+          staleTargetId,
+          normalizedOutput,
+        }
+
+        lastAiPipelineAttemptRef.current = {
+          ...lastAiPipelineAttemptRef.current,
+          triggerSource: 'dev_stale_target_simulation',
+          validationFailureReason: normalizedOutput.outputIncompleteReasons?.[0] ?? null,
+          productValidationPassed: normalizedOutput.isValid,
+          targetCardIds: normalizedOutput.aiOutputTargetIds ?? [],
+          staleTargetIds: normalizedOutput.staleTargetIds ?? [],
+          repairedTargetIds: normalizedOutput.repairedTargetIds ?? [],
+        }
+
+        window.__NORTHLINE_LAST_STALE_TARGET_VALIDATION__ = result
+        setAiRefreshHealthTick((currentTick) => currentTick + 1)
+
+        return result
+      },
+      simulateMissingTodaySchedulePlanValidation: () => {
+        const currentCards = allTabSuggestionsRef.current ?? []
+        const currentInputDiagnostic = aiInputDiagnosticRef.current ?? {}
+        const currentTodayTarget = (Array.isArray(aiInsightInput.mandatoryInsightTargets)
+          ? aiInsightInput.mandatoryInsightTargets
+          : []
+        ).find((target) =>
+          target?.type === 'today_schedule' ||
+            String(target?.id ?? '').startsWith('schedule-today-'),
+        )
+        const todayCardId = currentTodayTarget?.id ?? aiInsightInput.currentAiTargets?.todaySchedule?.cardId ?? ''
+        const rawOutput = {
+          nativeEnhancements: [],
+          dailyBrief: null,
+          cardInsights: todayCardId
+            ? [{
+                cardId: todayCardId,
+                insight: 'Today needs a concrete plan.',
+                suggestedMove: '',
+                cleanupSuggestion: '',
+                nativeSlot: 'nativeTimingHint',
+                nativeText: 'Today needs a concrete plan.',
+                aiDailySchedulePlan: null,
+                scheduleBlockPlans: [],
+                plannedSubBlocks: [],
+                lookAheadDayPlans: [],
+                priorityHint: 'high',
+                reason: 'dev missing Today Schedule plan simulation',
+                confidence: 'medium',
+              }]
+            : [],
+          createdCards: [],
+        }
+        const normalizedOutput = normalizeAIInsightOutput(rawOutput, {
+          targetCardIds: currentCards.map((card) => card.id),
+          targetCards: currentCards,
+          mandatoryTargetIds: mandatoryAiTargetIds,
+          mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
+          maxInlineInsights: currentInputDiagnostic.maxInlineInsights,
+        })
+        const contractDiagnostic = getTodayScheduleContractDiagnostic(rawOutput, {
+          requiredCardId: todayCardId,
+          currentCardId: todayCardId,
+        })
+        const result = {
+          todayCardId,
+          normalizedOutput,
+          contractDiagnostic,
+        }
+
+        updateAiOutputContractDiagnostic({
+          attemptId: 'dev-missing-today-schedule-plan',
+          trigger: 'dev_contract_simulation',
+          rawOutput: {
+            received: true,
+            topLevelKeys: Object.keys(rawOutput),
+            redactedPreview: getRedactedOutputPreview(rawOutput),
+          },
+          todayScheduleContract: normalizedOutput.todayScheduleContractDiagnostic ?? contractDiagnostic,
+          validation: {
+            passed: Boolean(normalizedOutput.isValid),
+            failureReasons: getUniqueDiagnosticReasons(normalizedOutput.outputIncompleteReasons ?? []),
+            duplicateFailureReasons: getDuplicateDiagnosticReasons(normalizedOutput.outputIncompleteReasons ?? []),
+          },
+          mergeRender: {
+            mergeAttempted: false,
+            mergeCompleted: false,
+            renderedOutputCount: 0,
+            todayScheduleRendered: false,
+          },
+        })
+
+        window.__NORTHLINE_LAST_MISSING_PLAN_VALIDATION__ = result
+        setAiRefreshHealthTick((currentTick) => currentTick + 1)
+
+        return result
+      },
+      simulateValidTodaySchedulePlanValidation: () => {
+        const currentCards = allTabSuggestionsRef.current ?? []
+        const currentInputDiagnostic = aiInputDiagnosticRef.current ?? {}
+        const todayCard = currentCards.find((card) => getDeterministicCardInlineKind(card) === 'today_schedule')
+        const todayCardId = String(todayCard?.id ?? aiInsightInput.currentAiTargets?.todaySchedule?.cardId ?? '')
+        const todayContext = todayCard?.sourcePayload?.scheduleContext?.today ?? {}
+        const calendarEvents = [
+          ...(Array.isArray(todayContext.fixedEvents) ? todayContext.fixedEvents : []),
+          ...(Array.isArray(todayContext.calendarEvents) ? todayContext.calendarEvents : []),
+          ...(Array.isArray(todayContext.events) ? todayContext.events : []),
+        ]
+        const usableBlocksForPlan = [
+          ...(Array.isArray(todayContext.usableBlocks) ? todayContext.usableBlocks : []),
+          ...(Array.isArray(todayContext.openBlocks) ? todayContext.openBlocks : []),
+        ].filter(Boolean)
+        const firstUsableBlock = usableBlocksForPlan[0]
+        const rankedSchedulingItems = Array.isArray(todayContext.rankedSchedulingItems)
+          ? todayContext.rankedSchedulingItems.filter((item) => item?.title)
+          : []
+        const firstRankedItem = rankedSchedulingItems.length
+          ? rankedSchedulingItems.find((item) => /schedule summer learning/i.test(String(item.title ?? ''))) ||
+            [...rankedSchedulingItems]
+              .filter((item) => item?.title)
+              .sort((left, right) =>
+                Number(left?.urgencyTier ?? 99) - Number(right?.urgencyTier ?? 99) ||
+                  Number(right?.durationMinutes ?? right?.estimatedMinutes ?? 0) - Number(left?.durationMinutes ?? left?.estimatedMinutes ?? 0),
+              )[0]
+          : null
+        const items = calendarEvents
+          .map((event) => ({
+            start: String(event.start ?? event.startLabel ?? ''),
+            end: String(event.end ?? event.endLabel ?? ''),
+            title: String(event.title ?? event.summary ?? 'Calendar event'),
+            kind: 'calendar_event',
+            sourceCardIds: [],
+            sourceEventId: event.sourceEventId ?? event.id ?? null,
+            locked: true,
+          }))
+          .filter((item) => item.start && item.end && item.title)
+          .slice(0, 3)
+
+        for (const usableBlock of usableBlocksForPlan.slice(0, 3)) {
+          if (items.length >= 6) {
+            break
+          }
+
+          const blockStart = String(usableBlock.start ?? usableBlock.startLabel ?? '9:00 AM')
+          const blockEnd = String(usableBlock.end ?? usableBlock.endLabel ?? '10:00 AM')
+          const blockStartLabel = blockStart.includes('T')
+            ? formatLocalClockTime(new Date(blockStart), APP_LOCAL_TIMEZONE)
+            : blockStart
+          const blockEndLabel = blockEnd.includes('T')
+            ? formatLocalClockTime(new Date(blockEnd), APP_LOCAL_TIMEZONE)
+            : blockEnd
+
+          items.push({
+            start: blockStartLabel || '9:00 AM',
+            end: blockEndLabel || '10:00 AM',
+            title: String(firstRankedItem?.title ?? 'Source-backed priority block'),
+            kind: firstRankedItem?.type === 'application' ? 'application' : 'task',
+            sourceCardIds: firstRankedItem?.id ? [String(firstRankedItem.id)] : [],
+            sourceEventId: null,
+            locked: false,
+          })
+        }
+
+        const rawOutput = {
+          nativeEnhancements: [],
+          dailyBrief: null,
+          cardInsights: todayCardId
+            ? [{
+                cardId: todayCardId,
+                insight: 'Use the rendered rows as the day plan.',
+                suggestedMove: '',
+                cleanupSuggestion: '',
+                nativeSlot: 'aiDailySchedulePlan',
+                nativeText: 'Use the rendered rows as the day plan.',
+                aiDailySchedulePlan: {
+                  cardId: todayCardId,
+                  brief: 'Use the fixed events as anchors, then put the best source-backed work into the open rows.',
+                  items,
+                },
+                scheduleBlockPlans: [],
+                plannedSubBlocks: [],
+                lookAheadDayPlans: [],
+                priorityHint: 'high',
+                reason: 'dev valid Today Schedule plan simulation',
+                confidence: 'medium',
+              }]
+            : [],
+          createdCards: [],
+        }
+        const normalizedOutput = normalizeAIInsightOutput(rawOutput, {
+          targetCardIds: currentCards.map((card) => card.id),
+          targetCards: currentCards,
+          mandatoryTargetIds: mandatoryAiTargetIds,
+          mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
+          maxInlineInsights: currentInputDiagnostic.maxInlineInsights,
+        })
+        const contractDiagnostic = getTodayScheduleContractDiagnostic(rawOutput, {
+          requiredCardId: todayCardId,
+          currentCardId: todayCardId,
+        })
+        const result = {
+          todayCardId,
+          rawItemsCount: items.length,
+          selectedRankedItem: firstRankedItem
+            ? {
+                id: firstRankedItem.id ?? null,
+                title: firstRankedItem.title ?? null,
+                type: firstRankedItem.type ?? null,
+                urgencyTier: firstRankedItem.urgencyTier ?? null,
+              }
+            : null,
+          firstUsableBlock: firstUsableBlock
+            ? {
+                start: firstUsableBlock.start ?? firstUsableBlock.startLabel ?? null,
+                end: firstUsableBlock.end ?? firstUsableBlock.endLabel ?? null,
+                durationMinutes: firstUsableBlock.durationMinutes ?? null,
+              }
+            : null,
+          rankedItemTitles: rankedSchedulingItems.map((item) => ({
+            title: item.title ?? null,
+            urgencyTier: item.urgencyTier ?? null,
+          })).slice(0, 12),
+          normalizedOutput,
+          contractDiagnostic,
+        }
+
+        updateAiOutputContractDiagnostic({
+          attemptId: 'dev-valid-today-schedule-plan',
+          trigger: 'dev_contract_simulation',
+          rawOutput: {
+            received: true,
+            topLevelKeys: Object.keys(rawOutput),
+            redactedPreview: getRedactedOutputPreview(rawOutput),
+          },
+          todayScheduleContract: normalizedOutput.todayScheduleContractDiagnostic ?? contractDiagnostic,
+          validation: {
+            passed: Boolean(normalizedOutput.isValid),
+            failureReasons: getUniqueDiagnosticReasons(normalizedOutput.outputIncompleteReasons ?? []),
+            duplicateFailureReasons: getDuplicateDiagnosticReasons(normalizedOutput.outputIncompleteReasons ?? []),
+          },
+          mergeRender: {
+            mergeAttempted: Boolean(normalizedOutput.isValid),
+            mergeCompleted: false,
+            renderedOutputCount: 0,
+            todayScheduleRendered: false,
+          },
+        })
+
+        window.__NORTHLINE_LAST_VALID_PLAN_VALIDATION__ = result
+        setAiRefreshHealthTick((currentTick) => currentTick + 1)
+
+        return result
+      },
+      forceManualAiRefresh: () => handleRefreshAiInsights(),
+    }
+
+    window.__NORTHLINE_REFRESH_TEST_CONTROLS__ = controls
+
+    return () => {
+      if (window.__NORTHLINE_REFRESH_TEST_CONTROLS__ === controls) {
+        delete window.__NORTHLINE_REFRESH_TEST_CONTROLS__
+      }
+    }
+  }, [
+    aiInsightInput.localDate,
+    aiInsightInput.currentAiTargets?.todaySchedule?.cardId,
+    currentAIInsightInputSummary,
+    handleRefreshAiInsights,
+    aiInsightInput.mandatoryInsightTargets,
+    mandatoryAiTargetIds,
+    semanticHash,
+    updateAiOutputContractDiagnostic,
+    updateAiRefreshRulesDiagnostic,
+  ])
 
   const maybeAutoRefreshSources = async (reason = 'auto_stale') => {
     if (sharedSourceRefreshPromise) {
@@ -10537,6 +13751,7 @@ function App() {
         preserveRestoredCards: true,
         silent: true,
         reason: 'join_existing',
+        triggerAiAfterSourceRefresh: false,
       })
     }
 
@@ -10578,6 +13793,7 @@ function App() {
         preserveRestoredCards: true,
         silent: true,
         reason: 'auto_daily_source_check',
+        triggerAiAfterSourceRefresh: false,
       })
     }
 
@@ -10691,6 +13907,20 @@ function App() {
   const handleRefreshSuggestions = () => {
     void handleRefreshFeed({ reason: 'manual' })
   }
+
+  const handleCopyAiRefreshHealth = useCallback(() => {
+    const snapshot = buildAiRefreshHealthSnapshot()
+
+    window.__NORTHLINE_AI_REFRESH_HEALTH__ = snapshot
+    window.__NORTHLINE_LAST_COPIED_AI_REFRESH_HEALTH__ = snapshot
+    setAiRefreshHealthSnapshot(snapshot)
+    void copyDiagnosticToClipboard(snapshot)
+  }, [buildAiRefreshHealthSnapshot])
+
+  const handleCopyAiRefreshHistory = useCallback(() => {
+    window.__NORTHLINE_LAST_COPIED_AI_REFRESH_HISTORY__ = aiRefreshHealthHistory
+    void copyDiagnosticToClipboard(aiRefreshHealthHistory)
+  }, [aiRefreshHealthHistory])
 
   const handleResetAiUsage = () => {
     setAiUsageState(resetAiUsageCounters(todayKey))
@@ -10979,6 +14209,13 @@ function App() {
         onUnpinWallpaper={handleUnpinWallpaper}
         sources={dataSources}
         sourceAutoRefreshState={sourceAutoRefreshState}
+      />
+      <AiRefreshHealthPanel
+        health={aiRefreshHealthSnapshot}
+        history={aiRefreshHealthHistory}
+        onCopyHealth={handleCopyAiRefreshHealth}
+        onCopyHistory={handleCopyAiRefreshHistory}
+        onForceManualRefresh={handleRefreshAiInsights}
       />
     </main>
   )

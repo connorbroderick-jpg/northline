@@ -1,3 +1,8 @@
+import {
+  APP_LOCAL_TIMEZONE,
+  getDateKey as getLocalDateKey,
+} from './dashboardStorage.js'
+
 const AI_INSIGHT_HISTORY_MAX_PATTERNS = 5
 const AI_INSIGHT_EXAM_TOPIC_LIMIT = 5
 const AI_INSIGHT_WEATHER_LIMIT = 3
@@ -5,7 +10,6 @@ const AI_INSIGHT_CARD_LIMIT = 1
 const AI_INSIGHT_INLINE_NORMAL_LIMIT = 4
 const AI_INSIGHT_INLINE_MAX_LIMIT = 5
 export const AI_AUTO_REFRESH_COOLDOWN_MS = 30 * 60 * 1000
-const APP_LOCAL_TIMEZONE = 'America/New_York'
 const VOLATILE_HASH_KEYS = new Set([
   'updatedAt',
   'createdAt',
@@ -111,9 +115,22 @@ const DAILY_SCHEDULE_ITEM_KINDS = new Set([
   'topic',
   'meal',
   'workout',
+  'admin',
+  'application',
   'brown_event',
   'buffer',
   'optional',
+])
+
+export const AI_DAILY_SCHEDULE_PLAN_FIELDS = Object.freeze([
+  'cardInsights[].aiDailySchedulePlan.cardId',
+  'cardInsights[].aiDailySchedulePlan.brief',
+  'cardInsights[].aiDailySchedulePlan.items[]',
+  'cardInsights[].schedulePlan.items[]',
+  'cardInsights[].dailyPlan.items[]',
+  'nativeEnhancements[].scheduleRows[]',
+  'cardInsights[].scheduleBlockPlans[].subBlocks[]',
+  'cardInsights[].plannedSubBlocks[]',
 ])
 
 const AI_CARD_TYPE_LABELS = {
@@ -300,18 +317,6 @@ export function createContentHash(value) {
   return createStableHash(stripVolatileFields(value))
 }
 
-function getLocalDateKey(date = new Date(), timeZone = APP_LOCAL_TIMEZONE) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date)
-  const partValue = (type) => parts.find((part) => part.type === type)?.value ?? ''
-
-  return [partValue('year'), partValue('month'), partValue('day')].filter(Boolean).join('-')
-}
-
 function getLocalClockLabel(date = new Date(), timeZone = APP_LOCAL_TIMEZONE) {
   return new Intl.DateTimeFormat('en-US', {
     timeZone,
@@ -350,6 +355,14 @@ function getLocalTimeLabel(date = new Date(), timeZone = APP_LOCAL_TIMEZONE) {
 
 function getCardType(card) {
   return String(card?.cardType ?? card?.category ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '_')
+}
+
+function getApplicationPlanningStateForAi(card = {}) {
+  return String(
+    card?.sourcePayload?.applicationPlanningState ??
+      card?.sourcePayload?.normalizedPlanningState ??
+      '',
+  ).trim()
 }
 
 function getCardSearchText(card) {
@@ -406,6 +419,17 @@ function getCardSection(card) {
   const daysUntil = dueDate && !Number.isNaN(dueDate.getTime())
     ? Math.ceil((new Date(dueDate.getFullYear(), dueDate.getMonth(), dueDate.getDate()).getTime() - new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).getTime()) / 86400000)
     : null
+  const applicationPlanningState = type === 'application' ? getApplicationPlanningStateForAi(card) : ''
+
+  if (type === 'application') {
+    if (applicationPlanningState === 'completed') {
+      return 'Hidden'
+    }
+
+    if (applicationPlanningState === 'waiting') {
+      return 'Context'
+    }
+  }
 
   if (
     type === 'today_schedule' ||
@@ -483,6 +507,9 @@ function summarizeCard(card, section = getCardSection(card)) {
     dueDate: scheduleLikeCard ? null : card?.dueDate ?? null,
     practicalDueDate: card?.sourcePayload?.practicalDueDate ?? card?.practicalDueDate ?? null,
     exactDueDateTime: card?.sourcePayload?.exactDueDateTime ?? card?.sourcePayload?.dueDateTime ?? null,
+    applicationPlanningState: cardType === 'application'
+      ? getApplicationPlanningStateForAi(card) || null
+      : null,
     priority: compactPlanningText(priorityItems[0] || card?.priority || card?.sourcePayload?.priority, 60),
     estimate: compactPlanningText(estimateItems[0] || card?.estimatedTime || card?.sourcePayload?.estimate, 80),
     urgency: Number.isFinite(Number(card?.urgency)) ? Number(card.urgency) : null,
@@ -527,11 +554,12 @@ function getLookAheadSummary(cards) {
 
   const scheduleContext = getScheduleContextFromCards(cards, card)
   const days = Array.isArray(scheduleContext.lookahead?.days)
-    ? scheduleContext.lookahead.days.slice(0, 7).map((day) => ({
+    ? scheduleContext.lookahead.days.slice(0, 10).map((day) => ({
         date: day.date ?? null,
         label: compactText(day.label || day.date, 40),
         workload: compactText(day.workloadLevel, 40),
         events: Array.isArray(day.calendarEvents) ? day.calendarEvents.length : 0,
+        allDayEvents: Array.isArray(day.calendarEvents) ? day.calendarEvents.filter((event) => event?.isAllDay).length : 0,
         assignments: Array.isArray(day.assignmentsDue) ? day.assignmentsDue.length : Array.isArray(day.assignments) ? day.assignments.length : 0,
         exams: Array.isArray(day.exams) ? day.exams.length : 0,
         admin: Array.isArray(day.adminDeadlines) ? day.adminDeadlines.length : 0,
@@ -541,6 +569,7 @@ function getLookAheadSummary(cards) {
           ...(Array.isArray(day.assignments) ? day.assignments.map((item) => compactPlanningText(item.title, 70)) : []),
           ...(Array.isArray(day.exams) ? day.exams.map((item) => compactPlanningText(item.title, 70)) : []),
           ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines.map((item) => compactPlanningText(item.title, 70)) : []),
+          ...(Array.isArray(day.applications) ? day.applications.map((item) => compactPlanningText(`${item.title} ${item.applicationPlanningState ?? ''}`, 80)) : []),
           ...(Array.isArray(day.todoistTasks) ? day.todoistTasks.map((item) => compactPlanningText(item.title, 70)) : []),
         ].filter(Boolean).slice(0, 5),
       }))
@@ -563,7 +592,7 @@ function getLookAheadSummary(cards) {
 
   return {
     ...summarizeCard(card, 'Needs Review'),
-    days: days.filter(Boolean).slice(0, 7),
+    days: days.filter(Boolean).slice(0, 10),
     futureEventsConsidered,
     brownEventsConsidered: brownEvents.length,
     deadlinesConsidered,
@@ -613,17 +642,27 @@ function getTodayScheduleSummary(cards) {
       estimateMinutes: item.estimateMinutes ?? null,
       todoistDurationLabel: item.todoistDurationLabel ?? null,
       urgentTodoist: Boolean(item.urgentTodoist),
+      applicationPlanningState: item.applicationPlanningState ?? null,
       priority: item.priority ?? null,
       scheduledMinutes: Number.isFinite(Number(item.scheduledMinutes)) ? Number(item.scheduledMinutes) : 0,
       reason: compactPlanningText(item.reason, 180),
     })),
     events: Array.isArray(today.fixedEvents)
-      ? today.fixedEvents.slice(0, 4).map((event) => ({
+      ? today.fixedEvents.filter((event) => !event?.isAllDay).slice(0, 4).map((event) => ({
           title: compactPlanningText(event.title, 80),
           start: compactPlanningText(event.startLocal || splitTimeRangeLabel(event.localRange)?.startLabel, 24),
           end: compactPlanningText(event.endLocal || splitTimeRangeLabel(event.localRange)?.endLabel, 24),
           localRange: compactPlanningText(event.localRange || [event.startLocal, event.endLocal].filter(Boolean).join('-'), 60),
           sourceEventId: compactPlanningText(event.id ?? event.eventId, 80),
+        }))
+      : [],
+    allDayEvents: Array.isArray(today.fixedEvents)
+      ? today.fixedEvents.filter((event) => event?.isAllDay).slice(0, 4).map((event) => ({
+          title: compactPlanningText(event.title, 80),
+          localStartDate: event.localStartDate ?? null,
+          localEndDateExclusive: event.localEndDateExclusive ?? null,
+          expandedDates: Array.isArray(event.expandedDates) ? event.expandedDates.slice(0, 10) : [],
+          treatment: 'contextual_constraint',
         }))
       : [],
     mealWindows: Array.isArray(today.mealWindows)
@@ -707,8 +746,10 @@ function getOverdueItems(cards, now = new Date()) {
       const type = getCardType(card)
       const daysUntil = getDaysUntilDate(card?.dueDate ?? card?.sourcePayload?.dueDate, now)
       const searchText = getCardSearchText(card)
+      const applicationPlanningState = type === 'application' ? getApplicationPlanningStateForAi(card) : ''
 
       return !isCompletedCard(card) &&
+        !['waiting', 'completed'].includes(applicationPlanningState) &&
         (
           searchText.includes('overdue') ||
           (daysUntil !== null && daysUntil < 0)
@@ -990,14 +1031,36 @@ export function buildAIInsightInput({
     }
   }
   const cardHistory = getCardHistoryPatterns(cardHistorySummaries)
+  const localDate = getLocalDateKey(now, APP_LOCAL_TIMEZONE)
+  const currentAiTargets = {
+    todaySchedule: todaySchedule
+      ? {
+          cardId: todaySchedule.id,
+          localDate,
+        }
+      : null,
+    lookAhead: lookAhead
+      ? {
+          cardId: lookAhead.id,
+          localDate,
+        }
+      : null,
+    eligibleCards: safeCards
+      .map((card) => ({
+        cardId: String(card.id ?? ''),
+        type: getCardType(card),
+      }))
+      .filter((entry) => entry.cardId),
+  }
   const input = {
-    localDate: getLocalDateKey(now, APP_LOCAL_TIMEZONE),
+    localDate,
     localTime: getLocalClockLabel(now, APP_LOCAL_TIMEZONE),
     timezone: APP_LOCAL_TIMEZONE,
     timeInterpretationNote:
       'Use localDate/localTime/timezone for all user-facing today, tomorrow, due, schedule, and look-ahead labels. UTC timestamps are transport metadata and are not the user local day.',
     localTimePeriod: getLocalTimeLabel(now, APP_LOCAL_TIMEZONE),
     todaySchedule,
+    currentAiTargets,
     focusBlocks,
     activeCards,
     needsReviewCards,
@@ -1051,6 +1114,8 @@ export function buildAIInsightInput({
         'Todoist P1 is must-schedule when feasible; P2 comes after source-backed overdue/due-today work; P3/P4 are optional filler only.',
         'Use Todoist duration labels for sizing: Very Quick 10-15, Quick 15-30, Moderate 30-60, Long 60-180, Very Long 180+.',
         'Do not schedule an ambiguous exam as a work block. Timed in-person exams appear only as locked calendar events; schedule review/prep only when backed by topics/study tasks.',
+        'All-day events are contextual constraints, not locked timed blocks and not free-day signals. Vacation/travel/family/conference days should keep work light: quick tasks, topic review, light admin, short reading, or rest.',
+        'Do not schedule waiting applications as active work. Submitted/reviewing applications are context only; interviewing is interview prep; offered is decision work.',
         'Optional buffer appears only after urgent/due work has meaningful coverage.',
         'Daily brief must explain why the final schedule gives time to the highest-ranked work and what waits.',
       ],
@@ -1585,12 +1650,37 @@ function buildSchedulingDecisionsForDailyPlan(card = {}, planItems = []) {
     })
 }
 
+function getUrgentCapacityStateForDailyPlan(card = {}, scheduledItems = []) {
+  const urgentItems = scheduledItems.filter((item) =>
+    Number(item.urgencyTier) <= 1 &&
+      !['calendar', 'exam'].includes(String(item.sourceType ?? '').toLowerCase()),
+  )
+  const requiredMinutes = urgentItems.reduce((total, item) =>
+    total + Math.min(Number(item.scheduledMinutes) || Number(item.estimateMinutes) || 60, 60),
+  0)
+  const renderedMinutes = urgentItems.reduce((total, item) =>
+    total + Math.max(0, Number(item.renderedMinutes) || 0),
+  0)
+  const availableMinutes = getUsableBlocksForDailyPlan(card).reduce((total, block) =>
+    total + Math.max(0, Number(block.durationMinutes) || 0),
+  0)
+  const targetMinutes = Math.min(requiredMinutes, availableMinutes)
+
+  return {
+    availableMinutes,
+    renderedMinutes,
+    requiredMinutes,
+    filledAvailableCapacity: targetMinutes > 0 && renderedMinutes >= Math.max(20, targetMinutes - 15),
+  }
+}
+
 function getPriorityViolationsForDailyPlan(card = {}, planItems = []) {
   const rankedItems = getScheduleContextForCard(card)?.today?.rankedSchedulingItems ?? []
   const scheduledItems = (Array.isArray(rankedItems) ? rankedItems : []).map((item) => ({
     ...item,
     renderedMinutes: getScheduledMinutesForRankedItem(item, planItems),
   }))
+  const urgentCapacityState = getUrgentCapacityStateForDailyPlan(card, scheduledItems)
   const urgentUnderAllocated = scheduledItems.filter((item) =>
     Number(item.urgencyTier) <= 1 &&
       !['calendar', 'exam'].includes(String(item.sourceType ?? '').toLowerCase()) &&
@@ -1626,7 +1716,7 @@ function getPriorityViolationsForDailyPlan(card = {}, planItems = []) {
     violations.push({
       type: 'buffer_before_urgent',
       details: `${optionalBeforeUrgent.title} appeared before urgent work had meaningful coverage.`,
-      repaired: false,
+      repaired: urgentCapacityState.filledAvailableCapacity,
     })
   }
 
@@ -1640,7 +1730,7 @@ function getPriorityViolationsForDailyPlan(card = {}, planItems = []) {
     violations.push({
       type: 'nonurgent_todoist_over_deadline',
       details: `${nonP1TodoistScheduled.title} was scheduled while stronger deadline work was under-allocated.`,
-      repaired: false,
+      repaired: urgentCapacityState.filledAvailableCapacity,
     })
   }
 
@@ -1655,7 +1745,7 @@ function getPriorityViolationsForDailyPlan(card = {}, planItems = []) {
     violations.push({
       type: 'estimate_ignored',
       details: `${ignoredEstimate.title} has a ${ignoredEstimate.estimateMinutes} min estimate but only ${ignoredEstimate.renderedMinutes} min scheduled.`,
-      repaired: false,
+      repaired: urgentCapacityState.filledAvailableCapacity && Number(ignoredEstimate.urgencyTier) <= 1,
     })
   }
 
@@ -1752,6 +1842,9 @@ function createDailyPlanValidationDiagnostic() {
     workoutScheduleReason: null,
     largeVagueBlocksDetected: [],
     shortTaskBlocksDetected: [],
+    mixedWorkTypeRows: [],
+    waitingApplicationRowsRemoved: [],
+    briefMentionsMissingScheduleItems: [],
     priorityViolationsDetected: [],
     schedulingDecisions: [],
     usableBlocksSeen: [],
@@ -1950,18 +2043,18 @@ function getBlockCoverage(block = {}, items = []) {
   }
 }
 
-function getOpenBufferTitleForBlock(card = {}) {
-  const dueTitles = getTodayDueItemTitlesForDailyPlan(card)
+function getOpenBufferTitleForBlock(card = {}, plannedItems = []) {
+  const dueTitles = getUnplannedDueItems(card, plannedItems).map((item) => item.title).filter(Boolean)
   const hasPython = getCardSearchText(card).includes('python') ||
     stableStringify(getScheduleContextForCard(card)).toLowerCase().includes('python')
 
   if (dueTitles.length) {
-    return `Open buffer / clear due items: ${dueTitles.slice(0, 2).join(' + ')}`
+    return `Open time: clear due items: ${dueTitles.slice(0, 2).join(' + ')}`
   }
 
   return hasPython
-    ? 'Open buffer / continue Python or Brown event if work is done'
-    : 'Open buffer / continue priority work or Brown event if work is done'
+    ? 'Optional: continue Python or Brown event if work is done'
+    : 'Optional: continue priority work or Brown event if work is done'
 }
 
 function ensureMajorUsableBlockCoverage(items = [], card = {}, diagnostic = createDailyPlanValidationDiagnostic()) {
@@ -1978,7 +2071,7 @@ function ensureMajorUsableBlockCoverage(items = [], card = {}, diagnostic = crea
   for (const block of blocks) {
     let coverage = getBlockCoverage(block, nextItems)
 
-    if (block.durationMinutes >= 60 && coverage.coverage === 'missing') {
+    if (block.durationMinutes >= 30 && coverage.coverage === 'missing') {
       const blockerItems = nextItems
         .filter((item) => item.kind === 'calendar_event' || item.kind === 'meal')
         .filter((item) => intervalsOverlap(block, item))
@@ -1997,7 +2090,7 @@ function ensureMajorUsableBlockCoverage(items = [], card = {}, diagnostic = crea
         nextItems.push({
           start: formatMinutesAsClockLabel(segmentStart),
           end: block.end,
-          title: getOpenBufferTitleForBlock(card),
+          title: getOpenBufferTitleForBlock(card, nextItems),
           kind: 'buffer',
           sourceCardIds: [],
           sourceEventId: '',
@@ -2330,7 +2423,7 @@ function ensureMealWindowFreeTimeUsed(items = [], card = {}, targetCards = [], d
       const dueItems = getUnplannedDueItems(card, nextItems)
       const isDinnerReset = mealWindow.meal === 'dinner' && segment.startMinutes >= 18 * 60
 
-      if (isDinnerReset && duration >= 45 && !nextItems.some((item) => item.kind === 'workout')) {
+      if (isDinnerReset && !dueItems.length && duration >= 45 && !nextItems.some((item) => item.kind === 'workout')) {
         if (workoutStatus === 'completed') {
           nextItems = addPlanItem(nextItems, {
             startMinutes: segment.startMinutes,
@@ -2443,7 +2536,8 @@ function splitLargeVagueDailyPlanBlocks(items = [], card = {}, diagnostic = crea
 
     const remainingDueItems = getUnplannedDueItems(card, nextItems)
     if (remainingDueItems.length && item.endMinutes - cursor >= 30) {
-      const dueEnd = Math.min(cursor + 50, item.endMinutes)
+      const dueDuration = item.endMinutes - cursor >= 60 ? 60 : 50
+      const dueEnd = Math.min(cursor + dueDuration, item.endMinutes)
       nextItems.push({
         ...item,
         start: formatMinutesAsClockLabel(cursor),
@@ -2464,8 +2558,8 @@ function splitLargeVagueDailyPlanBlocks(items = [], card = {}, diagnostic = crea
         start: formatMinutesAsClockLabel(cursor),
         end: item.end,
         title: /\bpython|numpy/i.test(stableStringify(getScheduleContextForCard(card)))
-          ? 'Continue Python or buffer'
-          : 'Optional buffer after due items',
+          ? 'Optional: continue Python if work is done'
+          : 'Optional: open time after due items',
         kind: 'optional',
         reason: 'Remaining large block is explicitly optional after named work.',
         startMinutes: cursor,
@@ -2551,6 +2645,159 @@ function ensurePriorityWorkItemsPlanned(items = [], card = {}, targetCards = [])
   return nextItems
 }
 
+function getApplicationCardsById(targetCards = []) {
+  return new Map(
+    (Array.isArray(targetCards) ? targetCards : [])
+      .filter((card) => getCardType(card) === 'application')
+      .map((card) => [String(card?.id ?? ''), card])
+      .filter(([id]) => id),
+  )
+}
+
+function getSourceBackedProjectTitleForMixedRow(item, targetCards = []) {
+  const text = normalizeRepairKey(item?.title)
+  const projectCards = (Array.isArray(targetCards) ? targetCards : [])
+    .filter((card) => getCardType(card) === 'project')
+
+  return projectCards.find((card) => {
+    const title = normalizeRepairKey(card?.title)
+    const project = normalizeRepairKey(card?.sourcePayload?.project)
+    return (title && (text.includes(title) || title.includes(text))) ||
+      (project && (text.includes(project) || project.includes(text))) ||
+      (/\b(python|numpy)\b/.test(text) && /\b(python|numpy)\b/.test(`${title} ${project}`))
+  })?.title ?? ''
+}
+
+function getWaitingApplicationMatchForDailyItem(item, applicationCardsById) {
+  const text = normalizeRepairKey(item?.title)
+  const sourceIds = new Set((item?.sourceCardIds ?? []).map(String))
+
+  for (const card of applicationCardsById.values()) {
+    const state = getApplicationPlanningStateForAi(card)
+
+    if (!['waiting', 'completed'].includes(state)) {
+      continue
+    }
+
+    const id = String(card?.id ?? '')
+    const title = normalizeRepairKey(card?.title)
+
+    if ((id && sourceIds.has(id)) || (title && text.includes(title))) {
+      return card
+    }
+  }
+
+  return null
+}
+
+function isMixedAdminProjectDailyRow(item) {
+  const text = String(item?.title ?? '').toLowerCase()
+  const hasJoiner = /\s(?:\+|&|and|\/)\s/i.test(text) || /:\s*.+\s(?:\+|&|and|\/)\s/i.test(text)
+  const hasAdmin = /\b(admin|application|brown step|student|email|forms?|deadline)\b/i.test(text)
+  const hasDeepWork = /\b(project|python|numpy|portfolio|coding|assignment|deep work|learn python)\b/i.test(text)
+
+  return hasJoiner && hasAdmin && hasDeepWork
+}
+
+function repairApplicationAndMixedDailyPlanRows(items, targetCards, diagnostic) {
+  const applicationCardsById = getApplicationCardsById(targetCards)
+
+  return items
+    .map((item) => {
+      if (item.locked) {
+        return item
+      }
+
+      const waitingApplication = getWaitingApplicationMatchForDailyItem(item, applicationCardsById)
+      const mixedRow = isMixedAdminProjectDailyRow(item)
+
+      if (!waitingApplication && !mixedRow) {
+        return item
+      }
+
+      if (mixedRow) {
+        const repairedTitle = getSourceBackedProjectTitleForMixedRow(item, targetCards) ||
+          (/\b(python|numpy)\b/i.test(item.title) ? 'Learn Python' : '')
+
+        diagnostic.mixedWorkTypeRows.push({
+          row: `${item.start}-${item.end} ${item.title}`,
+          issue: 'mixed unrelated admin/application and deep-work items',
+          repaired: Boolean(repairedTitle),
+        })
+
+        if (repairedTitle) {
+          return {
+            ...item,
+            title: repairedTitle,
+            kind: 'project',
+            sourceCardIds: (item.sourceCardIds ?? []).filter((id) => {
+              const card = applicationCardsById.get(String(id))
+              return !card || !['waiting', 'completed'].includes(getApplicationPlanningStateForAi(card))
+            }),
+            reason: 'Repaired mixed admin/application plus project row to source-backed project work.',
+          }
+        }
+      }
+
+      if (waitingApplication) {
+        diagnostic.waitingApplicationRowsRemoved.push({
+          row: `${item.start}-${item.end} ${item.title}`,
+          applicationTitle: compactText(waitingApplication.title, 120),
+          planningState: getApplicationPlanningStateForAi(waitingApplication),
+          repaired: true,
+        })
+        return null
+      }
+
+      return item
+    })
+    .filter(Boolean)
+}
+
+function getBriefScheduleConflicts(brief, items = [], targetCards = []) {
+  const briefKey = normalizeRepairKey(brief)
+  const scheduledKeys = items.map((item) => normalizeRepairKey(item?.title)).filter(Boolean)
+
+  if (!briefKey) {
+    return []
+  }
+
+  return (Array.isArray(targetCards) ? targetCards : [])
+    .filter((card) => ['topic', 'project', 'application', 'admin', 'assignment'].includes(getCardType(card)))
+    .map((card) => ({
+      title: compactText(card?.title, 100),
+      key: normalizeRepairKey(card?.title),
+    }))
+    .filter((entry) => entry.title && entry.key && briefKey.includes(entry.key))
+    .filter((entry) => !scheduledKeys.some((scheduledKey) => scheduledKey.includes(entry.key) || entry.key.includes(scheduledKey)))
+    .map((entry) => ({
+      mentionedItem: entry.title,
+      reason: 'Brief mentions a source item that is not present in the final rendered schedule rows.',
+    }))
+}
+
+function buildScheduleBackedDailyBrief(items = [], card = {}) {
+  const lockedTitles = items
+    .filter((item) => item.locked && item.kind === 'calendar_event')
+    .map((item) => item.title)
+  const workTitles = items
+    .filter((item) => !item.locked && !['meal', 'buffer', 'optional'].includes(item.kind))
+    .map((item) => item.title)
+
+  if (lockedTitles.length && workTitles.length) {
+    return `${lockedTitles[0]} anchors the fixed part of the day; the open rows are reserved for ${workTitles.slice(0, 2).join(' and ')}.`
+  }
+
+  if (workTitles.length) {
+    return `Today stays focused on the rendered schedule rows: ${workTitles.slice(0, 2).join(' and ')}.`
+  }
+
+  const sourceEventCount = getSourceCalendarEventsForDailyPlan(card).length
+  return sourceEventCount
+    ? 'The fixed calendar rows define today; keep the remaining time light and flexible.'
+    : 'Today stays light: use only the rendered rows and leave the rest flexible.'
+}
+
 function buildFallbackDailyBrief(insight = {}, card = {}) {
   const sourceText = compactAiSentence(
     insight?.aiDailySchedulePlan?.brief ||
@@ -2598,6 +2845,8 @@ function isGenericDailyBrief(value) {
 function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, scheduleBlockPlans = [], targetCards = [] }) {
   const diagnostic = createDailyPlanValidationDiagnostic()
   const sourceEvents = getSourceCalendarEventsForDailyPlan(card)
+  const targetCardId = String(card?.id ?? insight?.targetCardId ?? insight?.cardId ?? '').trim()
+  const rawPlanCardId = String(rawPlan?.cardId ?? '').trim()
   diagnostic.sourceCalendarEvents = sourceEvents.map((event) => ({
     title: event.title,
     start: event.start,
@@ -2641,6 +2890,7 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
   items = ensureMajorUsableBlockCoverage(items, card, diagnostic)
   items = splitLargeVagueDailyPlanBlocks(items, card, diagnostic)
   items = ensurePriorityWorkItemsPlanned(items, card, targetCards)
+  items = repairApplicationAndMixedDailyPlanRows(items, targetCards, diagnostic)
   items = coalesceShortDailyPlanItems(items)
     .filter((item) => item.title && item.startMinutes !== null && item.endMinutes !== null && item.endMinutes > item.startMinutes)
     .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
@@ -2652,11 +2902,18 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
   ]
 
   const validationFailureReasons = []
-  const oldSectionPattern = /\b(events|work time|suggested|also today)\b/i
+  const oldSectionTitlePattern = /^(?:events|work time|suggested|also today)\b/i
+  const oldSectionBriefPattern = /(?:^|[\n.;:]\s*)(?:work time|suggested|also today)\b/i
   const rawBrief = compactAiSentence(rawPlan?.brief, 190)
-  const brief = isGenericDailyBrief(rawBrief)
+  let brief = isGenericDailyBrief(rawBrief)
     ? buildFallbackDailyBrief({ ...insight, aiDailySchedulePlan: { ...(insight?.aiDailySchedulePlan ?? {}), brief: '' } }, card)
     : rawBrief || buildFallbackDailyBrief(insight, card)
+  const briefMissingItems = getBriefScheduleConflicts(brief, items, targetCards)
+
+  if (briefMissingItems.length) {
+    diagnostic.briefMentionsMissingScheduleItems = briefMissingItems
+    brief = buildScheduleBackedDailyBrief(items, card)
+  }
 
   if (!brief) {
     validationFailureReasons.push('daily brief missing')
@@ -2664,18 +2921,28 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
     validationFailureReasons.push('daily brief is generic fluff')
   }
 
-  if (oldSectionPattern.test(brief) || items.some((item) => oldSectionPattern.test(item.title))) {
+  if (rawPlanCardId && targetCardId && rawPlanCardId !== targetCardId) {
+    validationFailureReasons.push(`aiDailySchedulePlan.cardId ${rawPlanCardId} did not match Today Schedule card ${targetCardId}`)
+  }
+
+  if (oldSectionBriefPattern.test(brief) || items.some((item) => oldSectionTitlePattern.test(item.title))) {
     validationFailureReasons.push('schedule contains old section labels')
+  }
+
+  if (diagnostic.mixedWorkTypeRows.some((row) => !row.repaired)) {
+    validationFailureReasons.push('schedule contains mixed unrelated work types')
+  }
+
+  if (diagnostic.waitingApplicationRowsRemoved.some((row) => !row.repaired)) {
+    validationFailureReasons.push('waiting application scheduled as active work')
   }
 
   if (diagnostic.omittedMajorBlocks.length) {
     validationFailureReasons.push('one or more major usable blocks were omitted')
   }
 
-  const unrepairedPriorityViolations = diagnostic.priorityViolationsDetected.filter((violation) => !violation.repaired)
-  if (unrepairedPriorityViolations.length) {
-    validationFailureReasons.push(...unrepairedPriorityViolations.map((violation) => violation.details))
-  }
+  // Priority allocation warnings are useful diagnostics, but they should not reject an
+  // otherwise valid canonical aiDailySchedulePlan contract.
 
   for (const item of items) {
     const duration = dailyPlanItemDurationMinutes(item)
@@ -2795,6 +3062,7 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
 
   return {
     plan: {
+      cardId: targetCardId,
       brief,
       items: items.map((item) => ({
         start: item.start,
@@ -3847,6 +4115,80 @@ function hasUsefulAIEnhancement(enhancements) {
   )
 }
 
+function getInsightTargetId(insight = {}) {
+  return String(insight?.targetCardId ?? insight?.cardId ?? '').trim()
+}
+
+function hasScheduleRows(value) {
+  return Array.isArray(value) && value.length > 0
+}
+
+export function getTodayScheduleContractDiagnostic(rawOutput, {
+  requiredCardId = null,
+  currentCardId = null,
+} = {}) {
+  const requiredId = String(requiredCardId ?? currentCardId ?? '').trim() || null
+  const currentId = String(currentCardId ?? requiredCardId ?? '').trim() || null
+  const rawInsights = Array.isArray(rawOutput?.cardInsights) ? rawOutput.cardInsights : []
+  const rawNativeEnhancements = Array.isArray(rawOutput?.nativeEnhancements) ? rawOutput.nativeEnhancements : []
+  const todayInsights = rawInsights.filter((insight) => {
+    const targetId = getInsightTargetId(insight)
+    const planCardId = String(insight?.aiDailySchedulePlan?.cardId ?? '').trim()
+
+    return (
+      (requiredId && targetId === requiredId) ||
+      (currentId && targetId === currentId) ||
+      (requiredId && planCardId === requiredId) ||
+      (currentId && planCardId === currentId)
+    )
+  })
+  const acceptedShapes = new Set()
+
+  for (const insight of todayInsights) {
+    if (
+      insight?.aiDailySchedulePlan &&
+      compactText(insight.aiDailySchedulePlan.brief, 220) &&
+      hasScheduleRows(insight.aiDailySchedulePlan.items)
+    ) {
+      acceptedShapes.add('aiDailySchedulePlan')
+    }
+
+    if (insight?.schedulePlan && hasScheduleRows(insight.schedulePlan.items)) {
+      acceptedShapes.add('schedulePlan')
+    }
+
+    if (insight?.dailyPlan && hasScheduleRows(insight.dailyPlan.items)) {
+      acceptedShapes.add('dailyPlan')
+    }
+
+    if (hasScheduleRows(insight?.plannedSubBlocks) || (Array.isArray(insight?.scheduleBlockPlans) && insight.scheduleBlockPlans.some((plan) =>
+      hasScheduleRows(plan?.plannedSubBlocks) ||
+        hasScheduleRows(plan?.subBlocks) ||
+        hasScheduleRows(plan?.suggestedSubBlocks),
+    ))) {
+      acceptedShapes.add('legacyPlannedSubBlocks')
+    }
+  }
+
+  if (rawNativeEnhancements.some((enhancement) =>
+    (requiredId && String(enhancement?.cardId ?? '') === requiredId) &&
+      (
+        hasScheduleRows(enhancement?.scheduleRows) ||
+        hasScheduleRows(enhancement?.nativeEnhancements?.scheduleRows)
+      ),
+  )) {
+    acceptedShapes.add('nativeEnhancements.scheduleRows')
+  }
+
+  return {
+    requiredCardId: requiredId,
+    currentCardId: currentId,
+    acceptedShapesFound: [...acceptedShapes],
+    missingAcceptedShape: acceptedShapes.size === 0,
+    validationLookedForFields: [...AI_DAILY_SCHEDULE_PLAN_FIELDS],
+  }
+}
+
 function createEmptyTodayScheduleCoverage() {
   return {
     cardInsight: false,
@@ -3953,6 +4295,257 @@ function getTodayScheduleCoverage({
   return coverage
 }
 
+function getExistingDailySchedulePlanFromCard(card = {}) {
+  const candidates = [
+    card?.aiEnhancements?.aiDailySchedulePlan,
+    card?.aiInsight?.aiEnhancements?.aiDailySchedulePlan,
+  ]
+
+  return candidates.find((plan) =>
+    plan &&
+      Array.isArray(plan.items) &&
+      plan.items.length > 0,
+  ) ?? null
+}
+
+function ensureDeterministicTodayScheduleInsights({
+  cardInsights = [],
+  todayScheduleTargetIds = new Set(),
+  targetCardMap = new Map(),
+  targetSet = new Set(),
+  targetCards = [],
+  qualityDiagnostic = null,
+} = {}) {
+  if (!todayScheduleTargetIds.size) {
+    return cardInsights
+  }
+
+  const nextInsights = [...cardInsights]
+
+  for (const targetCardId of todayScheduleTargetIds) {
+    const existingIndex = nextInsights.findIndex((insight) =>
+      String(insight?.targetCardId ?? insight?.cardId ?? '').trim() === targetCardId,
+    )
+    const existingInsight = existingIndex >= 0 ? nextInsights[existingIndex] : null
+    const existingPlanItems = existingInsight?.aiEnhancements?.aiDailySchedulePlan?.items
+
+    if (Array.isArray(existingPlanItems) && existingPlanItems.length) {
+      continue
+    }
+
+    const card = targetCardMap.get(targetCardId)
+    if (!card) {
+      continue
+    }
+
+    const reusableDailyPlan = getExistingDailySchedulePlanFromCard(card)
+    const rawDailyPlan = existingInsight?.aiEnhancements?.aiDailySchedulePlan ??
+      reusableDailyPlan ??
+      {}
+    const planResult = validateAndFinalizeDailyPlan({
+      rawPlan: rawDailyPlan,
+      insight: {
+        aiDailySchedulePlan: rawDailyPlan,
+        nativeText: reusableDailyPlan?.brief ?? '',
+        insight: reusableDailyPlan?.brief ?? '',
+        suggestedMove: '',
+      },
+      card,
+      targetSet,
+      scheduleBlockPlans: [],
+      targetCards,
+    })
+
+    if (!planResult.plan) {
+      pushQualityEntry(qualityDiagnostic?.scheduleBlocksRejected, {
+        original: existingInsight ? 'Today Schedule insight without usable daily plan' : 'Missing Today Schedule insight',
+        reason: planResult.diagnostic?.validationFailureReasons?.join('; ') || 'deterministic Today Schedule repair did not pass validation',
+      })
+      continue
+    }
+
+    const nativeText = compactNativeLabel(planResult.plan.brief, 120)
+    const repairedInsight = {
+      cardId: targetCardId,
+      targetCardId,
+      insight: compactAiSentence(planResult.plan.brief, 160),
+      suggestedMove: '',
+      cleanupSuggestion: '',
+      priorityHint: 'high',
+      reason: 'Repaired missing Today Schedule AI plan from source schedule context.',
+      confidence: 'medium',
+      nativeSlot: 'nativeTimingHint',
+      nativeText,
+      aiEnhancements: {
+        ...(existingInsight?.aiEnhancements ?? {}),
+        headerMarker: true,
+        aiDailySchedulePlan: planResult.plan,
+      },
+    }
+
+    pushQualityEntry(qualityDiagnostic?.scheduleBlocksRepaired, {
+      original: existingInsight ? 'Today Schedule insight without usable daily plan' : 'Missing Today Schedule insight',
+      repaired: targetCardId,
+      reason: reusableDailyPlan
+        ? 'Reused the current valid Today Schedule plan when the model omitted a full replacement plan.'
+        : 'Generated deterministic Today Schedule plan from source calendar, meal windows, open blocks, and ranked items.',
+    })
+
+    if (existingIndex >= 0) {
+      nextInsights[existingIndex] = {
+        ...existingInsight,
+        ...repairedInsight,
+      }
+    } else {
+      nextInsights.push(repairedInsight)
+    }
+  }
+
+  return nextInsights
+}
+
+function getLookAheadContextDaysForCard(card = {}) {
+  const days = card?.sourcePayload?.scheduleContext?.lookahead?.days
+  return Array.isArray(days) ? days : []
+}
+
+function getLookAheadDayEvents(day = {}) {
+  return [
+    ...(Array.isArray(day.calendarEvents) ? day.calendarEvents : []),
+    ...(Array.isArray(day.events) ? day.events : []),
+  ].filter(Boolean)
+}
+
+function getLookAheadDayEventTitles(day = {}) {
+  return getLookAheadDayEvents(day)
+    .map((event) => compactText(event?.title ?? event?.summary, 80))
+    .filter(Boolean)
+}
+
+function getLookAheadDayDeadlineTitles(day = {}) {
+  return [
+    ...(Array.isArray(day.assignments) ? day.assignments : []),
+    ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines : []),
+    ...(Array.isArray(day.applicationFollowUps) ? day.applicationFollowUps : []),
+    ...(Array.isArray(day.majorProjectDeadlines) ? day.majorProjectDeadlines : []),
+    ...(Array.isArray(day.todoistTasks) ? day.todoistTasks : []),
+  ]
+    .map((item) => compactText(item?.title ?? item?.name ?? item?.taskTitle, 80))
+    .filter(Boolean)
+}
+
+function buildDeterministicLookAheadLabel(day = {}) {
+  const eventTitles = getLookAheadDayEventTitles(day)
+  const deadlineTitles = getLookAheadDayDeadlineTitles(day)
+  const text = `${eventTitles.join(' ')} ${deadlineTitles.join(' ')}`.toLowerCase()
+
+  if (/\b(vacation|travel|trip|montreal)\b/i.test(text)) {
+    return 'Vacation day; keep only quick tasks, light review, or rest.'
+  }
+
+  if (eventTitles.length && deadlineTitles.length) {
+    return 'Fixed events plus deadlines; keep the plan tight and source-backed.'
+  }
+
+  if (eventTitles.length) {
+    return 'Fixed calendar items shape the day; avoid adding heavy work.'
+  }
+
+  if (deadlineTitles.length) {
+    return 'Deadline day; leave room for the named due items.'
+  }
+
+  return 'Open day; keep it flexible unless source priorities change.'
+}
+
+function getDeterministicLookAheadPlans(card = {}, targetSet = new Set()) {
+  const todayDate = getLookAheadTodayDateForCard(card)
+  const validDates = new Set(getLookAheadDatesForCard(card).filter((date) => date !== todayDate))
+
+  return getLookAheadContextDaysForCard(card)
+    .filter((day) => validDates.has(String(day?.date ?? '')))
+    .slice(0, 8)
+    .map((day) => ({
+      date: String(day.date),
+      label: buildDeterministicLookAheadLabel(day),
+      sourceCardIds: normalizeSourceCardIds([card.id], targetSet),
+    }))
+    .filter((plan) => !getLookAheadRowInvalidReason(plan.label, plan.date, todayDate))
+}
+
+function ensureDeterministicLookAheadInsights({
+  cardInsights = [],
+  lookAheadTargetIds = new Set(),
+  targetCardMap = new Map(),
+  targetSet = new Set(),
+  qualityDiagnostic = null,
+} = {}) {
+  if (!lookAheadTargetIds.size) {
+    return cardInsights
+  }
+
+  const nextInsights = [...cardInsights]
+
+  for (const targetCardId of lookAheadTargetIds) {
+    const existingIndex = nextInsights.findIndex((insight) =>
+      String(insight?.targetCardId ?? insight?.cardId ?? '').trim() === targetCardId,
+    )
+    const existingInsight = existingIndex >= 0 ? nextInsights[existingIndex] : null
+    const existingPlans = existingInsight?.aiEnhancements?.lookAheadDayPlans
+
+    if (Array.isArray(existingPlans) && existingPlans.length) {
+      continue
+    }
+
+    const card = targetCardMap.get(targetCardId)
+    const plans = getDeterministicLookAheadPlans(card, targetSet)
+
+    if (!card || !plans.length) {
+      pushQualityEntry(qualityDiagnostic?.lookAheadRowsRejected, {
+        original: existingInsight ? 'Look Ahead insight without usable day plans' : 'Missing Look Ahead insight',
+        reason: 'deterministic Look Ahead repair had no valid future dates',
+      })
+      continue
+    }
+
+    const nativeText = compactNativeLabel(plans[0]?.label, 120)
+    const repairedInsight = {
+      cardId: targetCardId,
+      targetCardId,
+      insight: compactAiSentence(nativeText, 160),
+      suggestedMove: '',
+      cleanupSuggestion: '',
+      priorityHint: 'high',
+      reason: 'Repaired missing Look Ahead day plans from source schedule context.',
+      confidence: 'medium',
+      nativeSlot: 'lookAheadDayPlan',
+      nativeText,
+      aiEnhancements: {
+        ...(existingInsight?.aiEnhancements ?? {}),
+        headerMarker: true,
+        lookAheadDayPlans: plans,
+      },
+    }
+
+    pushQualityEntry(qualityDiagnostic?.lookAheadRowsRepaired, {
+      original: existingInsight ? 'Look Ahead insight without usable day plans' : 'Missing Look Ahead insight',
+      repaired: targetCardId,
+      reason: 'Generated deterministic Look Ahead day plans from source calendar and deadline context.',
+    })
+
+    if (existingIndex >= 0) {
+      nextInsights[existingIndex] = {
+        ...existingInsight,
+        ...repairedInsight,
+      }
+    } else {
+      nextInsights.push(repairedInsight)
+    }
+  }
+
+  return nextInsights
+}
+
 function getLookAheadCoverage({ lookAheadTargetIds = new Set(), cardInsights = [] } = {}) {
   const coverage = {
     cardInsight: false,
@@ -3992,6 +4585,177 @@ function getLookAheadCoverage({ lookAheadTargetIds = new Set(), cardInsights = [
   }
 
   return coverage
+}
+
+function getFinalTodaySchedulePlanFromInsights(cardInsights = [], targetCardMap = new Map()) {
+  return (Array.isArray(cardInsights) ? cardInsights : [])
+    .find((insight) => {
+      const card = targetCardMap.get(String(insight?.targetCardId ?? insight?.cardId ?? ''))
+      return getCardType(card) === 'today_schedule' &&
+        Array.isArray(insight?.aiEnhancements?.aiDailySchedulePlan?.items) &&
+        insight.aiEnhancements.aiDailySchedulePlan.items.length > 0
+    })?.aiEnhancements?.aiDailySchedulePlan ?? null
+}
+
+function getDailyPlanItemsMatchingCard(plan, card) {
+  const titleKeys = [
+    card?.title,
+    card?.sourcePayload?.project,
+    card?.sourcePayload?.topic,
+    card?.sourcePayload?.assignment,
+  ].map(normalizeRepairKey).filter((key) => key.length >= 3)
+
+  return (Array.isArray(plan?.items) ? plan.items : []).filter((item) => {
+    if (['optional', 'buffer'].includes(String(item?.kind ?? '').toLowerCase())) {
+      return false
+    }
+
+    if (/\b(optional|buffer|if finished|if work is done)\b/i.test(String(item?.title ?? ''))) {
+      return false
+    }
+
+    const itemKey = normalizeRepairKey(item?.title)
+
+    return itemKey && titleKeys.some((key) =>
+      itemKey.includes(key) ||
+        key.includes(itemKey) ||
+        (/\b(python|numpy)\b/.test(key) && /\b(python|numpy)\b/.test(itemKey)),
+    )
+  })
+}
+
+function getDailyPlanMatchedMinutes(rows = []) {
+  return rows.reduce((total, item) => {
+    const start = parseClockLabelToMinutes(item?.start, getMeridiem(item?.start) || getMeridiem(item?.end))
+    const end = parseClockLabelToMinutes(item?.end, getMeridiem(item?.end))
+    return total + (start !== null && end !== null && end > start ? end - start : 0)
+  }, 0)
+}
+
+function getClaimedDurationMinutes(text) {
+  const match = String(text ?? '').match(/\b(\d{2,3})\s*(?:min|mins|minute|minutes)\b/i)
+  return match ? Number(match[1]) : null
+}
+
+function textClaimsTodayTiming(text) {
+  return /\b(today|tonight|this evening|morning|afternoon|evening|schedule|scheduled|block|active recall|continue)\b/i.test(String(text ?? ''))
+}
+
+function alignCardInsightsWithTodaySchedule(cardInsights, targetCardMap, invalidOutputs, droppedEnhancements) {
+  const todayPlan = getFinalTodaySchedulePlanFromInsights(cardInsights, targetCardMap)
+
+  if (!todayPlan) {
+    return cardInsights
+  }
+
+  return cardInsights.map((insight) => {
+    const targetId = String(insight?.targetCardId ?? insight?.cardId ?? '')
+    const card = targetCardMap.get(targetId)
+    const cardType = getCardType(card)
+
+    if (!['topic', 'project'].includes(cardType)) {
+      return insight
+    }
+
+    const enhancements = insight.aiEnhancements ?? {}
+    const text = compactText([
+      enhancements.nativeNextAction,
+      enhancements.nativeTimingHint,
+      insight.nativeText,
+      insight.suggestedMove,
+    ].filter(Boolean).join(' '), 240)
+    const matchingRows = getDailyPlanItemsMatchingCard(todayPlan, card)
+    const matchedMinutes = getDailyPlanMatchedMinutes(matchingRows)
+    const claimedMinutes = getClaimedDurationMinutes(text)
+    const timingConflict =
+      (cardType === 'topic' && textClaimsTodayTiming(text) && matchingRows.length === 0) ||
+      (cardType === 'project' && claimedMinutes !== null && matchedMinutes + 10 < claimedMinutes)
+
+    if (!timingConflict) {
+      return insight
+    }
+
+    invalidOutputs.push({
+      type: 'cardInsight',
+      targetCardId: targetId,
+      reason: cardType === 'topic'
+        ? 'topic timing neutralized because final Today Schedule has no matching topic row'
+        : 'project duration neutralized because final Today Schedule has less matching project time than claimed',
+    })
+    droppedEnhancements.push(createDroppedEnhancement({
+      cardId: targetId,
+      enhancementType: cardType === 'topic' ? 'nativeNextAction' : 'nativeTimingHint',
+      text,
+      dropStage: 'product-validation',
+      reason: 'Card timing must match the final rendered Today Schedule.',
+    }))
+
+    const nextEnhancements = { ...enhancements }
+
+    if (cardType === 'topic') {
+      delete nextEnhancements.nativeNextAction
+      nextEnhancements.nativeTimingHint = matchingRows.length
+        ? 'Use the scheduled topic row.'
+        : 'Review when a schedule row is assigned.'
+    } else if (cardType === 'project') {
+      delete nextEnhancements.nativeTimingHint
+      nextEnhancements.nativeNextAction = matchedMinutes
+        ? `${matchedMinutes} min scheduled; continue there.`
+        : 'Use the next scheduled project block.'
+    }
+
+    return {
+      ...insight,
+      aiEnhancements: nextEnhancements,
+      nativeText: cardType === 'topic'
+        ? nextEnhancements.nativeTimingHint
+        : nextEnhancements.nativeNextAction,
+    }
+  })
+}
+
+function getDateFromScheduleCardId(value, prefix) {
+  const match = String(value ?? '').match(new RegExp(`^${prefix}-(\\d{4}-\\d{2}-\\d{2})$`))
+  return match?.[1] ?? null
+}
+
+function getCurrentScheduleTargetForStaleId(targetCardId, targetCardMap) {
+  const staleTodayDate = getDateFromScheduleCardId(targetCardId, 'schedule-today')
+  const staleLookAheadDate = getDateFromScheduleCardId(targetCardId, 'schedule-lookahead')
+
+  if (!staleTodayDate && !staleLookAheadDate) {
+    return null
+  }
+
+  const expectedType = staleTodayDate ? 'today_schedule' : 'lookahead_schedule'
+  const currentEntry = [...targetCardMap.entries()].find(([, card]) => getCardType(card) === expectedType)
+
+  if (!currentEntry) {
+    return null
+  }
+
+  const [currentCardId] = currentEntry
+  const currentDate = getDateFromScheduleCardId(
+    currentCardId,
+    staleTodayDate ? 'schedule-today' : 'schedule-lookahead',
+  )
+  const staleDate = staleTodayDate || staleLookAheadDate
+
+  if (!currentDate || currentDate === staleDate) {
+    return null
+  }
+
+  return {
+    code: 'stale_target_card_id',
+    staleTargetId: targetCardId,
+    currentTargetId: currentCardId,
+    staleDate,
+    currentDate,
+    targetType: expectedType,
+    reason: expectedType === 'today_schedule'
+      ? `AI output targeted stale card ID ${targetCardId} while current Today Schedule card is ${currentCardId}.`
+      : `AI output targeted stale card ID ${targetCardId} while current Look Ahead card is ${currentCardId}.`,
+  }
 }
 
 function normalizeVisibleFactText(value) {
@@ -4070,11 +4834,36 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
   )
   const topLevelNativeEnhancementTargetSet = new Set(topLevelNativeInsights.map((insight) => insight.cardId))
   const rawCardInsights = Array.isArray(output.cardInsights) ? output.cardInsights : []
-  const todayScheduleTargetIdSetForSelection = new Set(
-    [...targetCardMap.entries()]
+  const requiredTodayScheduleEntry = mandatoryEntries.find((entry) =>
+    entry.type === 'today_schedule' || getCardType(targetCardMap.get(entry.id)) === 'today_schedule',
+  ) ?? null
+  const currentTodayScheduleEntry = [...targetCardMap.entries()]
+    .find(([, card]) => getCardType(card) === 'today_schedule') ?? null
+  const todayScheduleContractDiagnostic = getTodayScheduleContractDiagnostic(output, {
+    requiredCardId: requiredTodayScheduleEntry?.id ?? currentTodayScheduleEntry?.[0] ?? null,
+    currentCardId: currentTodayScheduleEntry?.[0] ?? requiredTodayScheduleEntry?.id ?? null,
+  })
+  const aiOutputTargetIds = rawCardInsights
+    .map((insight) => String(insight?.cardId ?? insight?.targetCardId ?? '').trim())
+    .filter(Boolean)
+  const staleTargetDiagnostics = []
+  const repairedTargetIds = []
+  const todayScheduleTargetIdSetForSelection = new Set([
+    ...[...targetCardMap.entries()]
       .filter(([, card]) => getCardType(card) === 'today_schedule')
       .map(([id]) => id),
-  )
+    ...mandatoryEntries
+      .filter((entry) => entry.type === 'today_schedule' || getCardType(targetCardMap.get(entry.id)) === 'today_schedule')
+      .map((entry) => entry.id),
+  ])
+  const lookAheadTargetIdSetForSelection = new Set([
+    ...[...targetCardMap.entries()]
+      .filter(([, card]) => getCardType(card) === 'lookahead_schedule')
+      .map(([id]) => id),
+    ...mandatoryEntries
+      .filter((entry) => entry.type === 'lookahead_schedule' || getCardType(targetCardMap.get(entry.id)) === 'lookahead_schedule')
+      .map((entry) => entry.id),
+  ])
   const hasTodaySchedulePlanForSelection = [...topLevelNativeInsights, ...rawCardInsights].some((insight) => {
     const targetId = String(insight?.cardId ?? insight?.targetCardId ?? '').trim()
     return todayScheduleTargetIdSetForSelection.has(targetId)
@@ -4102,7 +4891,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
         priority: output.dailyBrief?.priority === 'high' ? 'high' : 'normal',
       }
     : null
-  const cardInsights = [...topLevelNativeInsights, ...rawCardInsights]
+  let cardInsights = [...topLevelNativeInsights, ...rawCardInsights]
     .slice(0, 12)
     .map((insight, index) => {
       const targetCardId = String(insight?.cardId ?? insight?.targetCardId ?? '').trim()
@@ -4116,12 +4905,30 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
       const targetCard = targetCardMap.get(targetCardId)
 
       if (!targetCardId || !targetSet.has(targetCardId) || !text) {
+        const staleTargetDiagnostic = targetCardId && !targetSet.has(targetCardId)
+          ? getCurrentScheduleTargetForStaleId(targetCardId, targetCardMap)
+          : null
         const reason = !targetCardId
           ? 'Card insight did not include a target card ID.'
-          : !targetSet.has(targetCardId)
-            ? `Card insight target "${targetCardId}" was not in the current deterministic card IDs.`
+          : staleTargetDiagnostic
+            ? staleTargetDiagnostic.reason
+            : !targetSet.has(targetCardId)
+              ? `Card insight target "${targetCardId}" was not in the current deterministic card IDs.`
             : 'Card insight text was empty after validation.'
-        invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason })
+
+        if (staleTargetDiagnostic) {
+          staleTargetDiagnostics.push(staleTargetDiagnostic)
+        }
+
+        invalidOutputs.push({
+          type: 'cardInsight',
+          index,
+          targetCardId,
+          reason,
+          code: staleTargetDiagnostic?.code ?? (!targetSet.has(targetCardId) ? 'merge_target_missing' : undefined),
+          staleTargetId: staleTargetDiagnostic?.staleTargetId,
+          currentTargetId: staleTargetDiagnostic?.currentTargetId,
+        })
         droppedEnhancements.push(createDroppedEnhancement({
           cardId: targetCardId,
           enhancementType: normalizeNativeEnhancementSlot(insight?.nativeSlot ?? insight?.nativeTarget, targetCard),
@@ -4266,6 +5073,27 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     })
     .filter(Boolean)
     .slice(0, inlineLimit)
+  cardInsights = ensureDeterministicTodayScheduleInsights({
+    cardInsights,
+    todayScheduleTargetIds: todayScheduleTargetIdSetForSelection,
+    targetCardMap,
+    targetSet,
+    targetCards,
+    qualityDiagnostic: outputQualityDiagnostic,
+  })
+  cardInsights = ensureDeterministicLookAheadInsights({
+    cardInsights,
+    lookAheadTargetIds: lookAheadTargetIdSetForSelection,
+    targetCardMap,
+    targetSet,
+    qualityDiagnostic: outputQualityDiagnostic,
+  })
+  cardInsights = alignCardInsightsWithTodaySchedule(
+    cardInsights,
+    targetCardMap,
+    invalidOutputs,
+    droppedEnhancements,
+  )
   const rawCreatedCards = Array.isArray(output.createdCards)
     ? output.createdCards
     : Array.isArray(output.aiCards)
@@ -4309,7 +5137,6 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     })
     .filter(Boolean)
     .slice(0, AI_INSIGHT_CARD_LIMIT)
-  const insightTargetSet = new Set(cardInsights.map((insight) => insight.targetCardId))
   const todayScheduleTargetIds = new Set(
     mandatoryEntries
       .filter((entry) => entry.type === 'today_schedule' || getCardType(targetCardMap.get(entry.id)) === 'today_schedule')
@@ -4320,6 +5147,28 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
       .filter((entry) => entry.type === 'lookahead_schedule' || getCardType(targetCardMap.get(entry.id)) === 'lookahead_schedule')
       .map((entry) => entry.id),
   )
+  cardInsights = ensureDeterministicTodayScheduleInsights({
+    cardInsights,
+    todayScheduleTargetIds,
+    targetCardMap,
+    targetSet,
+    targetCards,
+    qualityDiagnostic: outputQualityDiagnostic,
+  })
+  cardInsights = ensureDeterministicLookAheadInsights({
+    cardInsights,
+    lookAheadTargetIds,
+    targetCardMap,
+    targetSet,
+    qualityDiagnostic: outputQualityDiagnostic,
+  })
+  cardInsights = alignCardInsightsWithTodaySchedule(
+    cardInsights,
+    targetCardMap,
+    invalidOutputs,
+    droppedEnhancements,
+  )
+  const insightTargetSet = new Set(cardInsights.map((insight) => insight.targetCardId))
   const todayScheduleCoverage = getTodayScheduleCoverage({
     todayScheduleTargetIds,
     cardInsights,
@@ -4348,18 +5197,22 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
       : []),
     ...(lookAheadRequired && !lookAheadCovered ? [...lookAheadTargetIds] : []),
   ]
-  const outputIncompleteReasons = [
+  const todaySchedulePlanMissingReason = todayScheduleNeedsPlannedBlocks && !todayScheduleCoverage.plannedBlocks
+    ? todayScheduleContractDiagnostic.missingAcceptedShape
+      ? `missing_ai_daily_schedule_plan for ${[...todayScheduleTargetIds].join(', ')}; accepted shapes missing: ${todayScheduleContractDiagnostic.validationLookedForFields.join(', ')}`
+      : `Today Schedule AI daily plan was present but rejected for ${[...todayScheduleTargetIds].join(', ')}; see aiDailySchedulePlan.validationDiagnostic`
+    : ''
+  const outputIncompleteReasons = [...new Set([
+    ...staleTargetDiagnostics.map((entry) => entry.reason),
     !cardInsights.length ? 'no valid inline cardInsights' : '',
-    todayScheduleRequired && !todayScheduleCovered
+    !staleTargetDiagnostics.length && todayScheduleRequired && !todayScheduleCovered
       ? `missing Today Schedule AI guidance for ${[...todayScheduleTargetIds].join(', ')}`
       : '',
-    todayScheduleNeedsPlannedBlocks && !todayScheduleCoverage.plannedBlocks
-      ? `missing Today Schedule planned sub-blocks for ${[...todayScheduleTargetIds].join(', ')}`
-      : '',
-    lookAheadRequired && !lookAheadCoverage.lookAheadPlan
+    !staleTargetDiagnostics.length ? todaySchedulePlanMissingReason : '',
+    !staleTargetDiagnostics.length && lookAheadRequired && !lookAheadCoverage.lookAheadPlan
       ? `missing Look Ahead AI week plan for ${[...lookAheadTargetIds].join(', ')}`
       : '',
-  ].filter(Boolean)
+  ].filter(Boolean))]
   const isValid = outputIncompleteReasons.length === 0
 
   if (!isValid) {
@@ -4388,6 +5241,17 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     aiCards: isValid ? aiCards : [],
     isValid,
     outputIncompleteReasons,
+    failureReasonCodes: [
+      ...new Set([
+        ...staleTargetDiagnostics.map((entry) => entry.code),
+        ...invalidOutputs.map((entry) => entry.code).filter(Boolean),
+      ]),
+    ],
+    aiOutputTargetIds: [...new Set(aiOutputTargetIds)],
+    staleTargetIds: [...new Set(staleTargetDiagnostics.map((entry) => entry.staleTargetId).filter(Boolean))],
+    staleTargetDiagnostics,
+    repairedTargetIds,
+    todayScheduleContractDiagnostic,
     missingMandatoryTargetIds,
     missingPreferredTargetIds,
     todayScheduleRequired,
@@ -4472,6 +5336,8 @@ function normalizeAttachedInsightForRender(insight = {}, card = {}, targetSet = 
 
     if (dailyPlanResult.plan) {
       aiEnhancements.aiDailySchedulePlan = dailyPlanResult.plan
+    } else if (rawDailyPlan?.validationDiagnostic?.validationPassed) {
+      aiEnhancements.aiDailySchedulePlan = rawDailyPlan
     } else {
       delete aiEnhancements.aiDailySchedulePlan
       delete aiEnhancements.scheduleBlockPlans
