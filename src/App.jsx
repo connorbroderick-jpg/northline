@@ -203,6 +203,7 @@ const AI_PLANNING_HASH_EXCLUDED_VOLATILE_FIELDS_SUMMARY = Object.freeze([
 const AI_REFRESH_ATTEMPT_LOG_LIMIT = 80
 const AI_REFRESH_HEALTH_HISTORY_LIMIT = 100
 const AI_REFRESH_HEALTH_INTERVAL_MS = 5000
+const AI_REFRESH_HEALTH_PANEL_STORAGE_KEY = 'northline-dev-show-ai-refresh-health-v1'
 const MANUAL_AI_READINESS_WAIT_TIMEOUT_MS = 15000
 const DEFAULT_FOCUS_GOAL_MINUTES = 240
 const DEFAULT_PROMPT_TEXT = 'Ask Northline what to do next...'
@@ -974,7 +975,9 @@ function getDiagnosticLookAheadBrownEventMatch(note) {
 function stripMalformedDiagnosticLookAheadCharacters(value) {
   return compactDiagnosticText(value)
     .replace(/[\u3400-\u9fff\uf900-\ufaff\ufffd]/g, '')
+    .replace(/\s*\(\s*\)/g, '')
     .replace(/\bif\s+not\b.*$/i, 'if earlier blocks slip.')
+    .replace(/\s+([.;,])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -1031,6 +1034,10 @@ function sanitizeDiagnosticLookAheadNote(note, dayLabel, eventTitles = []) {
     .trim()
 
   return ensureCompleteDiagnosticLookAheadSentence(sanitized)
+    .replace(/\s*\(\s*\)/g, '')
+    .replace(/\s+([.;,])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 function getDiagnosticLookAheadDays(card = {}) {
@@ -2172,6 +2179,14 @@ function getStoredValue(storage, key) {
   }
 }
 
+function loadStoredBoolean(key, fallbackValue = false) {
+  if (typeof window === 'undefined') {
+    return fallbackValue
+  }
+
+  return getStoredValue(window.localStorage, key) === '1'
+}
+
 function getStorageRefreshKeys(storage, excludedKeys = []) {
   const excluded = new Set(excludedKeys)
   const values = {}
@@ -2862,6 +2877,136 @@ function getPlanningHashChangedFields(previousSummary = {}, currentSummary = {},
   }
 
   return changedFields.slice(0, 40)
+}
+
+function normalizeDurableChangedFields(fields = []) {
+  return (Array.isArray(fields) ? fields : []).map((field) => ({
+    path: String(field.path ?? field.field ?? 'planningHashInput'),
+    before: cloneDiagnosticValue(field.before),
+    after: cloneDiagnosticValue(field.after),
+    reason: String(field.reason ?? field.reasonIncluded ?? getPlanningHashChangedFieldReason(field.path ?? field.field ?? '')),
+  }))
+}
+
+function getPlanningSummaryCardIds(summary = {}) {
+  const ids = [
+    ...(Array.isArray(summary.cards) ? summary.cards.map((card) => card?.id) : []),
+    summary.todaySchedule?.id,
+    summary.lookAhead?.id,
+    ...(Array.isArray(summary.focusBlocks) ? summary.focusBlocks.map((block) => block?.id) : []),
+  ]
+
+  return [...new Set(ids.map((id) => String(id ?? '').trim()).filter(Boolean))].sort()
+}
+
+function sameStringList(left = [], right = []) {
+  return stableStringify(left) === stableStringify(right)
+}
+
+function getChangedCardIdsFromDurableFields(changedFields = [], previousSummary = {}, currentSummary = {}) {
+  const ids = new Set()
+
+  for (const field of changedFields) {
+    const path = String(field.path ?? field.field ?? '')
+    const cardIndexMatch = path.match(/^cards\[(\d+)\]/)
+
+    if (cardIndexMatch) {
+      const index = Number(cardIndexMatch[1])
+      const previousId = previousSummary.cards?.[index]?.id
+      const currentId = currentSummary.cards?.[index]?.id
+
+      if (previousId) ids.add(String(previousId))
+      if (currentId) ids.add(String(currentId))
+    }
+
+    if (path.startsWith('todaySchedule') && currentSummary.todaySchedule?.id) {
+      ids.add(String(currentSummary.todaySchedule.id))
+    }
+
+    if (path.startsWith('lookAhead') && currentSummary.lookAhead?.id) {
+      ids.add(String(currentSummary.lookAhead.id))
+    }
+  }
+
+  return [...ids].sort()
+}
+
+function getPreviousAcceptedOutputContext({
+  cache = {},
+  currentSummary = {},
+  localDate = '',
+} = {}) {
+  const cacheLocalDate = cache.localDate || cache.inputSummary?.localDate || null
+  const previousCardIds = getPlanningSummaryCardIds(cache.inputSummary ?? {})
+  const currentCardIds = getPlanningSummaryCardIds(currentSummary)
+  const available = Boolean(
+    cache.output &&
+      cacheLocalDate &&
+      localDate &&
+      cacheLocalDate === localDate &&
+      sameStringList(previousCardIds, currentCardIds),
+  )
+
+  return {
+    available,
+    localDate: available ? cacheLocalDate : null,
+    cardIds: available ? currentCardIds : [],
+    output: available ? cache.output : null,
+  }
+}
+
+function createAiStabilityDiagnostic({
+  trigger = null,
+  automaticAiRan = false,
+  decisionReason = null,
+  previousPlanningHash = null,
+  currentPlanningHash = null,
+  changedDurableFields = [],
+  ignoredVolatileChanges = [],
+  previousAcceptedOutputContext = {},
+  stableUpdate = {},
+} = {}) {
+  return {
+    trigger,
+    automaticAiRan: Boolean(automaticAiRan),
+    decisionReason,
+    previousPlanningHash,
+    currentPlanningHash,
+    changedDurableFields: normalizeDurableChangedFields(changedDurableFields),
+    ignoredVolatileChanges: (Array.isArray(ignoredVolatileChanges) ? ignoredVolatileChanges : []).map((change) => ({
+      path: String(change.path ?? ''),
+      before: cloneDiagnosticValue(change.before),
+      after: cloneDiagnosticValue(change.after),
+      reason: String(change.reason ?? 'Excluded as volatile metadata or display-only freshness.'),
+    })),
+    previousAcceptedOutput: {
+      available: Boolean(previousAcceptedOutputContext.available),
+      localDate: previousAcceptedOutputContext.localDate ?? null,
+      cardIds: Array.isArray(previousAcceptedOutputContext.cardIds)
+        ? previousAcceptedOutputContext.cardIds.map((id) => String(id))
+        : [],
+    },
+    stableUpdate: {
+      continuityContextProvided: Boolean(stableUpdate.continuityContextProvided),
+      preservedCards: Array.isArray(stableUpdate.preservedCards)
+        ? stableUpdate.preservedCards.map((id) => String(id))
+        : [],
+      changedCards: Array.isArray(stableUpdate.changedCards)
+        ? stableUpdate.changedCards.map((id) => String(id))
+        : [],
+      rewriteReasonByCard: stableUpdate.rewriteReasonByCard && typeof stableUpdate.rewriteReasonByCard === 'object'
+        ? stableUpdate.rewriteReasonByCard
+        : {},
+    },
+  }
+}
+
+function publishNorthlineAiStabilityDiagnosticNow(diagnostic) {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  window.__NORTHLINE_AI_STABILITY_DIAGNOSTIC__ = diagnostic
 }
 
 function publishNorthlineRefreshDiagnosticsNow(rulesDiagnostic, attemptLog = []) {
@@ -5173,6 +5318,9 @@ function App() {
   const [aiRefreshHealthSnapshot, setAiRefreshHealthSnapshot] = useState(null)
   const [aiRefreshHealthHistory, setAiRefreshHealthHistory] = useState([])
   const [aiRefreshHealthTick, setAiRefreshHealthTick] = useState(0)
+  const [devShowAiRefreshHealth, setDevShowAiRefreshHealth] = useState(() =>
+    loadStoredBoolean(AI_REFRESH_HEALTH_PANEL_STORAGE_KEY, false),
+  )
   const pinnedWallpaper = useMemo(
     () =>
       getSavedWallpaperById(
@@ -6372,6 +6520,18 @@ function App() {
   }, [backgroundPreferences])
 
   useEffect(() => {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    try {
+      window.localStorage.setItem(AI_REFRESH_HEALTH_PANEL_STORAGE_KEY, devShowAiRefreshHealth ? '1' : '0')
+    } catch {
+      // The dev panel can still be toggled in memory when localStorage is unavailable.
+    }
+  }, [devShowAiRefreshHealth])
+
+  useEffect(() => {
     if (
       activeSavedWallpaperId &&
       !getSavedWallpaperById(backgroundPreferences.savedWallpapers, activeSavedWallpaperId)
@@ -7131,6 +7291,52 @@ function App() {
             currentHash: semanticHash || null,
           })
         : []
+      const durableChangedFields = normalizeDurableChangedFields(planningHashChangedFields)
+      const volatileFieldPathsForStability = collectVolatileFieldPaths(aiInsightInput)
+      const ignoredVolatileChanges = volatileFieldPathsForStability.slice(0, 40).map((path) => ({
+        path,
+        before: null,
+        after: null,
+        reason: 'Ignored for automatic AI refresh because it is timestamp, freshness, cache, UI, or display-only metadata.',
+      }))
+      const previousAcceptedOutputContext = getPreviousAcceptedOutputContext({
+        cache: currentCache,
+        currentSummary: currentAIInsightInputSummary,
+        localDate,
+      })
+      const changedCardsForStableUpdate = getChangedCardIdsFromDurableFields(
+        durableChangedFields,
+        devForcedPreviousPlanningSummary ?? currentCache.inputSummary ?? {},
+        currentAIInsightInputSummary,
+      )
+      const previousAcceptedCardIds = previousAcceptedOutputContext.cardIds ?? []
+      const preservedCardsForStableUpdate = previousAcceptedOutputContext.available
+        ? previousAcceptedCardIds.filter((id) => !changedCardsForStableUpdate.includes(id))
+        : []
+      const rewriteReasonByCard = Object.fromEntries(
+        changedCardsForStableUpdate.map((id) => [
+          id,
+          durableChangedFields.find((field) => String(field.path).includes(id))?.reason ||
+            'A durable planning fact changed for this card or its schedule context.',
+        ]),
+      )
+      const stabilityDiagnosticBase = createAiStabilityDiagnostic({
+        trigger: normalizedTriggerSource,
+        automaticAiRan: false,
+        decisionReason: decision.reason || null,
+        previousPlanningHash: previousSemanticHashForDecision || null,
+        currentPlanningHash: semanticHash || null,
+        changedDurableFields: durableChangedFields,
+        ignoredVolatileChanges,
+        previousAcceptedOutputContext,
+        stableUpdate: {
+          continuityContextProvided: false,
+          preservedCards: preservedCardsForStableUpdate,
+          changedCards: changedCardsForStableUpdate,
+          rewriteReasonByCard,
+        },
+      })
+      publishNorthlineAiStabilityDiagnosticNow(stabilityDiagnosticBase)
       const attemptPlanningHash = {
         previous: previousSemanticHashForDecision || null,
         current: semanticHash || null,
@@ -7545,6 +7751,18 @@ function App() {
         apiCallHappened: true,
         triggerSource: normalizedTriggerSource,
       })
+      publishNorthlineAiStabilityDiagnosticNow(createAiStabilityDiagnostic({
+        ...stabilityDiagnosticBase,
+        automaticAiRan: automaticSourceRefreshTriggered || manualSourceRefreshTriggered,
+        decisionReason: triggerReason,
+        previousAcceptedOutputContext,
+        stableUpdate: {
+          continuityContextProvided: previousAcceptedOutputContext.available,
+          preservedCards: preservedCardsForStableUpdate,
+          changedCards: changedCardsForStableUpdate,
+          rewriteReasonByCard,
+        },
+      }))
       setTrace({
         aiModelCalled: false,
         aiRefreshTriggered: true,
@@ -7643,6 +7861,13 @@ function App() {
           timezone: aiInsightInput.timezone || APP_LOCAL_TIMEZONE,
           semanticHash,
           aiInsightInput,
+          previousAcceptedOutput: previousAcceptedOutputContext.available
+            ? {
+                localDate: previousAcceptedOutputContext.localDate,
+                cardIds: previousAcceptedOutputContext.cardIds,
+                output: previousAcceptedOutputContext.output,
+              }
+            : null,
           settings: aiUsageSettings,
         })
         const endpointModelCalled = response.diagnostic?.modelCalled !== false && response.status === 'live'
@@ -9457,6 +9682,70 @@ function App() {
     semanticHash,
     sourceAutoRefreshState.autoRefreshEnabled,
   ])
+  useEffect(() => {
+    const currentRulesDiagnostic = aiRefreshRulesDiagnosticRef.current ?? {}
+    const currentRulesPlanningHash = currentRulesDiagnostic.planningHash ?? {}
+    const previousSummary = aiInsightCache.inputSummary ?? {}
+    const previousHash = currentRulesPlanningHash.previous || aiInsightCache.semanticHash || aiInsightCache.previousSemanticHash || null
+    const currentHash = currentRulesPlanningHash.current || semanticHash || null
+    const changedFields = currentRulesPlanningHash.checked
+      ? currentRulesPlanningHash.changedFields ?? []
+      : getPlanningHashChangedFields(previousSummary, currentAIInsightInputSummary, {
+          previousHash,
+          currentHash,
+        })
+    const durableChangedFields = normalizeDurableChangedFields(changedFields)
+    const previousAcceptedOutputContext = getPreviousAcceptedOutputContext({
+      cache: aiInsightCache,
+      currentSummary: currentAIInsightInputSummary,
+      localDate: aiInsightInput.localDate || todayKey,
+    })
+    const changedCards = getChangedCardIdsFromDurableFields(
+      durableChangedFields,
+      previousSummary,
+      currentAIInsightInputSummary,
+    )
+
+    publishNorthlineAiStabilityDiagnosticNow(createAiStabilityDiagnostic({
+      trigger: currentRulesDiagnostic.trigger ?? null,
+      automaticAiRan: Boolean(
+        currentRulesDiagnostic.aiRun?.endpointCalled &&
+          [
+            AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh,
+            AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh,
+          ].includes(currentRulesDiagnostic.trigger),
+      ),
+      decisionReason: currentRulesDiagnostic.decision?.reason || aiInsightRuntimeState.lastRefreshReason || null,
+      previousPlanningHash: previousHash,
+      currentPlanningHash: currentHash,
+      changedDurableFields: durableChangedFields,
+      ignoredVolatileChanges: collectVolatileFieldPaths(aiInsightInput).slice(0, 40).map((path) => ({
+        path,
+        before: null,
+        after: null,
+        reason: 'Ignored for automatic AI refresh because it is timestamp, freshness, cache, UI, or display-only metadata.',
+      })),
+      previousAcceptedOutputContext,
+      stableUpdate: {
+        continuityContextProvided: false,
+        preservedCards: previousAcceptedOutputContext.available
+          ? previousAcceptedOutputContext.cardIds.filter((id) => !changedCards.includes(id))
+          : [],
+        changedCards,
+        rewriteReasonByCard: Object.fromEntries(changedCards.map((id) => [
+          id,
+          'A durable planning fact changed for this card or its schedule context.',
+        ])),
+      },
+    }))
+  }, [
+    aiInsightCache,
+    aiInsightInput,
+    aiInsightRuntimeState.lastRefreshReason,
+    currentAIInsightInputSummary,
+    semanticHash,
+    todayKey,
+  ])
   const aiEnrichmentDiagnostic = useMemo(() => {
     const selectedTargets = renderableAiOutput.cardInsights.map((insight) => {
       const card = allTabSuggestions.find((candidate) => candidate.id === insight.targetCardId)
@@ -10977,71 +11266,204 @@ function App() {
       })
       .filter(Boolean)
       .slice(0, 12)
-    const aiEnhancedTodoistCards = visibleSuggestions
-      .filter((card) =>
-        /todoist/i.test(`${card.source ?? ''} ${card.sourceMetadata?.sourceType ?? ''}`) &&
-          cardsWithHeaderAiMarker.some((entry) => String(entry.id) === String(card.id)),
-      )
-      .slice(0, 12)
-      .map((card) => {
-        const enhancements = getAiEnhancementsForDiagnostic(card)
-        const bodyNextMove = compactDiagnosticText(
-          enhancements.nativeNextAction ||
-            enhancements.nativeTimingHint ||
-            getInlineAiInsightTextForDiagnostic(card) ||
-            '',
-        ) || null
-        const stillShowsClarifyNextAction = /\bnext move\b[\s\S]*\bclarify next action\b/i.test(getDiagnosticCardText(card))
-
-        return {
-          title: String(card.title ?? ''),
-          bodyNextMove,
-          stillShowsClarifyNextAction,
-          shouldHaveBeenSelected: Boolean(bodyNextMove && !stillShowsClarifyNextAction),
-          reason: stillShowsClarifyNextAction
-            ? 'AI-enhanced Todoist card still renders the native fallback instead of a useful scheduled next move.'
-            : 'AI-enhanced Todoist card renders a specific next move.',
-        }
-      })
     const awkwardNotesDetected = lookAheadDaysRendered
       .filter((day) => {
         const note = String(day.note ?? '').replace(/[\u2010-\u2015]/g, '-')
-        return /\bday\s*(?:\(|:)|^\(?all-day\)?\s*[:;,-]|\([^)]*\)\s*[:;,-]|^heavy day\.?$/i.test(note)
+        return /^(?:day\s*\(|\(?all-day\)?\s*[:;,-]|heavy day\.?$)/i.test(note)
       })
       .map((day) => ({
         day: String(day.label ?? day.date ?? ''),
         note: String(day.note ?? ''),
         issue: 'Look Ahead note contains a template fragment instead of a natural sentence.',
       }))
+    const briefMentionsMissingScheduleItems = (todayDailyPlanValidation.briefMentionsMissingScheduleItems ?? [])
+      .map((entry) => ({
+        mentionedItem: String(entry.mentionedItem ?? ''),
+        reason: String(entry.reason ?? 'Brief mentions work that is not present in the rendered schedule rows.'),
+      }))
+    const hasUnscheduledPriorityWork = highPriorityOverdueItems.some((item) => Number(item.scheduledMinutes) <= 0)
+    const vagueMajorBlocks = scheduledRowsForContentQuality
+      .map((item) => {
+        const durationMinutes = getDiagnosticScheduleMinutes(item)
+        const title = String(item.title ?? '')
+        const vague = durationMinutes > 90 &&
+          /\b(optional|open|buffer|free|continue priority work)\b/i.test(title) &&
+          !/\b(recovery|rest|vacation|fatigue|after named work|no source-backed work)\b/i.test(title)
+
+        if (!vague || !hasUnscheduledPriorityWork) {
+          return null
+        }
+
+        return {
+          start: String(item.start ?? ''),
+          end: String(item.end ?? ''),
+          title,
+          durationMinutes,
+          issue: 'Major usable block is vague while overdue or high-priority work remains unscheduled.',
+        }
+      })
+      .filter(Boolean)
+    const durationConsistencyIssues = [
+      ...contradictoryDurations.map((entry) => ({
+        title: String(entry.title ?? ''),
+        visibleDuration: String(entry.visibleEstimate || entry.durationLabel || '') || null,
+        scheduledMinutes: Number(entry.scheduledMinutes) || 0,
+        issue: String(entry.issue ?? ''),
+      })),
+      ...scheduledRowsForContentQuality
+        .map((item) => {
+          const durationMinutes = getDiagnosticScheduleMinutes(item)
+          const title = String(item.title ?? '')
+
+          if (durationMinutes > 0 && durationMinutes < 45 && /\s\+\s/.test(title)) {
+            return {
+              title,
+              visibleDuration: null,
+              scheduledMinutes: durationMinutes,
+              issue: 'Short block appears to combine multiple tasks without making partial scope clear.',
+            }
+          }
+
+          return null
+        })
+        .filter(Boolean),
+    ].slice(0, 12)
+    const awkwardNextActions = visibleSuggestions
+      .map((card) => {
+        const enhancements = getAiEnhancementsForDiagnostic(card)
+        const text = compactDiagnosticText(
+          enhancements.nativeNextAction ||
+            enhancements.nativeTimingHint ||
+            enhancements.nativeCleanupHint ||
+            getInlineAiInsightTextForDiagnostic(card) ||
+            '',
+        )
+
+        if (!text) {
+          return null
+        }
+
+        if (/review when a schedule row is assigned/i.test(text)) {
+          return {
+            cardTitle: String(card.title ?? ''),
+            text,
+            issue: 'Next action uses internal scheduling language.',
+            repairedText: 'Do one 20-minute active-recall pass when you have a short opening.',
+          }
+        }
+
+        if (/open Todoist for the next concrete step/i.test(text)) {
+          return {
+            cardTitle: String(card.title ?? ''),
+            text,
+            issue: 'Todoist next move is generic instead of action-oriented.',
+            repairedText: 'Start with the first Todoist subtask or write one concrete next step before the block starts.',
+          }
+        }
+
+        return null
+      })
+      .filter(Boolean)
+      .slice(0, 12)
+    const scheduledCardConsistency = visibleSuggestions
+      .filter((card) => {
+        const type = getDiagnosticCardType(card)
+        return ['topic', 'project', 'assignment', 'admin', 'task'].some((candidate) => type.includes(candidate)) ||
+          /todoist/i.test(`${card.source ?? ''} ${card.sourceMetadata?.sourceType ?? ''}`)
+      })
+      .map((card) => {
+        const enhancements = getAiEnhancementsForDiagnostic(card)
+        const text = compactDiagnosticText(
+          enhancements.nativeNextAction ||
+            enhancements.nativeTimingHint ||
+            getInlineAiInsightTextForDiagnostic(card) ||
+            '',
+        )
+        const matchingScheduleRows = getDiagnosticScheduleRowsMatchingCard(scheduledRowsForContentQuality, card)
+          .map((row) => `${row.start ?? ''}-${row.end ?? ''} ${row.title ?? ''}`.trim())
+        const cardSaysScheduled = /\b(scheduled|block|at\s+\d{1,2}(?::\d{2})?\s*(?:AM|PM)?|this evening|evening)\b/i.test(text)
+        const issue = cardSaysScheduled && !matchingScheduleRows.length
+          ? 'Card references scheduled timing but no matching Daily Schedule row rendered.'
+          : null
+
+        return {
+          cardTitle: String(card.title ?? ''),
+          cardSaysScheduled,
+          matchingScheduleRows,
+          issue,
+        }
+      })
+      .filter((entry) => entry.cardSaysScheduled || entry.matchingScheduleRows.length)
+      .slice(0, 12)
+    const noteGroups = lookAheadDaysRendered.reduce((groups, day) => {
+      const note = compactDiagnosticText(day.note)
+
+      if (note) {
+        groups[note] = [...(groups[note] ?? []), String(day.label ?? day.date ?? '')]
+      }
+
+      return groups
+    }, {})
+    const repeatedNotes = Object.entries(noteGroups)
+      .filter(([, days]) => days.length > 1)
+      .map(([note, days]) => ({ note, days }))
+    const openDayHandling = lookAheadDaysRendered
+      .filter((day) => !day.events.length && !day.deadlines.length && !day.exams.length && !day.brownEventIncluded)
+      .map((day) => {
+        const note = day.note ? String(day.note) : null
+        const repeated = note && repeatedNotes.some((entry) => entry.note === note)
+        const boilerplate = note && /^open day; keep it flexible unless source priorities change\.?$/i.test(note)
+        const useful = !note || (!repeated && !boilerplate)
+
+        return {
+          day: String(day.label ?? day.date ?? ''),
+          note,
+          useful,
+          reason: useful
+            ? (note ? 'Open-day note is distinct or source-backed.' : 'Open day is kept minimal.')
+            : 'Open-day note repeats boilerplate across multiple days.',
+        }
+      })
+    const dailyScheduleValidationFailureReasons = [
+      ...(todayDailyPlanValidation.validationFailureReasons ?? []),
+      ...briefMentionsMissingScheduleItems.map((entry) => entry.reason),
+      ...vagueMajorBlocks.map((entry) => entry.issue),
+      ...durationConsistencyIssues.map((entry) => entry.issue),
+    ].filter(Boolean)
+    const lookAheadValidationFailureReasons = [
+      ...awkwardNotesDetected.map((entry) => entry.issue),
+      ...repeatedNotes
+        .filter((entry) => /^open day; keep it flexible unless source priorities change\.?$/i.test(entry.note))
+        .map((entry) => `Repeated open-day note across ${entry.days.join(', ')}.`),
+      ...openDayHandling.filter((entry) => !entry.useful).map((entry) => entry.reason),
+      ...truncatedRowsDetected.map(() => 'One or more Look Ahead rows appear truncated.'),
+    ].filter(Boolean)
     const aiContentQualityDiagnostic = {
       dailySchedule: {
-        usableBlocksSeen: (todayDailyPlanValidation.usableBlocksSeen ?? todayUsableBlocks).map((block) => ({
-          start: String(block.start ?? block.startLabel ?? ''),
-          end: String(block.end ?? block.endLabel ?? ''),
-          durationMinutes: Number(block.durationMinutes) || 0,
-        })),
-        scheduledRows: scheduledRowsTextForContentQuality,
-        unscheduledMajorTime: (todayDailyPlanValidation.omittedMajorBlocks ?? []).map((block) => ({
-          start: String(block.start ?? ''),
-          end: String(block.end ?? ''),
-          durationMinutes: Number(block.durationMinutes) || 0,
-          reason: block.reason ? String(block.reason) : null,
-        })),
+        brief: todayDailyPlan?.brief ?? null,
+        renderedRows: scheduledRowsTextForContentQuality,
+        briefMentionsMissingScheduleItems,
+        vagueMajorBlocks,
         highPriorityOverdueItems,
-        contradictoryDurations,
+        durationConsistencyIssues,
+        validationPassed: dailyScheduleValidationFailureReasons.length === 0,
+        validationFailureReasons: [...new Set(dailyScheduleValidationFailureReasons)],
       },
-      taskCards: {
-        aiEnhancedTodoistCards,
+      relatedCards: {
+        awkwardNextActions,
+        scheduledCardConsistency,
       },
       lookAhead: {
-        awkwardNotesDetected,
-        repairedNotes: [
-          ...(normalizedAiOutput.outputQualityDiagnostic?.lookAheadRowsRepaired ?? []),
-        ].map((entry) => ({
+        repeatedNotes,
+        awkwardNotes: awkwardNotesDetected.map((entry) => ({
           day: String(entry.day ?? entry.date ?? ''),
-          before: String(entry.original ?? entry.before ?? ''),
-          after: String(entry.repaired ?? entry.after ?? ''),
+          note: String(entry.note ?? ''),
+          issue: String(entry.issue ?? ''),
+          repairedText: 'Use a complete natural sentence grounded in events, deadlines, or open-day capacity.',
         })),
+        openDayHandling,
+        validationPassed: lookAheadValidationFailureReasons.length === 0,
+        validationFailureReasons: [...new Set(lookAheadValidationFailureReasons)],
       },
     }
     const visibleAiCreatedCards = visibleSuggestions
@@ -14167,6 +14589,12 @@ function App() {
                 statusMessage={briefingStatusMessage}
                 suggestions={visibleSuggestions}
                 renderDiagnosticContext={sourceRenderDiagnosticContext}
+                deadlinesSource={googleSheetsState}
+                deadlinesExcludedCounts={{
+                  todoistExcluded: todoistState.tasks.length,
+                  calendarEventsExcluded: googleCalendarState.events.length,
+                  brownEventsExcluded: brownEventsState.events.length,
+                }}
                 weekAheadButtonLabel={weekAheadButtonLabel}
               />
             </div>
@@ -14191,11 +14619,13 @@ function App() {
           message: dailyBackgroundState.refreshMessage,
         }}
         backendStatus={backendStatus}
+        devShowAiRefreshHealth={devShowAiRefreshHealth}
         isOpen={isSourcesPanelOpen}
         onAiPreferenceChange={handleAiPreferenceChange}
         onAutoDailyBriefingChange={handleAutoDailyBriefingSettingChange}
         onBackgroundPreferenceChange={handleBackgroundPreferenceChange}
         onBackgroundRefresh={handleBackgroundRefresh}
+        onDevShowAiRefreshHealthChange={setDevShowAiRefreshHealth}
         onPinCurrentWallpaper={handlePinCurrentWallpaper}
         onPinSavedWallpaper={handlePinSavedWallpaper}
         onClose={() => setIsSourcesPanelOpen(false)}
@@ -14211,7 +14641,7 @@ function App() {
         sourceAutoRefreshState={sourceAutoRefreshState}
       />
       <AiRefreshHealthPanel
-        health={aiRefreshHealthSnapshot}
+        health={devShowAiRefreshHealth ? aiRefreshHealthSnapshot : null}
         history={aiRefreshHealthHistory}
         onCopyHealth={handleCopyAiRefreshHealth}
         onCopyHistory={handleCopyAiRefreshHistory}

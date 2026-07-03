@@ -314,6 +314,21 @@ function validateParsedNotificationInsightOutput(output) {
   return ''
 }
 
+function compactPreviousAcceptedOutput(value) {
+  if (!value || typeof value !== 'object') {
+    return null
+  }
+
+  const output = value.output && typeof value.output === 'object' ? value.output : value
+
+  return {
+    nativeEnhancements: Array.isArray(output.nativeEnhancements) ? output.nativeEnhancements : [],
+    dailyBrief: output.dailyBrief ?? null,
+    cardInsights: Array.isArray(output.cardInsights) ? output.cardInsights : [],
+    createdCards: Array.isArray(output.createdCards) ? output.createdCards : [],
+  }
+}
+
 function summarizeOpenAiError(status, errorText) {
   try {
     const parsed = JSON.parse(errorText)
@@ -356,6 +371,8 @@ function getInstructions() {
     'Use fallbackSuggestion only when the target card has no suitable native field. If the card is Today Schedule, Focus Block, Look Ahead, Topic, Exam, Project, Assignment/Admin/Task, Waiting, Brown Event, WHOOP, or Weather, it has a native slot.',
     'Primary goal is not a visible AI paragraph. The UI shows a small header marker; the useful text must live in native rows/subtitles/next-action/timing/cleanup labels.',
     'Use createdCards only for rare pattern, cleanup, warning, or tradeoff insights that no card owns.',
+    'Use the previous accepted AI output as the baseline when it is provided. Preserve any still-valid rows, wording, ordering, and card choices. Only modify content that is no longer accurate or is directly affected by changed source facts. Do not rewrite for style variety.',
+    'For stable updates, keep unchanged schedule blocks, Look Ahead notes, native next actions, and card wording as close to the previous accepted output as possible. Accuracy beats stability: replace stale or contradicted content.',
     'Usually return 2-4 useful cardInsights. Return 5 only when inlineInsightPolicy.maxInlineInsights is 5 and the day is unusually busy or high-pressure.',
     'Do not enrich every possible card. If Today Schedule already captures the detailed plan, Focus Block should only name the immediate next item. Prefer the highest-value overdue project/topic/exam over stale Waiting when Waiting lacks a specific item-level action.',
     'insight must summarize why the native enhancement exists. nativeText is the user-visible replacement/add-on text, normally under 120 characters. suggestedMove is optional and must be one short distinct action, normally under 100 characters.',
@@ -725,7 +742,7 @@ function getJsonSchema() {
   }
 }
 
-function buildRequestBody({ aiInsightInput, semanticHash, model, reasoningLevel, includeReasoning }) {
+function buildRequestBody({ aiInsightInput, semanticHash, model, reasoningLevel, includeReasoning, previousAcceptedOutput }) {
   const requiredTodayScheduleCardId =
     aiInsightInput?.currentAiTargets?.todaySchedule?.cardId ||
     aiInsightInput?.mandatoryInsightTargets?.find?.((target) => target?.type === 'today_schedule')?.id ||
@@ -740,6 +757,10 @@ function buildRequestBody({ aiInsightInput, semanticHash, model, reasoningLevel,
     requiredTodayScheduleCardId
       ? `You must return a daily schedule plan for this exact card ID: ${requiredTodayScheduleCardId}`
       : 'No Today Schedule card is required for this request.',
+    previousAcceptedOutput
+      ? 'Previous accepted AI output is provided below. Use it as continuity context and preserve still-valid content.'
+      : 'No valid previous accepted AI output is available for continuity.',
+    previousAcceptedOutput ? JSON.stringify(compactPreviousAcceptedOutput(previousAcceptedOutput)) : '',
     JSON.stringify(aiInsightInput ?? {}),
   ].join('\n')
   const requestBody = {
@@ -767,6 +788,10 @@ function buildRequestBody({ aiInsightInput, semanticHash, model, reasoningLevel,
 
   if (includeReasoning) {
     requestBody.reasoning = { effort: reasoningLevel }
+  }
+
+  if (!/^gpt-5(?:-|$)/i.test(String(model ?? ''))) {
+    requestBody.temperature = 0.1
   }
 
   return requestBody
@@ -899,6 +924,10 @@ export async function generateNotificationInsights({ body = {} } = {}) {
         endpointHandled: true,
         modelCalled: false,
         cacheReused: false,
+        stability: {
+          continuityContextReceived: false,
+          lowRandomnessSettingUsed: false,
+        },
         responseParsing: createResponseDiagnostic(),
       },
       message: process.env.OPENAI_API_KEY
@@ -909,6 +938,7 @@ export async function generateNotificationInsights({ body = {} } = {}) {
 
   const liveResult = await generateLiveNotificationInsights({
     aiInsightInput: body.aiInsightInput ?? {},
+    previousAcceptedOutput: body.previousAcceptedOutput ?? null,
     semanticHash: body.semanticHash ?? '',
     model,
     reasoningLevel,
@@ -926,6 +956,10 @@ export async function generateNotificationInsights({ body = {} } = {}) {
       endpointHandled: true,
       modelCalled: true,
       cacheReused: false,
+      stability: {
+        continuityContextReceived: Boolean(body.previousAcceptedOutput),
+        lowRandomnessSettingUsed: !/^gpt-5(?:-|$)/i.test(String(model ?? '')),
+      },
       responseParsing: liveResult.responseDiagnostic,
     },
     message: 'Notification AI insights generated from compact deterministic context.',

@@ -1,7 +1,12 @@
 import { Component, createElement, memo, useEffect, useMemo, useRef, useState } from 'react'
+import DeadlinesView from './DeadlinesView.jsx'
 import GlassCard from './GlassCard.jsx'
 import { commonIconMap, getSuggestionIcon, getSuggestionIconDiagnostic } from '../utils/iconMap.js'
 import { normalizeSuggestionCard } from '../utils/suggestionCard.js'
+import {
+  buildDeadlinesDiagnostic,
+  buildGoogleSheetsDeadlineModel,
+} from '../utils/sheetDeadlines.js'
 import {
   canStartFocusFromCard,
   getCardSourceUrl,
@@ -1703,7 +1708,9 @@ function getLookAheadBrownEventMatchFromNote(note) {
 function stripMalformedLookAheadCharacters(value) {
   return cleanDisplayText(value)
     .replace(/[\u3400-\u9fff\uf900-\ufaff\ufffd]/g, '')
+    .replace(/\s*\(\s*\)/g, '')
     .replace(/\bif\s+not\b.*$/i, 'if earlier blocks slip.')
+    .replace(/\s+([.;,])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -1776,6 +1783,10 @@ function sanitizeLookAheadNote(note, dayLabel, eventTitles = []) {
     .trim()
 
   return ensureCompleteLookAheadSentence(sanitized)
+    .replace(/\s*\(\s*\)/g, '')
+    .replace(/\s+([.;,])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 function getEventTimeLabel(event = {}) {
@@ -7364,6 +7375,8 @@ export default function SuggestionFeed({
   onToggle,
   refreshStatusDetail = '',
   renderDiagnosticContext = {},
+  deadlinesSource = null,
+  deadlinesExcludedCounts = null,
   undoLabel,
   searchValue = '',
   snoozedItems = [],
@@ -7372,6 +7385,7 @@ export default function SuggestionFeed({
   weekAheadButtonLabel = 'Week Ahead',
 }) {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false)
+  const [isDeadlinesOpen, setIsDeadlinesOpen] = useState(false)
   const [groupCollapseState, setGroupCollapseState] = useState(loadGroupCollapseState)
   const [lastRenderError, setLastRenderError] = useState('')
   const isInsightsTab = false
@@ -7390,6 +7404,7 @@ export default function SuggestionFeed({
   const ClearSearchIcon = commonIconMap.close
   const UndoIcon = commonIconMap.restore
   const HistoryIcon = commonIconMap.history
+  const DeadlinesIcon = commonIconMap.deadlines ?? commonIconMap.weekAhead
   const SearchIcon = commonIconMap.search
   const refreshDisabled = isRefreshing
   const weekAheadDisabled = isRefreshing || isWeekAheadRefreshing || typeof onWeekAhead !== 'function'
@@ -7405,6 +7420,19 @@ export default function SuggestionFeed({
     aiRefreshLabel,
     aiRefreshTimestamp ? `Last AI refresh: ${aiRefreshTimestamp}` : '',
   ].filter(Boolean).join('. ')
+  const deadlinesModel = useMemo(
+    () =>
+      buildGoogleSheetsDeadlineModel(
+        deadlinesSource?.tabs ?? {},
+        deadlinesSource?.status ?? 'idle',
+        new Date(),
+        {
+          excludedCounts: deadlinesExcludedCounts,
+          tabErrors: deadlinesSource?.tabErrors,
+        },
+      ),
+    [deadlinesExcludedCounts, deadlinesSource?.status, deadlinesSource?.tabErrors, deadlinesSource?.tabs],
+  )
   const recordRenderError = (error, errorInfo = null) => {
     const message = sanitizeRenderErrorMessage(error)
 
@@ -7498,6 +7526,14 @@ export default function SuggestionFeed({
     saveGroupCollapseState(groupCollapseState)
   }, [groupCollapseState])
 
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    window.__NORTHLINE_DEADLINES_DIAGNOSTIC__ = buildDeadlinesDiagnostic(deadlinesModel, isDeadlinesOpen)
+  }, [deadlinesModel, isDeadlinesOpen])
+
   const toggleGroupCollapsed = (groupName) => {
     const groupKey = getGroupKey(groupName)
 
@@ -7512,6 +7548,13 @@ export default function SuggestionFeed({
 
   return (
     <GlassCard className="flex h-full min-h-0 flex-col overflow-hidden rounded-[34px] border-white/10 bg-white/5 p-0 shadow-[0_14px_42px_rgba(0,0,0,0.12)]">
+      {isDeadlinesOpen ? (
+        <DeadlinesView
+          model={deadlinesModel}
+          onBack={() => setIsDeadlinesOpen(false)}
+        />
+      ) : (
+        <>
       {showHiddenDiagnostics && sourceRenderModel?.diagnostic ? (
         <output
           hidden
@@ -7592,6 +7635,18 @@ export default function SuggestionFeed({
               title={undoLabel}
             >
               {createElement(UndoIcon, { className: 'h-4 w-4', strokeWidth: 1.8 })}
+            </button>
+            <button
+              type="button"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/8 bg-white/5 text-[color:var(--icon-muted)] transition duration-200 hover:bg-white/9 hover:text-[color:var(--icon-primary)]"
+              onClick={() => {
+                setIsHistoryOpen(false)
+                setIsDeadlinesOpen(true)
+              }}
+              aria-label="Deadlines"
+              title="Deadlines"
+            >
+              {createElement(DeadlinesIcon, { className: 'h-4 w-4', strokeWidth: 1.8 })}
             </button>
             <button
               type="button"
@@ -7883,6 +7938,8 @@ export default function SuggestionFeed({
           )}
         </div>
       </div>
+      </>
+      )}
     </GlassCard>
   )
 }

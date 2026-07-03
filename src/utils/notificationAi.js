@@ -1650,6 +1650,11 @@ function buildSchedulingDecisionsForDailyPlan(card = {}, planItems = []) {
     })
 }
 
+function isScheduleBackedRecoveryOrRestLabel(title) {
+  return /\b(recovery|recover|rest|fatigue|vacation|travel|sleep|wind down|no source-backed work|after named work)\b/i
+    .test(String(title ?? ''))
+}
+
 function getUrgentCapacityStateForDailyPlan(card = {}, scheduledItems = []) {
   const urgentItems = scheduledItems.filter((item) =>
     Number(item.urgencyTier) <= 1 &&
@@ -1927,7 +1932,7 @@ function coalesceShortDailyPlanItems(items = []) {
       result.push({
         ...item,
         end: next.end,
-        title: `Quick admin: ${item.title} + ${next.title}`,
+        title: getConcretePlanTitleForDueItems([item, next]),
         kind: 'task',
         sourceCardIds: [...new Set([...(item.sourceCardIds ?? []), ...(next.sourceCardIds ?? [])])].slice(0, 4),
         reason: [item.reason, next.reason].filter(Boolean).join(' '),
@@ -2053,11 +2058,97 @@ function getOpenBufferTitleForBlock(card = {}, plannedItems = []) {
   }
 
   return hasPython
-    ? 'Optional: continue Python or Brown event if work is done'
-    : 'Optional: continue priority work or Brown event if work is done'
+    ? 'Open evening / optional Python if energy is good'
+    : 'Open evening / Brown event if energy is good'
 }
 
-function ensureMajorUsableBlockCoverage(items = [], card = {}, diagnostic = createDailyPlanValidationDiagnostic()) {
+function getConcretePlanTitleForDueItems(dueItems = []) {
+  const titles = dueItems.map((item) => item.title).filter(Boolean)
+
+  if (titles.length > 1) {
+    return `Admin sweep: ${titles[0]} first, then ${titles[1]} if time`
+  }
+
+  return titles[0] || ''
+}
+
+function getOpenMajorBlockRepairItems({ segmentStart, segmentEnd, blockEndLabel, card, targetCards, plannedItems }) {
+  const repairItems = []
+  let cursor = segmentStart
+  const appendItem = ({ title, kind = 'task', durationMinutes, sourceCardIds = [], reason }) => {
+    const remaining = segmentEnd - cursor
+    const duration = Math.min(durationMinutes, remaining)
+
+    if (!title || duration < 20) {
+      return false
+    }
+
+    repairItems.push({
+      start: formatMinutesAsClockLabel(cursor),
+      end: formatMinutesAsClockLabel(cursor + duration),
+      title,
+      kind,
+      sourceCardIds,
+      sourceEventId: '',
+      locked: false,
+      aiSuggested: true,
+      reason,
+      startMinutes: cursor,
+      endMinutes: cursor + duration,
+    })
+    cursor += duration
+    return true
+  }
+
+  const dueItems = getUnplannedDueItems(card, plannedItems)
+  if (dueItems.length) {
+    appendItem({
+      title: getConcretePlanTitleForDueItems(dueItems.slice(0, 2)),
+      durationMinutes: dueItems.length > 1 ? 40 : 30,
+      sourceCardIds: dueItems.slice(0, 2).map((item) => item.id).filter(Boolean),
+      reason: 'Repaired missing major usable block with concrete due work.',
+    })
+  }
+
+  for (const workItem of getUnplannedPriorityWorkItems(targetCards, [...plannedItems, ...repairItems])) {
+    if (segmentEnd - cursor < 20) {
+      break
+    }
+
+    appendItem({
+      title: workItem.title,
+      kind: workItem.kind,
+      durationMinutes: workItem.durationMinutes,
+      sourceCardIds: workItem.sourceCardIds,
+      reason: 'Repaired missing major usable block with source-backed priority work.',
+    })
+  }
+
+  if (segmentEnd - cursor >= 30) {
+    const title = repairItems.length
+      ? 'Open recovery / optional Brown event after named work'
+      : getOpenBufferTitleForBlock(card, [...plannedItems, ...repairItems])
+    repairItems.push({
+      start: formatMinutesAsClockLabel(cursor),
+      end: blockEndLabel,
+      title,
+      kind: 'optional',
+      sourceCardIds: [],
+      sourceEventId: '',
+      locked: false,
+      aiSuggested: true,
+      reason: repairItems.length
+        ? 'Remaining major block is intentionally optional after named work.'
+        : 'No source-backed priority work was available for this open block.',
+      startMinutes: cursor,
+      endMinutes: segmentEnd,
+    })
+  }
+
+  return repairItems
+}
+
+function ensureMajorUsableBlockCoverage(items = [], card = {}, diagnostic = createDailyPlanValidationDiagnostic(), targetCards = []) {
   const blocks = getUsableBlocksForDailyPlan(card)
   const nextItems = [...items]
 
@@ -2087,22 +2178,17 @@ function ensureMajorUsableBlockCoverage(items = [], card = {}, diagnostic = crea
       const segmentDuration = block.endMinutes - segmentStart
 
       if (segmentDuration >= 30) {
-        nextItems.push({
-          start: formatMinutesAsClockLabel(segmentStart),
-          end: block.end,
-          title: getOpenBufferTitleForBlock(card, nextItems),
-          kind: 'buffer',
-          sourceCardIds: [],
-          sourceEventId: '',
-          locked: false,
-          aiSuggested: true,
-          reason: 'Repaired missing major usable block with explicit open/buffer coverage.',
-          startMinutes: segmentStart,
-          endMinutes: block.endMinutes,
-        })
+        nextItems.push(...getOpenMajorBlockRepairItems({
+          segmentStart,
+          segmentEnd: block.endMinutes,
+          blockEndLabel: block.end,
+          card,
+          targetCards,
+          plannedItems: nextItems,
+        }))
         coverage = {
-          coverage: 'open-buffer',
-          reason: 'Repaired missing major usable block with explicit open/buffer row.',
+          coverage: 'planned',
+          reason: 'Repaired missing major usable block with named work or an explained open row.',
         }
       } else {
         diagnostic.omittedMajorBlocks.push({
@@ -2269,19 +2355,43 @@ function getDailyPlanKindForRankedSource(sourceType) {
 
 function getPriorityWorkItemsForDailyPlan(targetCards = []) {
   const rankedItems = getRankedSchedulingItemsForDailyPlan(targetCards)
+  const rankedWorkItems = rankedItems.length
+    ? rankedItems.map((item) => ({
+        title: compactText(item.title, 80),
+        kind: getDailyPlanKindForRankedSource(item.sourceType),
+        sourceCardIds: [String(item.id ?? '')].filter(Boolean),
+        durationMinutes: Math.max(
+          Number(item.urgencyTier) <= 1 ? 60 : 30,
+          Math.min(Number(item.scheduledMinutes) || Number(item.estimateMinutes) || 45, 120),
+        ),
+        urgencyTier: Number(item.urgencyTier),
+        reason: item.reason,
+      }))
+    : []
+  const rankedText = rankedWorkItems.map((item) => normalizePlanTitleKey(item.title)).join(' ')
+  const topicItems = (Array.isArray(targetCards) ? targetCards : [])
+    .filter((card) => getCardType(card) === 'topic')
+    .map((card) => {
+      const title = compactText(card?.title, 80)
+      const searchText = getCardSearchText(card)
+
+      if (!title || rankedText.includes(normalizePlanTitleKey(title))) {
+        return null
+      }
+
+      return {
+        title: /\bactive recall\b/i.test(searchText) ? title : `${title} active recall`,
+        kind: 'topic',
+        sourceCardIds: [String(card.id ?? '')].filter(Boolean),
+        durationMinutes: 20,
+        urgencyTier: 2,
+        reason: 'Topic review card should receive a short concrete pass when the plan recommends review.',
+      }
+    })
+    .filter(Boolean)
 
   if (rankedItems.length) {
-    return rankedItems.map((item) => ({
-      title: compactText(item.title, 80),
-      kind: getDailyPlanKindForRankedSource(item.sourceType),
-      sourceCardIds: [String(item.id ?? '')].filter(Boolean),
-      durationMinutes: Math.max(
-        Number(item.urgencyTier) <= 1 ? 60 : 30,
-        Math.min(Number(item.scheduledMinutes) || Number(item.estimateMinutes) || 45, 120),
-      ),
-      urgencyTier: Number(item.urgencyTier),
-      reason: item.reason,
-    }))
+    return [...rankedWorkItems, ...topicItems]
   }
 
   return (Array.isArray(targetCards) ? targetCards : [])
@@ -2453,7 +2563,7 @@ function ensureMealWindowFreeTimeUsed(items = [], card = {}, targetCards = [], d
           startMinutes: segment.startMinutes,
           endMinutes: segment.startMinutes + adminDuration,
           title: plannedDueItems.length > 1
-            ? `Quick admin: ${plannedDueItems.map((item) => item.title).join(' + ')}`
+            ? getConcretePlanTitleForDueItems(plannedDueItems)
             : plannedDueItems[0].title,
           kind: 'task',
           sourceCardIds: plannedDueItems.map((item) => item.id).filter(Boolean),
@@ -2485,12 +2595,13 @@ function ensureMealWindowFreeTimeUsed(items = [], card = {}, targetCards = [], d
 
 function isLargeVagueDailyPlanItem(item = {}) {
   const duration = dailyPlanItemDurationMinutes(item)
+  const title = String(item?.title ?? '')
 
   return duration !== null &&
-    duration > 90 &&
+    duration >= 90 &&
     !item.locked &&
-    /\b(open buffer|clear due items|admin sweep|buffer)\b/i.test(item.title) &&
-    !/\b(optional|free|if finished|if work is done)\b/i.test(item.title)
+    /\b(open|optional|buffer|free|continue priority work|clear due items)\b/i.test(title) &&
+    !isScheduleBackedRecoveryOrRestLabel(title)
 }
 
 function splitLargeVagueDailyPlanBlocks(items = [], card = {}, diagnostic = createDailyPlanValidationDiagnostic()) {
@@ -2523,7 +2634,7 @@ function splitLargeVagueDailyPlanBlocks(items = [], card = {}, diagnostic = crea
         start: formatMinutesAsClockLabel(cursor),
         end: formatMinutesAsClockLabel(adminEnd),
         title: adminItems.length > 1
-          ? `Quick admin: ${adminItems.map((dueItem) => dueItem.title).join(' + ')}`
+          ? getConcretePlanTitleForDueItems(adminItems)
           : adminItems[0].title,
         kind: 'task',
         sourceCardIds: adminItems.map((dueItem) => dueItem.id).filter(Boolean),
@@ -2558,8 +2669,8 @@ function splitLargeVagueDailyPlanBlocks(items = [], card = {}, diagnostic = crea
         start: formatMinutesAsClockLabel(cursor),
         end: item.end,
         title: /\bpython|numpy/i.test(stableStringify(getScheduleContextForCard(card)))
-          ? 'Optional: continue Python if work is done'
-          : 'Optional: open time after due items',
+          ? 'Open recovery / optional Python after due work'
+          : 'Open recovery / optional Brown event after due work',
         kind: 'optional',
         reason: 'Remaining large block is explicitly optional after named work.',
         startMinutes: cursor,
@@ -2628,7 +2739,9 @@ function ensurePriorityWorkItemsPlanned(items = [], card = {}, targetCards = [])
         end: optionalItem.end,
         startMinutes: workEnd,
         endMinutes: optionalItem.endMinutes,
-        title: optionalItem.endMinutes - workEnd > 90 ? 'Optional buffer after named work' : optionalItem.title,
+        title: optionalItem.endMinutes - workEnd >= 90
+          ? 'Open recovery / optional Brown event after named work'
+          : optionalItem.title,
         kind: 'optional',
         sourceCardIds: [],
         reason: 'Remaining time after source-backed priority work.',
@@ -2783,13 +2896,21 @@ function buildScheduleBackedDailyBrief(items = [], card = {}) {
   const workTitles = items
     .filter((item) => !item.locked && !['meal', 'buffer', 'optional'].includes(item.kind))
     .map((item) => item.title)
+  const optionalTitles = items
+    .filter((item) => !item.locked && ['meal', 'buffer', 'optional'].includes(item.kind))
+    .map((item) => item.title)
+  const namedWork = workTitles.slice(0, 3)
+  const optionalReason = optionalTitles.find((title) => isScheduleBackedRecoveryOrRestLabel(title))
 
-  if (lockedTitles.length && workTitles.length) {
-    return `${lockedTitles[0]} anchors the fixed part of the day; the open rows are reserved for ${workTitles.slice(0, 2).join(' and ')}.`
+  if (lockedTitles.length && namedWork.length) {
+    return compactAiSentence([
+      `${lockedTitles[0]} anchors the fixed part of the day; the open rows are reserved for ${namedWork.join(', ')}.`,
+      optionalReason ? `${optionalReason} stays optional because named work is already covered.` : '',
+    ].filter(Boolean).join(' '), 190)
   }
 
-  if (workTitles.length) {
-    return `Today stays focused on the rendered schedule rows: ${workTitles.slice(0, 2).join(' and ')}.`
+  if (namedWork.length) {
+    return compactAiSentence(`Today stays focused on the rendered schedule rows: ${namedWork.join(', ')}.`, 190)
   }
 
   const sourceEventCount = getSourceCalendarEventsForDailyPlan(card).length
@@ -2887,7 +3008,7 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
 
   items = ensureMealsInDailyPlan(items, card)
   items = ensureMealWindowFreeTimeUsed(items, card, targetCards, diagnostic)
-  items = ensureMajorUsableBlockCoverage(items, card, diagnostic)
+  items = ensureMajorUsableBlockCoverage(items, card, diagnostic, targetCards)
   items = splitLargeVagueDailyPlanBlocks(items, card, diagnostic)
   items = ensurePriorityWorkItemsPlanned(items, card, targetCards)
   items = repairApplicationAndMixedDailyPlanRows(items, targetCards, diagnostic)
@@ -2910,7 +3031,7 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
     : rawBrief || buildFallbackDailyBrief(insight, card)
   const briefMissingItems = getBriefScheduleConflicts(brief, items, targetCards)
 
-  if (briefMissingItems.length) {
+  if (briefMissingItems.length || diagnostic.largeVagueBlocksDetected.length) {
     diagnostic.briefMentionsMissingScheduleItems = briefMissingItems
     brief = buildScheduleBackedDailyBrief(items, card)
   }
@@ -3893,6 +4014,14 @@ function getLookAheadRowInvalidReason(label, date, todayDate) {
   return ''
 }
 
+function sanitizeLookAheadLabel(value) {
+  return compactNativeLabel(value, 95)
+    .replace(/\s*\(\s*\)/g, '')
+    .replace(/\s+([.;,])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
 function normalizeLookAheadDayPlans({
   insight,
   card,
@@ -3905,13 +4034,16 @@ function normalizeLookAheadDayPlans({
   const todayDate = getLookAheadTodayDateForCard(card)
   const validDateList = getLookAheadDatesForCard(card).filter((date) => date !== todayDate)
   const validDates = new Set(validDateList)
+  const contextDaysByDate = new Map(getLookAheadContextDaysForCard(card).map((day) => [String(day?.date ?? ''), day]))
+  let openDayIndex = 0
+  let eventOnlyIndex = 0
   const rawPlans = Array.isArray(insight?.lookAheadDayPlans) ? insight.lookAheadDayPlans : []
   const plans = rawPlans
     .slice(0, 8)
     .map((plan, index) => {
       const requestedDate = String(plan?.date ?? '').trim()
       const date = validDates.has(requestedDate) ? requestedDate : validDateList[index] ?? requestedDate
-      const label = compactNativeLabel(plan?.label, 95)
+      const label = sanitizeLookAheadLabel(plan?.label)
       const genericMatch = getGenericAiLabelMatch(label)
       const invalidReason = getLookAheadRowInvalidReason(label, date, todayDate)
 
@@ -3934,9 +4066,41 @@ function normalizeLookAheadDayPlans({
         return null
       }
 
+      const day = contextDaysByDate.get(date) ?? {}
+      let finalLabel = label
+      const eventOnlyDay = getLookAheadDayEventTitles(day).length && !getLookAheadDayDeadlineTitles(day).length
+      const repeatedOpenBoilerplate = isOpenLookAheadDay(day) &&
+        /^open day; keep it flexible unless source priorities change\.?$/i.test(label)
+      const repeatedEventBoilerplate = eventOnlyDay &&
+        /^fixed calendar items shape the day; avoid adding heavy work\.?$/i.test(label)
+
+      if (isOpenLookAheadDay(day)) {
+        if (repeatedOpenBoilerplate) {
+          finalLabel = getOpenLookAheadLabel({ ...day, openIndex: openDayIndex }, openDayIndex)
+          pushQualityEntry(qualityDiagnostic?.lookAheadRowsRepaired, {
+            day: date,
+            original: label,
+            repaired: finalLabel,
+            reason: 'Replaced repeated open-day boilerplate with a distinct source-backed note.',
+          })
+        }
+        openDayIndex += 1
+      } else if (eventOnlyDay) {
+        if (repeatedEventBoilerplate) {
+          finalLabel = getEventOnlyLookAheadLabel({ ...day, eventIndex: eventOnlyIndex }, eventOnlyIndex)
+          pushQualityEntry(qualityDiagnostic?.lookAheadRowsRepaired, {
+            day: date,
+            original: label,
+            repaired: finalLabel,
+            reason: 'Replaced repeated event-day boilerplate with a distinct source-backed note.',
+          })
+        }
+        eventOnlyIndex += 1
+      }
+
       return {
         date,
-        label,
+        label: finalLabel,
         sourceCardIds: normalizeSourceCardIds(plan?.sourceCardIds, targetSet),
       }
     })
@@ -3949,19 +4113,20 @@ function normalizeLookAheadDayPlans({
       return []
     }
 
-    const genericMatch = getGenericAiLabelMatch(nativeText)
-    const invalidReason = getLookAheadRowInvalidReason(nativeText, firstDate, todayDate)
+    const sanitizedNativeText = sanitizeLookAheadLabel(nativeText)
+    const genericMatch = getGenericAiLabelMatch(sanitizedNativeText)
+    const invalidReason = getLookAheadRowInvalidReason(sanitizedNativeText, firstDate, todayDate)
 
     if (genericMatch || invalidReason) {
       if (genericMatch) {
         genericLabelsRemoved.push(genericMatch)
       }
       pushQualityEntry(qualityDiagnostic?.invalidLookAheadRowsDetected, {
-        text: nativeText,
+        text: sanitizedNativeText,
         reason: invalidReason || 'generic look-ahead label',
       })
       pushQualityEntry(qualityDiagnostic?.lookAheadRowsRejected, {
-        original: nativeText,
+        original: sanitizedNativeText,
         reason: invalidReason || 'generic look-ahead label',
       })
 
@@ -3970,7 +4135,7 @@ function normalizeLookAheadDayPlans({
 
     return [{
       date: firstDate,
-      label: nativeText,
+      label: sanitizedNativeText,
       sourceCardIds: [],
     }]
   }
@@ -4448,28 +4613,68 @@ function buildDeterministicLookAheadLabel(day = {}) {
   }
 
   if (eventTitles.length) {
-    return 'Fixed calendar items shape the day; avoid adding heavy work.'
+    return getEventOnlyLookAheadLabel(day)
   }
 
   if (deadlineTitles.length) {
     return 'Deadline day; leave room for the named due items.'
   }
 
-  return 'Open day; keep it flexible unless source priorities change.'
+  return getOpenLookAheadLabel(day)
+}
+
+function isOpenLookAheadDay(day = {}) {
+  return !getLookAheadDayEventTitles(day).length && !getLookAheadDayDeadlineTitles(day).length
+}
+
+function getOpenLookAheadLabel(day = {}, openIndex = 0) {
+  const variants = [
+    'Open day; best candidate for longer overdue project work after vacation.',
+    'Use as a backup catch-up day if Python or admin slips.',
+    'Keep flexible unless new deadlines appear.',
+    'No major scheduled items.',
+  ]
+  const dayIndex = Number.isFinite(Number(day.openIndex)) ? Number(day.openIndex) : openIndex
+
+  return variants[((dayIndex % variants.length) + variants.length) % variants.length]
+}
+
+function getEventOnlyLookAheadLabel(day = {}, eventIndex = 0) {
+  const eventTitle = getLookAheadDayEventTitles(day)[0] || 'Fixed event'
+  const variants = [
+    `${eventTitle} shapes the day; keep added work light.`,
+    `Work around ${eventTitle}; use only quick follow-ups.`,
+    'Fixed shift day; avoid stacking deep work.',
+  ]
+  const dayIndex = Number.isFinite(Number(day.eventIndex)) ? Number(day.eventIndex) : eventIndex
+
+  return compactAiSentence(variants[((dayIndex % variants.length) + variants.length) % variants.length], 95)
 }
 
 function getDeterministicLookAheadPlans(card = {}, targetSet = new Set()) {
   const todayDate = getLookAheadTodayDateForCard(card)
   const validDates = new Set(getLookAheadDatesForCard(card).filter((date) => date !== todayDate))
+  let openDayIndex = 0
+  let eventOnlyIndex = 0
 
   return getLookAheadContextDaysForCard(card)
     .filter((day) => validDates.has(String(day?.date ?? '')))
     .slice(0, 8)
-    .map((day) => ({
-      date: String(day.date),
-      label: buildDeterministicLookAheadLabel(day),
-      sourceCardIds: normalizeSourceCardIds([card.id], targetSet),
-    }))
+    .map((day) => {
+      const openIndex = openDayIndex
+      const eventIndex = eventOnlyIndex
+      if (isOpenLookAheadDay(day)) {
+        openDayIndex += 1
+      } else if (getLookAheadDayEventTitles(day).length && !getLookAheadDayDeadlineTitles(day).length) {
+        eventOnlyIndex += 1
+      }
+
+      return {
+        date: String(day.date),
+        label: buildDeterministicLookAheadLabel({ ...day, openIndex, eventIndex }),
+        sourceCardIds: normalizeSourceCardIds([card.id], targetSet),
+      }
+    })
     .filter((plan) => !getLookAheadRowInvalidReason(plan.label, plan.date, todayDate))
 }
 
@@ -4695,8 +4900,8 @@ function alignCardInsightsWithTodaySchedule(cardInsights, targetCardMap, invalid
     if (cardType === 'topic') {
       delete nextEnhancements.nativeNextAction
       nextEnhancements.nativeTimingHint = matchingRows.length
-        ? 'Use the scheduled topic row.'
-        : 'Review when a schedule row is assigned.'
+        ? `Do one 20-minute active-recall pass at ${matchingRows[0].start}.`
+        : 'Do one 20-minute active-recall pass when you have a short opening.'
     } else if (cardType === 'project') {
       delete nextEnhancements.nativeTimingHint
       nextEnhancements.nativeNextAction = matchedMinutes

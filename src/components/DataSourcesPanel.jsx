@@ -311,7 +311,9 @@ function AiPreferencesSection({ profile, onPreferenceChange }) {
 
 function AutomationSettingsSection({
   autoDailyBriefingState,
+  devShowAiRefreshHealth,
   onAutoDailyBriefingChange,
+  onDevShowAiRefreshHealthChange,
   onSourceAutoRefreshChange,
   sourceAutoRefreshState,
 }) {
@@ -373,6 +375,25 @@ function AutomationSettingsSection({
             ) : null}
           </span>
         </label>
+
+        {import.meta.env?.DEV ? (
+          <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]">
+            <input
+              type="checkbox"
+              className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
+              checked={Boolean(devShowAiRefreshHealth)}
+              onChange={(event) => onDevShowAiRefreshHealthChange?.(event.target.checked)}
+            />
+            <span>
+              <span className="block text-[color:var(--text-primary)]">
+                Developer: Show AI Refresh Health
+              </span>
+              <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
+                Shows the floating AI refresh diagnostic panel.
+              </span>
+            </span>
+          </label>
+        ) : null}
       </div>
     </section>
   )
@@ -781,10 +802,12 @@ export default function DataSourcesPanel({
   background,
   backgroundPreferences,
   backendStatus,
+  devShowAiRefreshHealth,
   isOpen,
   onClose,
   onAiPreferenceChange,
   onAutoDailyBriefingChange,
+  onDevShowAiRefreshHealthChange,
   onPinCurrentWallpaper,
   onPinSavedWallpaper,
   onBackgroundRefresh,
@@ -865,7 +888,9 @@ export default function DataSourcesPanel({
 
             <AutomationSettingsSection
               autoDailyBriefingState={autoDailyBriefingState}
+              devShowAiRefreshHealth={devShowAiRefreshHealth}
               onAutoDailyBriefingChange={onAutoDailyBriefingChange}
+              onDevShowAiRefreshHealthChange={onDevShowAiRefreshHealthChange}
               onSourceAutoRefreshChange={onSourceAutoRefreshChange}
               sourceAutoRefreshState={sourceAutoRefreshState}
             />

@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   ArrowUpRight,
   Bell,
   BookOpen,
@@ -60,6 +61,7 @@ import {
 } from 'lucide-react'
 
 export const commonIconMap = {
+  back: ArrowLeft,
   close: X,
   collapse: ChevronUp,
   details: ArrowUpRight,
@@ -90,6 +92,7 @@ export const commonIconMap = {
   backgroundGradient: Palette,
   backgroundStatic: Mountain,
   clearFeedback: X,
+  deadlines: CalendarDays,
   sourcePanelTitle: ListChecks,
   themeDark: Moon,
   themeLight: Sun,

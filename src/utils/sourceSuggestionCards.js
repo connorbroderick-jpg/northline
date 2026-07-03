@@ -2136,15 +2136,25 @@ function getTodoistDurationDisplay(label) {
 }
 
 function getTodoistNextMove(task, durationDisplay = '') {
+  const title = cleanText(task.content || task.title, 70)
+
   if (task.isStale) {
     return 'Clarify, defer, or close the task.'
   }
 
-  if (durationDisplay) {
-    return `${durationDisplay}; use the scheduled block or open Todoist for the next concrete step.`
+  if (/\bbrown\b/i.test(title)) {
+    return 'Use the scheduled admin block to clear one Brown admin item, not just review the task.'
   }
 
-  return 'Open Todoist and clear the next concrete step.'
+  if (durationDisplay) {
+    return title
+      ? `Use the scheduled block to complete the first concrete step for ${title}.`
+      : 'Start with the first subtask or write one concrete next step before the block starts.'
+  }
+
+  return title
+    ? `Write one concrete next step for ${title}, then do that first.`
+    : 'Write one concrete next step, then do that first.'
 }
 
 function isWaitingTodoistTask(task) {
