@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, protocol, shell, net, utilityProcess } = require('electron')
+const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, protocol, shell, net } = require('electron')
 const { spawn, spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const http = require('node:http')
@@ -12,6 +12,7 @@ const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`
 const HEALTH_URL = `${BACKEND_URL}/api/health`
 const VITE_DEV_URL = process.env.ELECTRON_VITE_URL || 'http://127.0.0.1:5173'
 const APP_USER_MODEL_ID = 'com.northline.app'
+const PACKAGED_ICON_FILE = 'icon.ico'
 
 app.setName(APP_NAME)
 
@@ -29,11 +30,19 @@ let backendStartedByElectron = false
 let backendStatus = {
   status: 'checking',
   url: BACKEND_URL,
+  port: BACKEND_PORT,
+  healthUrl: HEALTH_URL,
   startedByElectron: false,
+  pid: null,
+  healthOk: false,
+  lastError: null,
   message: 'Checking backend',
 }
 let isQuitting = false
 let backendCleanupStarted = false
+let backendLaunchAttempted = false
+let backendLastError = null
+let backendLastHealthResult = null
 
 function configureAppIdentity() {
   app.setName(APP_NAME)
@@ -104,6 +113,11 @@ function requestJson(url, timeoutMs = 1500) {
   })
 }
 
+function rememberBackendHealth(healthResult) {
+  backendLastHealthResult = healthResult
+  return healthResult
+}
+
 function isNorthlineHealth(healthResult) {
   return (
     healthResult.reachable &&
@@ -117,7 +131,7 @@ async function waitForBackend(timeoutMs = 18000) {
   const startedAt = Date.now()
 
   while (Date.now() - startedAt < timeoutMs) {
-    const healthResult = await requestJson(HEALTH_URL)
+    const healthResult = rememberBackendHealth(await requestJson(HEALTH_URL))
 
     if (isNorthlineHealth(healthResult)) {
       return healthResult
@@ -130,7 +144,7 @@ async function waitForBackend(timeoutMs = 18000) {
     await new Promise((resolve) => setTimeout(resolve, 350))
   }
 
-  return requestJson(HEALTH_URL)
+  return rememberBackendHealth(await requestJson(HEALTH_URL))
 }
 
 function showSafeNotification({ title = APP_NAME, body = '' }) {
@@ -189,20 +203,60 @@ function showFocusCompleteNotification(payload = {}) {
   })
 }
 
+function getDesktopBackendDiagnostic() {
+  const backendHealthOk = isNorthlineHealth(backendLastHealthResult ?? {})
+
+  return {
+    isElectron: true,
+    isPackaged: app.isPackaged,
+    backendManagedByElectron: backendStartedByElectron,
+    backendStarted: Boolean(backendStartedByElectron && backendProcess?.pid),
+    backendPid: backendProcess?.pid ?? null,
+    backendPort: BACKEND_PORT,
+    backendHealthUrl: HEALTH_URL,
+    backendHealthOk,
+    backendLastError,
+  }
+}
+
+function updateBackendStatus(nextStatus) {
+  const diagnostic = getDesktopBackendDiagnostic()
+
+  backendStatus = {
+    ...backendStatus,
+    ...nextStatus,
+    url: BACKEND_URL,
+    port: BACKEND_PORT,
+    healthUrl: HEALTH_URL,
+    startedByElectron: backendStartedByElectron,
+    pid: diagnostic.backendPid,
+    healthOk: diagnostic.backendHealthOk,
+    lastError: backendLastError,
+    launchAttempted: backendLaunchAttempted,
+  }
+}
+
 function showBackendFailure(message) {
+  backendLastError = message
   backendStatus = {
     status: 'error',
     url: BACKEND_URL,
+    port: BACKEND_PORT,
+    healthUrl: HEALTH_URL,
     startedByElectron: backendStartedByElectron,
-    message,
+    pid: backendProcess?.pid ?? null,
+    healthOk: isNorthlineHealth(backendLastHealthResult ?? {}),
+    lastError: backendLastError,
+    launchAttempted: backendLaunchAttempted,
+    message: `Backend failed to start. Check logs. ${message}`,
   }
 
   showSafeNotification({
     title: 'Northline backend',
-    body: message,
+    body: backendStatus.message,
   })
 
-  dialog.showErrorBox('Northline backend', message)
+  dialog.showErrorBox('Northline backend', backendStatus.message)
 }
 
 function logDev(message) {
@@ -218,7 +272,7 @@ function firstExistingPath(paths) {
 function getWindowIconCandidates() {
   if (process.platform === 'win32') {
     return [
-      app.isPackaged ? path.join(process.resourcesPath, 'icon.ico') : '',
+      app.isPackaged ? path.join(process.resourcesPath, PACKAGED_ICON_FILE) : '',
       app.isPackaged ? path.join(process.resourcesPath, 'icon.png') : '',
       path.join(appRoot, 'build', 'icon.ico'),
       path.join(appRoot, 'build', 'icon.png'),
@@ -305,6 +359,14 @@ function getBackendEntryPath() {
 }
 
 function getBackendBootstrapPath() {
+  if (app.isPackaged) {
+    const unpackedBootstrap = path.join(process.resourcesPath, 'app.asar.unpacked', 'electron', 'backend-bootstrap.cjs')
+
+    if (fs.existsSync(unpackedBootstrap)) {
+      return unpackedBootstrap
+    }
+  }
+
   return path.join(app.getAppPath(), 'electron', 'backend-bootstrap.cjs')
 }
 
@@ -323,30 +385,38 @@ function getBackendLaunchFailureMessage(error) {
 }
 
 function attachBackendProcessHandlers() {
-  if (isDev && backendProcess.stdout) {
+  if (backendProcess.stdout) {
     backendProcess.stdout.on('data', (chunk) => {
-      process.stdout.write(`[northline-backend] ${chunk}`)
+      if (isDev) {
+        process.stdout.write(`[northline-backend] ${chunk}`)
+      }
     })
   }
 
-  if (isDev && backendProcess.stderr) {
+  if (backendProcess.stderr) {
     backendProcess.stderr.on('data', (chunk) => {
-      process.stderr.write(`[northline-backend] ${chunk}`)
+      backendLastError = chunk.toString().replace(/\s+/g, ' ').trim().slice(0, 1000) || backendLastError
+
+      if (isDev) {
+        process.stderr.write(`[northline-backend] ${chunk}`)
+      }
     })
   }
 
   backendProcess.on('exit', (code, signal) => {
     const wasQuitting = isQuitting
 
+    if (!wasQuitting && (code || signal)) {
+      backendLastError = `Backend exited${code !== null ? ` with code ${code}` : signal ? ` by ${signal}` : ''}.`
+    }
+
     backendProcess = null
 
     if (!wasQuitting) {
-      backendStatus = {
+      updateBackendStatus({
         status: 'stopped',
-        url: BACKEND_URL,
-        startedByElectron: true,
         message: `Backend stopped${code !== null ? ` with code ${code}` : signal ? ` by ${signal}` : ''}.`,
-      }
+      })
     }
   })
 }
@@ -360,6 +430,8 @@ function spawnBackend() {
     PORT: String(BACKEND_PORT),
     NORTHLINE_PACKAGED: app.isPackaged ? 'true' : 'false',
   }
+
+  backendLaunchAttempted = true
 
   if (!fs.existsSync(serverEntry)) {
     showBackendFailure(`Northline backend entry was not found at ${serverEntry}.`)
@@ -387,21 +459,22 @@ function spawnBackend() {
     backendEnv.ELECTRON_RUN_AS_NODE = '1'
   }
 
-  backendStatus = {
+  updateBackendStatus({
     status: 'starting',
-    url: BACKEND_URL,
-    startedByElectron: true,
     message: 'Starting backend',
-  }
+  })
 
   try {
     if (app.isPackaged) {
       logDev(`starting packaged backend from ${serverEntry}`)
-      backendProcess = utilityProcess.fork(backendBootstrap, [serverEntry], {
+      backendProcess = spawn(process.execPath, [backendBootstrap, serverEntry], {
         cwd: backendCwd,
-        env: backendEnv,
-        serviceName: 'Northline Backend',
-        stdio: isDev ? 'pipe' : 'ignore',
+        env: {
+          ...backendEnv,
+          ELECTRON_RUN_AS_NODE: '1',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
       })
     } else {
       backendProcess = spawn(process.execPath, [serverEntry], {
@@ -409,14 +482,6 @@ function spawnBackend() {
         env: backendEnv,
         stdio: isDev ? ['ignore', 'pipe', 'pipe'] : 'ignore',
         windowsHide: true,
-      })
-
-      backendProcess.on('error', (error) => {
-        if (isQuitting) {
-          return
-        }
-
-        showBackendFailure(getBackendLaunchFailureMessage(error))
       })
     }
   } catch (error) {
@@ -427,37 +492,41 @@ function spawnBackend() {
   }
 
   backendStartedByElectron = true
+  updateBackendStatus({
+    status: 'starting',
+    message: `Starting backend on port ${BACKEND_PORT}`,
+  })
 
-  if (app.isPackaged) {
-    backendProcess.on('spawn', () => {
-      logDev(`packaged backend spawned pid ${backendProcess?.pid ?? 'unknown'}`)
+  backendProcess.on('spawn', () => {
+    logDev(`backend spawned pid ${backendProcess?.pid ?? 'unknown'}`)
+    updateBackendStatus({
+      status: 'starting',
+      message: `Backend process started on port ${BACKEND_PORT}`,
     })
+  })
 
-    backendProcess.on('error', (type, location) => {
+  backendProcess.on('error', (error) => {
       if (isQuitting) {
         return
       }
 
-      const locationLabel = location ? ` at ${location}` : ''
-      showBackendFailure(`Northline backend utility process failed: ${type}${locationLabel}.`)
-    })
-  }
+    showBackendFailure(getBackendLaunchFailureMessage(error))
+  })
 
   attachBackendProcessHandlers()
   return true
 }
 
 async function ensureBackend() {
-  const currentHealth = await requestJson(HEALTH_URL)
+  const currentHealth = rememberBackendHealth(await requestJson(HEALTH_URL))
 
   if (isNorthlineHealth(currentHealth)) {
-    backendStatus = {
+    backendStartedByElectron = false
+    updateBackendStatus({
       status: 'connected',
-      url: BACKEND_URL,
-      startedByElectron: false,
       message: 'Using existing Northline backend',
       health: currentHealth.json,
-    }
+    })
     return true
   }
 
@@ -473,13 +542,11 @@ async function ensureBackend() {
   const startedHealth = await waitForBackend()
 
   if (isNorthlineHealth(startedHealth)) {
-    backendStatus = {
+    updateBackendStatus({
       status: 'connected',
-      url: BACKEND_URL,
-      startedByElectron: true,
       message: 'Started Northline backend',
       health: startedHealth.json,
-    }
+    })
     return true
   }
 
@@ -651,6 +718,9 @@ function registerAppProtocol() {
 
 async function createWindow() {
   const { iconPath, iconImage } = resolveNativeIcon(getWindowIconCandidates())
+  const windowIcon = process.platform === 'win32'
+    ? iconPath
+    : iconImage || iconPath
 
   logIconDiagnostic('window', iconPath, iconImage)
 
@@ -661,7 +731,7 @@ async function createWindow() {
     minHeight: 680,
     title: APP_NAME,
     backgroundColor: '#101826',
-    icon: iconImage || undefined,
+    icon: windowIcon || undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
@@ -730,6 +800,12 @@ function registerIpc() {
   ipcMain.handle('desktop:set-startup-enabled', (_event, enabled) => setStartupEnabled(enabled))
 
   ipcMain.handle('desktop:get-backend-status', () => backendStatus)
+
+  ipcMain.handle('desktop:get-backend-diagnostic', () => getDesktopBackendDiagnostic())
+
+  ipcMain.on('desktop:get-backend-diagnostic-sync', (event) => {
+    event.returnValue = getDesktopBackendDiagnostic()
+  })
 
   ipcMain.handle('notify:show', (_event, notification) => showSafeNotification({
     title: notification?.title || APP_NAME,

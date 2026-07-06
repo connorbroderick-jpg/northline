@@ -1,7 +1,7 @@
 {
   "name": "signal-dashboard",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
@@ -25,7 +25,7 @@
     "productName": "Northline",
     "copyright": "Copyright 2026 Northline",
     "asar": true,
-    "icon": "icon.ico",
+    "icon": "build/icon.ico",
     "directories": {
       "buildResources": "build",
       "output": "release"
@@ -44,6 +44,10 @@
       "dist/**",
       "electron/**",
       "server/**",
+      "src/utils/applicationPlanning.js",
+      "src/utils/dashboardStorage.js",
+      "src/utils/suggestionCard.js",
+      "src/utils/sourceSuggestionCards.js",
       "public/**",
       "package.json",
       "!**/.env",
@@ -60,7 +64,7 @@
       "!pnpm-debug.log*"
     ],
     "win": {
-      "icon": "icon.ico",
+      "icon": "build/icon.ico",
       "executableName": "Northline",
       "signAndEditExecutable": true,
       "target": [
@@ -73,9 +77,9 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "shortcutName": "Northline",
-      "installerIcon": "icon.ico",
-      "uninstallerIcon": "icon.ico",
-      "installerHeaderIcon": "icon.ico"
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico"
     }
   },
   "dependencies": {

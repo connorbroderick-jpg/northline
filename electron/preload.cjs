@@ -2,6 +2,24 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 const BACKEND_URL = 'http://127.0.0.1:3001'
 
+function getInitialBackendDiagnostic() {
+  try {
+    return ipcRenderer.sendSync('desktop:get-backend-diagnostic-sync')
+  } catch (error) {
+    return {
+      isElectron: true,
+      isPackaged: false,
+      backendManagedByElectron: false,
+      backendStarted: false,
+      backendPid: null,
+      backendPort: 3001,
+      backendHealthUrl: `${BACKEND_URL}/api/health`,
+      backendHealthOk: false,
+      backendLastError: error instanceof Error ? error.message : 'Unable to read backend diagnostic.',
+    }
+  }
+}
+
 function normalizeNotification(notification = {}) {
   return {
     title: String(notification.title || 'Northline').replace(/\s+/g, ' ').trim().slice(0, 80),
@@ -28,8 +46,14 @@ contextBridge.exposeInMainWorld('northlineDesktop', Object.freeze({
   setStartupEnabled: (enabled) =>
     ipcRenderer.invoke('desktop:set-startup-enabled', Boolean(enabled)),
   getBackendStatus: () => ipcRenderer.invoke('desktop:get-backend-status'),
+  getBackendDiagnostic: () => ipcRenderer.invoke('desktop:get-backend-diagnostic'),
   showNotification: (notification) =>
     ipcRenderer.invoke('notify:show', normalizeNotification(notification)),
   notifyFocusComplete: (payload) =>
     ipcRenderer.invoke('notify:focus-complete', normalizeFocusCompletePayload(payload)),
 }))
+
+contextBridge.exposeInMainWorld(
+  '__NORTHLINE_DESKTOP_BACKEND_DIAGNOSTIC__',
+  Object.freeze(getInitialBackendDiagnostic()),
+)
