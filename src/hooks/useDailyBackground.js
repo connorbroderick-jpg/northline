@@ -182,7 +182,7 @@ export function useDailyBackground(options = {}) {
   const [refreshMessage, setRefreshMessage] = useState('')
   const [refreshError, setRefreshError] = useState('')
   const [refreshCooldownUntil, setRefreshCooldownUntil] = useState('')
-  const [cooldownTick, setCooldownTick] = useState(0)
+  const [cooldownTick, setCooldownTick] = useState(Date.now)
   const [readyImageUrl, setReadyImageUrl] = useState('')
   const [imageError, setImageError] = useState({
     imageUrl: '',
@@ -295,13 +295,11 @@ export function useDailyBackground(options = {}) {
 
   useEffect(() => {
     if (!enabled) {
-      setIsLoading(false)
       suppressRequest('startup skipped: pinned wallpaper active')
       return undefined
     }
 
     if (hasValidDailyBackground(backgroundRef.current)) {
-      setIsLoading(false)
       suppressRequest('startup skipped: valid current background loaded')
       return undefined
     }
@@ -376,7 +374,6 @@ export function useDailyBackground(options = {}) {
       return undefined
     }
 
-    setCooldownTick(Date.now())
     activeIntervalsRef.current += 1
     publishDiagnostic()
 
