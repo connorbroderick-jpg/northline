@@ -74,6 +74,7 @@ Each source card can include freshness, source health, inclusion reasons, and so
 - WHOOP readiness and workout context
 - Controlled AI usage with cooldowns and limits
 - Optional once per day auto Daily Briefing
+- Developer AI refresh health panel in development builds
 
 ### Source evidence
 
@@ -83,19 +84,36 @@ Each source card can include freshness, source health, inclusion reasons, and so
 - Inclusion reasons
 - Open source links where available
 - Search across source cards
+- Deadlines tracker for Google Sheets assignments, projects, exams, admin items, and applications
 - Waiting items separated from normal urgency
 - Clear separation between source evidence and AI reasoning
+
+### Deadlines tracker
+
+The Deadlines view opens from the Suggestions panel and shows a simple sorted list of Google Sheets deadlines. It includes Assignments, Projects, Exams, Admin, and Applications. Topics, Todoist tasks, Google Calendar events, Brown Events, and Brown Dining are intentionally excluded from this tracker.
+
+Rows use title, source type, timing pill, and a thin progress bar. Expanded rows keep status, progress fraction, priority, estimate, deadline, next step, notes, and source-tab metadata when available.
+
+Progress bars map source status to percent filled:
+
+- Assignments, Projects, and Admin: Not Started 0%, Early Stages 25%, In Progress 50%, Reviewing 75%, Completed 100%
+- Exams: Not Started 0%, Studying 33%, Ready 67%, Completed 100%
+- Applications: Considering 17%, In Progress 33%, Submitted/Reviewing 50%, Interviewing 67%, Offered 83%, Accepted/Withdrawn/Declined 100%
+
+Sorting groups active items by urgency first, then scores priority, time commitment, low progress, and source type. Submitted and Reviewing applications are waiting items, not overdue work.
 
 ### Card actions
 
 - Expand and collapse cards
-- Snooze cards
+- Snooze normal actionable/source-backed cards
 - Mark cards handled
 - Dismiss cards
 - Undo and history
 - Open source
 - Start focus from relevant cards
 - Local persistence for card state
+
+Snooze is disabled for structural dashboard cards such as Today/Daily Schedule and Look Ahead/Week Ahead. AI-enhanced source cards remain snoozable when the underlying card is a normal assignment, project, exam, topic, admin, application, Todoist task, event, dining, or other deferable source-backed card.
 
 ### Desktop app
 
@@ -251,6 +269,13 @@ Start the frontend:
     npm.cmd run dev
 
 Then open the local Vite URL in the browser.
+
+Useful checks:
+
+    npm.cmd run lint
+    npm.cmd run build
+
+There is no `npm test` script at the moment.
 
 ## Running the Electron desktop app in development
 

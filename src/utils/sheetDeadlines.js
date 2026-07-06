@@ -67,6 +67,17 @@ const APPLICATION_STATUS = {
   declined: { step: 6, label: 'Declined', planningState: 'completed' },
 }
 
+const SOURCE_TYPE_SCORE_WEIGHT = {
+  exam: 12,
+  project: 10,
+  assignment: 8,
+  application: 6,
+  admin: 3,
+}
+
+const APPLICATION_WAITING_STATES = new Set(['waiting'])
+const APPLICATION_COMPLETED_STATES = new Set(['completed'])
+
 function cleanText(value, maxLength = null) {
   const text = String(value ?? '')
     .replace(/\s+/g, ' ')
@@ -269,6 +280,153 @@ function getPriority(row) {
   return cleanText(row?.priority || row?.priorityLabel || row?.priorityValue)
 }
 
+function getPriorityWeight(priority) {
+  const normalized = normalizeKey(priority)
+  const numeric = Number(String(priority ?? '').match(/\d+/)?.[0] ?? NaN)
+
+  if (Number.isFinite(numeric)) {
+    return Math.min(20, Math.max(0, numeric * 4))
+  }
+
+  if (/\b(urgent|critical|highest)\b/.test(normalized)) {
+    return 20
+  }
+
+  if (/\bhigh\b/.test(normalized)) {
+    return 16
+  }
+
+  if (/\bmedium|normal\b/.test(normalized)) {
+    return 8
+  }
+
+  if (/\blow\b/.test(normalized)) {
+    return 2
+  }
+
+  return 0
+}
+
+function getEstimate(row, sourceType) {
+  const candidates = [
+    row?.estimate,
+    row?.estimatedTimeCommitment,
+    row?.estimatedTime,
+    row?.timeCommitment,
+    row?.duration,
+    row?.time,
+    row?.effort,
+    row?.timeLeft,
+    row?.hoursPerWeek,
+  ]
+    .map((value) => cleanText(value, 80))
+    .filter(Boolean)
+
+  if (sourceType === 'project' && row?.hoursPerWeek) {
+    const weeklyHours = cleanText(row.hoursPerWeek, 80)
+
+    if (weeklyHours && !candidates.includes(weeklyHours)) {
+      candidates.push(weeklyHours)
+    }
+  }
+
+  return candidates[0] ?? ''
+}
+
+function getTimeCommitmentWeight(estimate) {
+  const text = normalizeKey(estimate)
+  const rawText = cleanText(estimate).toLowerCase()
+  const number = Number(rawText.match(/\b(\d+(?:\.\d+)?)\b/)?.[1] ?? NaN)
+
+  if (text.includes('very long')) return 12
+  if (text.includes('very quick')) return 0
+  if (text.includes('quick')) return 2
+  if (text.includes('moderate')) return 5
+  if (text.includes('long')) return 8
+
+  if (Number.isFinite(number)) {
+    if (/\b(h|hr|hrs|hour|hours)\b/.test(rawText)) {
+      if (number > 3) return 12
+      if (number >= 1) return 8
+      return 5
+    }
+
+    if (/\b(m|min|mins|minute|minutes)\b/.test(rawText)) {
+      if (number < 15) return 0
+      if (number <= 30) return 2
+      if (number <= 60) return 5
+      if (number <= 180) return 8
+      return 12
+    }
+
+    if (number > 3) return 12
+    if (number >= 1) return 8
+  }
+
+  return 0
+}
+
+function getProgressPercent(sourceType, statusStep, statusMax) {
+  if (sourceType === 'exam') {
+    return [0, 33, 67, 100][statusStep] ?? 0
+  }
+
+  if (sourceType === 'application') {
+    return [0, 17, 33, 50, 67, 83, 100][statusStep] ?? 0
+  }
+
+  if (statusMax <= 0) {
+    return 0
+  }
+
+  return Math.min(100, Math.max(0, Math.round((statusStep / statusMax) * 100)))
+}
+
+function getSortBucket(deadline, daysUntil) {
+  if (deadline.isCompleted) return 8
+  if (deadline.isWaiting) return 7
+  if (daysUntil === null || daysUntil === undefined) return 6
+  if (daysUntil < 0) return 0
+  if (daysUntil === 0) return 1
+  if (daysUntil === 1) return 2
+  if (daysUntil <= 3) return 3
+  if (daysUntil <= 7) return 4
+  return 5
+}
+
+function getDueSoonWeight(daysUntil) {
+  if (daysUntil === null || daysUntil === undefined) return 0
+  if (daysUntil < 0) return 160
+  if (daysUntil === 0) return 140
+  if (daysUntil === 1) return 120
+  if (daysUntil <= 3) return 90
+  if (daysUntil <= 7) return 60
+  return Math.max(0, 30 - Math.min(30, daysUntil))
+}
+
+function getDeadlineSortModel(deadline, dueDate, now) {
+  const daysUntil = dueDate ? getLocalDaysUntil(dueDate, now) : null
+  const overdueDays = daysUntil !== null && daysUntil < 0 ? Math.abs(daysUntil) : 0
+  const scoreBreakdown = {
+    overdue: overdueDays * 20,
+    dueSoon: getDueSoonWeight(daysUntil),
+    priority: getPriorityWeight(deadline.priority),
+    timeCommitment: getTimeCommitmentWeight(deadline.estimate),
+    lowProgress: deadline.isCompleted || deadline.isWaiting
+      ? 0
+      : Math.round((100 - deadline.progressPercent) / 10),
+    sourceType: SOURCE_TYPE_SCORE_WEIGHT[deadline.sourceType] ?? 0,
+  }
+  const score = Object.values(scoreBreakdown).reduce((total, value) => total + value, 0)
+
+  return {
+    sortBucket: getSortBucket(deadline, daysUntil),
+    sortDays: daysUntil ?? 9999,
+    score,
+    scoreBreakdown,
+  }
+}
+
 function buildDetails(row, entries) {
   return entries
     .map(([label, value]) => ({
@@ -282,6 +440,7 @@ function makeDeadline({
   sourceType,
   row,
   index,
+  now,
   title,
   category,
   status,
@@ -296,6 +455,27 @@ function makeDeadline({
 }) {
   const dueDateKey = dueDate ? getDateKey(dueDate) : null
   const sourceTypeLabel = getCompactSourceTypeLabel(sourceType)
+  const progressPercent = getProgressPercent(sourceType, status.step, statusMax)
+  const priority = getPriority(row)
+  const estimate = getEstimate(row, sourceType)
+  const isCompleted =
+    countdown.urgency === 'completed' ||
+    APPLICATION_COMPLETED_STATES.has(applicationPlanningState)
+  const isWaiting =
+    countdown.urgency === 'waiting' ||
+    APPLICATION_WAITING_STATES.has(applicationPlanningState)
+  const sortModel = getDeadlineSortModel(
+    {
+      sourceType,
+      priority,
+      estimate,
+      progressPercent,
+      isCompleted,
+      isWaiting,
+    },
+    dueDate,
+    now,
+  )
 
   return {
     id: makeId(sourceType, row, index),
@@ -311,16 +491,20 @@ function makeDeadline({
     countdownLabel: countdown.countdownLabel,
     urgency: countdown.urgency,
     metadata: cleanText(metadata, 100),
-    priority: getPriority(row),
+    priority,
+    estimate,
     notes: cleanText(row?.notes, 220),
     nextStep: cleanText(row?.nextStep || row?.nextAction, 180),
     sourceSheet: getSourceSheetLabel(sourceType),
     sourceTypeLabel,
     details,
-    isCompleted: countdown.urgency === 'completed',
-    isWaiting: countdown.urgency === 'waiting',
-    sortBucket: countdown.sortBucket + sortBoost,
-    sortDays: dueDate ? Number(getLocalDaysUntil(dueDate, new Date())) : 9999,
+    progressPercent,
+    isCompleted,
+    isWaiting,
+    sortBucket: sortModel.sortBucket + sortBoost,
+    sortDays: sortModel.sortDays,
+    score: sortModel.score,
+    scoreBreakdown: sortModel.scoreBreakdown,
     applicationPlanningState,
   }
 }
@@ -375,6 +559,7 @@ function buildAssignmentDeadline(row, index, now, issues) {
     sourceType: 'assignment',
     row,
     index,
+    now,
     title,
     category: [row.course, row.type || 'Assignment'].filter(Boolean).join(' / '),
     status,
@@ -419,6 +604,7 @@ function buildProjectDeadline(row, index, now, issues) {
     sourceType: 'project',
     row,
     index,
+    now,
     title,
     category: row.category ? `${row.category} / Project` : 'Project',
     status,
@@ -463,6 +649,7 @@ function buildExamDeadline(row, index, now, issues) {
     sourceType: 'exam',
     row,
     index,
+    now,
     title,
     category: [row.course, row.type || 'Exam'].filter(Boolean).join(' / '),
     status,
@@ -507,6 +694,7 @@ function buildAdminDeadline(row, index, now, issues) {
     sourceType: 'admin',
     row,
     index,
+    now,
     title,
     category: row.area ? `${row.area} / Admin` : 'Admin',
     status,
@@ -581,6 +769,7 @@ function buildApplicationDeadline(row, index, now, issues) {
     sourceType: 'application',
     row,
     index,
+    now,
     title,
     category: row.type ? `${row.type} / Application` : 'Application',
     status,
@@ -609,6 +798,10 @@ function buildApplicationDeadline(row, index, now, issues) {
 function sortDeadlines(left, right) {
   if (left.sortBucket !== right.sortBucket) {
     return left.sortBucket - right.sortBucket
+  }
+
+  if ((left.score ?? 0) !== (right.score ?? 0)) {
+    return (right.score ?? 0) - (left.score ?? 0)
   }
 
   if ((left.sortDays ?? 9999) !== (right.sortDays ?? 9999)) {
@@ -657,13 +850,36 @@ function makeDiagnostic({
       statusStep: deadline.statusStep,
       statusMax: deadline.statusMax,
       statusLabel: deadline.statusLabel,
+      progressPercent: deadline.progressPercent,
       dueDate: deadline.dueDate,
       countdownLabel: deadline.countdownLabel,
       urgency: deadline.urgency,
+      priority: deadline.priority || null,
+      estimate: deadline.estimate || null,
+      score: deadline.score ?? 0,
+      scoreBreakdown: deadline.scoreBreakdown ?? {},
       ...(deadline.applicationPlanningState
         ? { applicationPlanningState: deadline.applicationPlanningState }
         : {}),
     })),
+    filtersRemoved: true,
+    rowLayout: 'title-subtitle-pill-full-width-progress',
+    progressRenderMode: 'bar',
+    sorting: {
+      strategy: 'urgency-priority-time-status-source',
+      items: deadlines.map((deadline) => ({
+        id: deadline.id,
+        title: deadline.title,
+        sourceType: deadline.sourceType,
+        dueDate: deadline.dueDate,
+        urgency: deadline.urgency,
+        priority: deadline.priority || null,
+        estimate: deadline.estimate || null,
+        progressPercent: deadline.progressPercent,
+        score: deadline.score ?? 0,
+        scoreBreakdown: deadline.scoreBreakdown ?? {},
+      })),
+    },
     excludedItems,
     statusMappingIssues,
   }

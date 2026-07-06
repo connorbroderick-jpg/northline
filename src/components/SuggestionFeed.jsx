@@ -8,7 +8,9 @@ import {
   buildGoogleSheetsDeadlineModel,
 } from '../utils/sheetDeadlines.js'
 import {
+  canSnoozeCard,
   canStartFocusFromCard,
+  getSnoozeCardDecision,
   getCardSourceUrl,
   getSnoozePresetOptions,
 } from '../utils/cardActions.js'
@@ -6738,6 +6740,7 @@ function CardActionMenu({
 }) {
   const isBrownEventCard = normalizeCardKind(suggestion.cardType) === 'brown_event'
   const sourceUrl = isBrownEventCard ? null : getCardSourceUrl(suggestion)
+  const canShowSnooze = canSnoozeCard(suggestion)
   const snoozeOptions = getSnoozePresetOptions(suggestion)
   const SnoozeIcon = commonIconMap.snooze
   const SourceIcon = commonIconMap.source
@@ -6758,30 +6761,32 @@ function CardActionMenu({
       className="mt-2.5 rounded-[18px] border border-white/8 bg-black/12 px-2.5 py-2"
       data-no-card-toggle
     >
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="inline-flex items-center gap-1.5 px-1 text-[11px] text-[color:var(--text-soft)]">
-          {createElement(SnoozeIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
-          Snooze
-        </span>
-        {snoozeOptions.map((option) => (
-          <button
-            key={option.id}
-            type="button"
-            className="rounded-full border border-white/8 bg-white/5 px-2 py-1 text-[11px] text-[color:var(--text-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
-            onClick={() => {
-              onSnooze(suggestion, option.untilIso)
-              onClose()
-            }}
-            disabled={option.disabled}
-            title={option.disabledReason || option.label}
-          >
-            {option.label}
-          </button>
-        ))}
-      </div>
+      {canShowSnooze ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 px-1 text-[11px] text-[color:var(--text-soft)]">
+            {createElement(SnoozeIcon, { className: 'h-3.5 w-3.5', strokeWidth: 1.8 })}
+            Snooze
+          </span>
+          {snoozeOptions.map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              className="rounded-full border border-white/8 bg-white/5 px-2 py-1 text-[11px] text-[color:var(--text-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+              onClick={() => {
+                onSnooze(suggestion, option.untilIso)
+                onClose()
+              }}
+              disabled={option.disabled}
+              title={option.disabledReason || option.label}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       {sourceUrl ? (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <div className={`${canShowSnooze ? 'mt-2' : ''} flex flex-wrap items-center gap-1.5`}>
           <button
             type="button"
             className="inline-flex items-center gap-1.5 rounded-full border border-white/8 bg-white/5 px-2.5 py-1.5 text-[11px] text-[color:var(--text-muted)] transition duration-200 hover:border-white/18 hover:text-[color:var(--text-primary)]"
@@ -7340,6 +7345,45 @@ function SourceNotificationGroups({
   })
 }
 
+function buildSnoozeDiagnostic(cards, routedEntries = []) {
+  const routeById = new Map(
+    routedEntries.map((entry) => [String(entry.suggestion?.id ?? ''), entry.route]),
+  )
+  const diagnosticCards = (Array.isArray(cards) ? cards : []).map((card) => {
+    const decision = getSnoozeCardDecision(card)
+    const route = routeById.get(String(card?.id ?? ''))
+
+    return {
+      id: String(card?.id ?? ''),
+      title: cleanDisplayTitle(card),
+      type: normalizeCardKind(card?.cardType ?? card?.type) || null,
+      sourceType: String(
+        card?.sourceType ??
+          card?.sourceMetadata?.sourceDetail ??
+          card?.sourceMetadata?.groupName ??
+          card?.sourceMetadata?.sourceType ??
+          '',
+      ) || null,
+      role: String(card?.role ?? card?.sourcePayload?.role ?? route?.role ?? '') || null,
+      isAiEnhanced: Boolean(
+        hasAnyAiEnhancement(card) ||
+          card?.isAiEnhanced ||
+          card?.aiInsight ||
+          card?.aiSuggestedMove ||
+          card?.aiCleanupSuggestion,
+      ),
+      canSnooze: decision.canSnooze,
+      reason: decision.reason,
+    }
+  })
+
+  return {
+    cards: diagnosticCards,
+    disabledCount: diagnosticCards.filter((card) => !card.canSnooze).length,
+    enabledCount: diagnosticCards.filter((card) => card.canSnooze).length,
+  }
+}
+
 export default function SuggestionFeed({
   activeSuggestionsTab,
   actionNotice,
@@ -7502,6 +7546,10 @@ export default function SuggestionFeed({
   const sourceCardCount = sourceRenderModel?.allCards.length ?? 0
   const visibleCardCount = sourceCardCount
   const isFullPanelState = !visibleCardCount
+  const snoozeDiagnostic = useMemo(
+    () => buildSnoozeDiagnostic(sourceRenderModel?.allCards ?? [], sourceRenderModel?.routedEntries ?? []),
+    [sourceRenderModel?.allCards, sourceRenderModel?.routedEntries],
+  )
   const sourceRenderResetKey = sourceRenderModel?.allCards
     .map((card) => `${card.id}:${card.updatedAt ?? ''}`)
     .join('|') || 'empty'
@@ -7531,8 +7579,20 @@ export default function SuggestionFeed({
       return
     }
 
-    window.__NORTHLINE_DEADLINES_DIAGNOSTIC__ = buildDeadlinesDiagnostic(deadlinesModel, isDeadlinesOpen)
+    window.__NORTHLINE_DEADLINES_DIAGNOSTIC__ = buildDeadlinesDiagnostic(
+      deadlinesModel,
+      isDeadlinesOpen,
+      isDeadlinesOpen ? deadlinesModel.visibleItems : null,
+    )
   }, [deadlinesModel, isDeadlinesOpen])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    window.__NORTHLINE_SNOOZE_DIAGNOSTIC__ = snoozeDiagnostic
+  }, [snoozeDiagnostic])
 
   const toggleGroupCollapsed = (groupName) => {
     const groupKey = getGroupKey(groupName)

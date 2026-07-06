@@ -64,33 +64,6 @@ function parseLocalDate(value) {
   return Number.isNaN(parsedDate.getTime()) ? null : parsedDate
 }
 
-function hasExplicitTime(value) {
-  return /t\d{2}:?\d{2}|\d{1,2}:\d{2}/i.test(String(value ?? ''))
-}
-
-function getCardDeadline(card) {
-  const candidates = [
-    card?.sourcePayload?.start,
-    card?.sourcePayload?.eventStart,
-    card?.start,
-    card?.dueDate,
-  ]
-
-  for (const candidate of candidates) {
-    const parsedDate = parseLocalDate(candidate)
-
-    if (parsedDate) {
-      if (!hasExplicitTime(candidate) && candidate === card?.dueDate) {
-        parsedDate.setHours(23, 59, 59, 999)
-      }
-
-      return parsedDate
-    }
-  }
-
-  return null
-}
-
 function createEmptyState() {
   return {
     version: CARD_ACTION_STATE_VERSION,
@@ -413,29 +386,83 @@ function getNextWeek(now) {
 }
 
 export function getSnoozePresetOptions(card, now = new Date()) {
-  const deadline = getCardDeadline(card)
-
   return [
     { id: 'later-today', label: 'Later today', until: getLaterToday(now) },
     { id: 'tomorrow-morning', label: 'Tomorrow morning', until: getTomorrowMorning(now) },
     { id: 'this-weekend', label: 'This weekend', until: getThisWeekend(now) },
     { id: 'next-week', label: 'Next week', until: getNextWeek(now) },
   ].map((option) => {
-    const deadlineSafeUntil =
-      option.id === 'later-today' && deadline && option.until.getTime() > deadline.getTime()
-        ? new Date(deadline.getTime() - 15 * 60 * 1000)
-        : option.until
-    const isPast = deadlineSafeUntil.getTime() <= now.getTime()
-    const missesDeadline = deadline && deadlineSafeUntil.getTime() > deadline.getTime()
+    const isPast = option.until.getTime() <= now.getTime()
 
     return {
       ...option,
-      until: deadlineSafeUntil,
-      untilIso: deadlineSafeUntil.toISOString(),
-      disabled: isPast || missesDeadline,
-      disabledReason: missesDeadline ? 'After deadline' : isPast ? 'Already passed' : '',
+      untilIso: option.until.toISOString(),
+      disabled: isPast,
+      disabledReason: isPast ? 'Already passed' : '',
     }
   })
+}
+
+function normalizeCardRole(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+
+export function getSnoozeCardDecision(card) {
+  const cardType = normalizeCardRole(card?.cardType ?? card?.type)
+  const sourceType = normalizeCardRole(
+    card?.sourceType ??
+      card?.sourceMetadata?.sourceType ??
+      card?.sourceMetadata?.groupName ??
+      card?.sourcePayload?.sourceType,
+  )
+  const role = normalizeCardRole(card?.role ?? card?.sourcePayload?.role ?? card?.sourcePayload?.scheduleKind)
+  const title = String(card?.title ?? '').toLowerCase()
+  const category = String(card?.category ?? '').toLowerCase()
+  const source = String(card?.source ?? '').toLowerCase()
+  const structuralKinds = new Set([
+    'today_schedule',
+    'daily_schedule',
+    'lookahead',
+    'lookahead_schedule',
+    'week_ahead',
+    'week_ahead_schedule',
+  ])
+
+  if (
+    structuralKinds.has(cardType) ||
+    role === 'today' ||
+    role === 'lookahead' ||
+    sourceType === 'today_s_schedule' ||
+    sourceType === 'today_schedule' ||
+    sourceType === 'look_ahead' ||
+    sourceType === 'week_ahead' ||
+    /\b(today|daily)\s+schedule\b/.test(title) ||
+    /\b(look\s+ahead|week\s+ahead)\b/.test(title)
+  ) {
+    return {
+      canSnooze: false,
+      reason: 'Structural schedule cards stay pinned to the dashboard.',
+    }
+  }
+
+  if (category === 'data' || cardType === 'data_issue' || source.includes('integration')) {
+    return {
+      canSnooze: false,
+      reason: 'Integration/status cards are dashboard structure, not deferable work.',
+    }
+  }
+
+  return {
+    canSnooze: true,
+    reason: 'Normal source-backed or actionable cards can be deferred.',
+  }
+}
+
+export function canSnoozeCard(card) {
+  return getSnoozeCardDecision(card).canSnooze
 }
 
 function extractUrl(value) {

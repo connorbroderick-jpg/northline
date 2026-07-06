@@ -191,6 +191,44 @@ Current tab behavior:
 - the Data Sources panel shows live, Not connected, Error, Unavailable, or explicit AI fallback status
 - the settings/status badge uses configured or required health only: green when expected sources are healthy, red for configured/required errors or unexpected disconnects, and neutral when no external integration is configured
 
+## Deadlines Tracker
+
+The Deadlines view is a read-only Google Sheets tracker built from Assignments,
+Projects, Exams, Admin, and Applications. It intentionally excludes Topics,
+Todoist tasks, Google Calendar events, Brown Events, and Brown Dining so it stays
+focused on sheet-owned deadlines.
+
+Compact rows show title, source type, timing pill, and a thin full-width progress
+bar. Expanded rows can show status text, progress fraction, priority, estimate,
+deadline/date metadata, notes, next step, and source tab.
+
+Progress percent mappings:
+
+- Assignments, Projects, Admin: Not Started 0%, Early Stages 25%, In Progress 50%, Reviewing 75%, Completed 100%
+- Exams: Not Started 0%, Studying 33%, Ready 67%, Completed 100%
+- Applications: Considering 17%, In Progress 33%, Submitted/Reviewing 50%, Interviewing 67%, Offered 83%, Accepted/Withdrawn/Declined 100%
+
+Sorting is deterministic. It buckets active items by overdue, today, tomorrow,
+2-3 days, 4-7 days, later dated, no-date, waiting, then completed/closed. Within
+each bucket it scores overdue pressure, due-soon weight, priority, time
+commitment, low progress, and source type. Submitted/Reviewing applications are
+waiting items and should not be treated as overdue.
+
+Diagnostic: `window.__NORTHLINE_DEADLINES_DIAGNOSTIC__`.
+
+## Snooze Rules
+
+Snooze availability is centralized in `canSnoozeCard(card)` in
+`src/utils/cardActions.js`.
+
+Snooze is disabled for structural dashboard cards: Today/Daily Schedule and Look
+Ahead/Week Ahead. Normal actionable/source-backed cards can be snoozed, including
+assignments, projects, exams, topics, admin items, applications, Todoist tasks,
+and normal dining/event suggestion cards. AI-enhanced cards remain snoozable when
+the underlying card is a normal source-backed card.
+
+Diagnostic: `window.__NORTHLINE_SNOOZE_DIAGNOSTIC__`.
+
 ## Ask Northline Prompt Flow
 
 `POST /api/ai/suggestions` handles one-off prompt responses for the dashboard
