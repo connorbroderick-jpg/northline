@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import BackgroundAttribution from './components/BackgroundAttribution.jsx'
 import DataSourcesPanel from './components/DataSourcesPanel.jsx'
+import DesktopWindowControls from './components/DesktopWindowControls.jsx'
 import FocusWidget from './components/FocusWidget.jsx'
 import GreetingPanel from './components/GreetingPanel.jsx'
 import PromptComposer from './components/PromptComposer.jsx'
@@ -14489,9 +14490,9 @@ function App() {
       <div className="relative z-10 h-full px-6 py-6 sm:px-8 sm:py-8 lg:px-10 lg:py-10">
         <div className="mx-auto grid h-full max-w-[1760px] gap-6 xl:grid-cols-[minmax(0,1.62fr)_minmax(26.25rem,33.5vw)]">
           <section className="flex min-h-0 flex-col overflow-hidden px-1 py-1">
-            <div className="flex items-center justify-between gap-3">
+            <div className="desktop-drag-region flex items-center justify-between gap-3">
               <NorthlineWordmark />
-              <div className="flex items-center gap-2">
+              <div className="desktop-no-drag flex items-center gap-2">
                 <button
                   type="button"
                   className="relative inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/7 text-[color:var(--icon-primary)] backdrop-blur-xl transition duration-200 hover:-translate-y-0.5 hover:bg-white/10"
@@ -14505,6 +14506,7 @@ function App() {
                   />
                 </button>
                 <ThemeToggle onToggle={toggleTheme} theme={theme} />
+                <DesktopWindowControls />
               </div>
             </div>
 

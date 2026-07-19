@@ -47,6 +47,9 @@ contextBridge.exposeInMainWorld('northlineDesktop', Object.freeze({
     ipcRenderer.invoke('desktop:set-startup-enabled', Boolean(enabled)),
   getBackendStatus: () => ipcRenderer.invoke('desktop:get-backend-status'),
   getBackendDiagnostic: () => ipcRenderer.invoke('desktop:get-backend-diagnostic'),
+  minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
+  toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggle-maximize'),
+  closeWindow: () => ipcRenderer.invoke('window:close'),
   showNotification: (notification) =>
     ipcRenderer.invoke('notify:show', normalizeNotification(notification)),
   notifyFocusComplete: (payload) =>

@@ -11,7 +11,7 @@ const BACKEND_PORT = 3001
 const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`
 const HEALTH_URL = `${BACKEND_URL}/api/health`
 const VITE_DEV_URL = process.env.ELECTRON_VITE_URL || 'http://127.0.0.1:5173'
-const APP_USER_MODEL_ID = 'com.northline.app'
+const APP_USER_MODEL_ID = 'com.connorbroderick.northline'
 const PACKAGED_ICON_FILE = 'icon.ico'
 
 app.setName(APP_NAME)
@@ -726,11 +726,12 @@ async function createWindow() {
 
   mainWindow = new BrowserWindow({
     width: 1440,
-    height: 960,
-    minWidth: 960,
-    minHeight: 680,
+    height: 900,
+    minWidth: 1100,
+    minHeight: 700,
     title: APP_NAME,
     backgroundColor: '#101826',
+    frame: false,
     icon: windowIcon || undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -749,6 +750,8 @@ async function createWindow() {
     mainWindow.setMenuBarVisibility(false)
   }
 
+  mainWindow.maximize()
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     openExternalUrl(url)
     return { action: 'deny' }
@@ -761,6 +764,13 @@ async function createWindow() {
 
     event.preventDefault()
     openExternalUrl(url)
+  })
+
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'F11') {
+      event.preventDefault()
+      mainWindow.setFullScreen(!mainWindow.isFullScreen())
+    }
   })
 
   mainWindow.on('close', (event) => {
@@ -814,6 +824,30 @@ function registerIpc() {
 
   ipcMain.handle('notify:focus-complete', (_event, payload) =>
     showFocusCompleteNotification(payload))
+
+  ipcMain.handle('window:minimize', (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.minimize()
+  })
+
+  ipcMain.handle('window:toggle-maximize', (event) => {
+    const window = BrowserWindow.fromWebContents(event.sender)
+
+    if (!window) {
+      return false
+    }
+
+    if (window.isMaximized()) {
+      window.unmaximize()
+      return false
+    }
+
+    window.maximize()
+    return true
+  })
+
+  ipcMain.handle('window:close', (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.close()
+  })
 }
 
 function cleanupBackend() {

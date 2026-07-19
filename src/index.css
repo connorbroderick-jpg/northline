@@ -84,6 +84,17 @@ input {
   overflow: hidden;
 }
 
+.desktop-drag-region {
+  -webkit-app-region: drag;
+}
+
+.desktop-no-drag,
+.desktop-no-drag *,
+.desktop-window-controls,
+.desktop-window-control {
+  -webkit-app-region: no-drag;
+}
+
 .signal-shell {
   position: relative;
   isolation: isolate;
