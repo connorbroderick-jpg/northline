@@ -2689,12 +2689,12 @@ function getWhoopTemplate(suggestion, base) {
   return {
     ...base,
     visibleTags: [enoughTimeForWorkout ? 'Workout' : 'Recovery', 'Health'],
-    title: enoughTimeForWorkout ? 'Time to get a workout in today' : 'No workout logged today',
+    title: enoughTimeForWorkout ? 'Workout optional today' : 'No workout logged today',
     subtitle: aiPlanningLabel || contextLine || 'No workout logged today',
     status: 'No workout logged today.',
     lastStep: contextLine || 'WHOOP snapshot updated.',
     nextStep: aiPlanningLabel || (enoughTimeForWorkout
-      ? 'Choose a normal workout, climb, lift, walk, or mobility block based on time available.'
+      ? 'Fit training only after stronger deadline work and calendar commitments are protected.'
       : 'Too late for a normal workout. Mobility, stretching, or a short walk only if useful.'),
     whyShown: "Health context may affect today's schedule.",
     section: 'Context',
@@ -7455,11 +7455,11 @@ export default function SuggestionFeed({
   const undoDisabled = !canUndo
   const aiRefreshDisabled = !canRefreshAi || typeof onAiRefresh !== 'function'
   const refreshLabel = isRefreshing
-    ? 'Refreshing source suggestions'
-    : 'Refresh source suggestions'
+    ? 'Refreshing sources'
+    : 'Refresh sources'
   const aiRefreshLabel = isAiRefreshing
-    ? 'Refreshing AI insights'
-    : 'Refresh AI insights'
+    ? 'Refreshing AI'
+    : 'Refresh AI'
   const aiRefreshTitle = [
     aiRefreshLabel,
     aiRefreshTimestamp ? `Last AI refresh: ${aiRefreshTimestamp}` : '',

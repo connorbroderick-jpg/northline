@@ -530,6 +530,7 @@ function getAssignmentPracticalDueTiming(item, now = new Date()) {
     hoursUntilDue: hasDueTime && Number.isFinite(minutesUntilDue) ? getRoundedHoursFromMinutes(minutesUntilDue) : null,
     lookAheadDayBucket,
     lookAheadDayOffset,
+    actualDueDateOffset,
   }
 }
 
@@ -620,6 +621,19 @@ function getPriorityValue(item) {
     return 2
   }
   return 1
+}
+
+function normalizeTodoistPriority(rawPriority) {
+  const raw = Number(rawPriority)
+  const safeRaw = Number.isFinite(raw) ? Math.min(4, Math.max(1, Math.round(raw))) : 1
+  const rank = 5 - safeRaw
+
+  return {
+    rawPriority: safeRaw,
+    normalizedPriority: `P${rank}`,
+    rank,
+    isHighPriority: rank === 1,
+  }
 }
 
 function normalizeAssignments(tabs = {}, now = new Date()) {
@@ -809,6 +823,7 @@ function normalizeTodoistTasks(todoistSnapshot = {}, now = new Date()) {
       const isWaiting = isWaitingTodoistTask(task)
       const isDueToday = daysUntilDue === 0
       const isOverdue = daysUntilDue !== null && daysUntilDue < 0
+      const priorityModel = normalizeTodoistPriority(task.priority)
 
       if (!title) {
         return null
@@ -826,7 +841,10 @@ function normalizeTodoistTasks(todoistSnapshot = {}, now = new Date()) {
         todoistDurationLabel: durationLabel,
         estimatedMinutes: getTodoistDurationMinutes(durationLabel),
         projectName: cleanText(task.projectName, 80) || null,
-        priority: Number(task.priority ?? 1) || 1,
+        priority: priorityModel.rank,
+        rawPriority: priorityModel.rawPriority,
+        normalizedPriority: priorityModel.normalizedPriority,
+        normalizedPriorityRank: priorityModel.rank,
         status: cleanText(task.status ?? 'open', 60) || 'open',
         source: 'Todoist',
       }
@@ -1416,7 +1434,7 @@ function getRankReason({ item, sourceType, urgencyTier, scheduledMinutes }) {
   } else if (daysUntilDue !== null && daysUntilDue <= 3) {
     parts.push(`Due in ${daysUntilDue} day${daysUntilDue === 1 ? '' : 's'}.`)
   } else if (sourceType === 'todoist') {
-    parts.push(`Todoist P${item.priority}; ${urgencyTier === 1 ? 'must schedule if feasible' : 'schedule only after stronger source-backed work'}.`)
+    parts.push(`Todoist ${item.normalizedPriority ?? `P${item.priority}`}; ${urgencyTier === 1 ? 'must schedule if feasible' : 'schedule only after stronger source-backed work'}.`)
   } else {
     parts.push(urgencyTier >= 4 ? 'Can wait unless extra time remains.' : 'Useful after urgent work has coverage.')
   }
@@ -1467,8 +1485,10 @@ function buildRankedSchedulingItems({ events, assignments, projects, adminDeadli
         overdueDays,
         estimateMinutes: Number.isFinite(Number(item.estimatedMinutes)) ? Math.round(Number(item.estimatedMinutes)) : null,
         todoistDurationLabel: item.todoistDurationLabel ?? null,
-        urgentTodoist: sourceType === 'todoist' && Number(item.priority) <= 1,
-        priority: getPriorityLabel(sourceType === 'todoist' ? `P${item.priority}` : item.priority),
+        urgentTodoist: sourceType === 'todoist' && Number(item.normalizedPriorityRank ?? item.priority) === 1,
+        priority: getPriorityLabel(sourceType === 'todoist' ? (item.normalizedPriority ?? `P${item.priority}`) : item.priority),
+        rawPriority: sourceType === 'todoist' ? item.rawPriority ?? null : null,
+        normalizedPriority: sourceType === 'todoist' ? item.normalizedPriority ?? `P${item.priority}` : null,
         scheduledMinutes,
         reason: getRankReason({ item, sourceType, urgencyTier, scheduledMinutes }),
         nextStep: item.nextStep ?? null,
@@ -1530,7 +1550,7 @@ function buildLookAhead({ now, events, assignments, exams, projects, adminDeadli
       date: dateKey,
       label: new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(date),
       calendarEvents: events.filter((event) => eventOccursOnLocalDay(event, date)).slice(0, 5),
-      assignments: assignments.filter((item) => item.lookAheadDayOffset === index),
+      assignments: assignments.filter((item) => (item.actualDueDateOffset ?? item.lookAheadDayOffset) === index),
       exams: exams.filter((item) => item.daysUntilExam === index),
       adminDeadlines: adminDeadlines.filter((item) => item.daysUntilDeadline === index),
       applicationFollowUps: applications.filter((item) => isApplicationSchedulable(item) && item.daysUntilDeadline === index),
@@ -1646,6 +1666,41 @@ function normalizeOpenBlockForContext(block) {
   }
 }
 
+function isLateShiftEvent(event) {
+  const title = cleanText(event?.title, 100).toLowerCase()
+  const end = parseDate(event?.end)
+
+  return Boolean(end && end.getHours() >= 20 && /\b(shift|work|job|best buy)\b/.test(title))
+}
+
+function getNamedBlockUse(block, rankedItems = [], todayEvents = []) {
+  const start = parseDate(block.start)
+  const lateShiftBeforeBlock = todayEvents.some((event) => {
+    const eventEnd = parseDate(event.end)
+    return isLateShiftEvent(event) && start && eventEnd && eventEnd <= start
+  })
+
+  if (lateShiftBeforeBlock) {
+    return 'Open recovery / wind down'
+  }
+
+  const topItem = rankedItems.find((item) =>
+    item.sourceType !== 'calendar' &&
+    item.urgencyTier <= 2 &&
+    !item.applicationPlanningState?.includes?.('waiting'),
+  )
+
+  if (topItem?.title) {
+    if (topItem.sourceType === 'todoist' && topItem.normalizedPriority !== 'P1') {
+      return block.recommendedUse || 'Focused progress'
+    }
+
+    return `Next focus: ${topItem.title}`
+  }
+
+  return block.recommendedUse || 'Focused progress'
+}
+
 export function buildScheduleContext({
   calendarSnapshot = {},
   sheetsTabs = {},
@@ -1709,7 +1764,12 @@ export function buildScheduleContext({
     exams,
     todoistTasks,
   })
-  const openBlocks = (engine.todaySchedule?.candidateWorkBlocks ?? []).map(normalizeOpenBlockForContext)
+  const openBlocks = (engine.todaySchedule?.candidateWorkBlocks ?? [])
+    .map(normalizeOpenBlockForContext)
+    .map((block) => ({
+      ...block,
+      recommendedUse: getNamedBlockUse(block, rankedSchedulingItems, todayEvents),
+    }))
   const baseLookaheadOffsets = Array.from({ length: 7 }, (_, offset) => offset + 1)
   const lookaheadOffsetSet = new Set(baseLookaheadOffsets)
   const baseLookaheadDateKeys = new Set(baseLookaheadOffsets.map((daysUntil) => getDateKey(addDays(today, daysUntil))))
@@ -1745,7 +1805,7 @@ export function buildScheduleContext({
       label: getRelativeDayLabel(date, now),
       calendarEvents,
       assignmentsDue: assignments
-        .filter((item) => item.lookAheadDayOffset === daysUntil)
+        .filter((item) => (item.actualDueDateOffset ?? item.lookAheadDayOffset) === daysUntil)
         .map((item) => ({ ...item, timing: item.dueLabel || itemTimingLabel(item.daysUntilDue) })),
       exams: examsForDay,
       adminDeadlines: adminDeadlines.filter((item) => item.daysUntilDeadline === daysUntil),

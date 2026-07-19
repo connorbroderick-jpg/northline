@@ -929,6 +929,65 @@ function createExcludedReasonSamples(cards, includedIds) {
     }))
 }
 
+function getAiSelectionScore(card) {
+  const type = getCardType(card)
+  const sourceType = String(card?.sourceMetadata?.sourceType ?? '').toLowerCase()
+  const title = String(card?.title ?? '').toLowerCase()
+  const summary = String(card?.summary ?? '').toLowerCase()
+  const dueDate = card?.dueDate ? new Date(card.dueDate) : null
+  const daysUntil = dueDate && !Number.isNaN(dueDate.getTime())
+    ? getDaysUntilDate(card.dueDate, new Date())
+    : null
+  const normalizedTodoistPriority = String(card?.sourcePayload?.normalizedPriority ?? '').toUpperCase()
+  const score = {
+    today_schedule: 1000,
+    assignment: 760,
+    project: 700,
+    admin: 670,
+    application: 650,
+    lookahead_schedule: 540,
+    task: normalizedTodoistPriority === 'P1' ? 470 : normalizedTodoistPriority === 'P2' ? 420 : 300,
+    brown_event: 260,
+    health: 120,
+    weather: 100,
+    dining: 90,
+    focus_block: 80,
+  }[type] ?? 200
+  const deadlineBoost = daysUntil !== null && daysUntil <= 0 ? 180 : daysUntil !== null && daysUntil <= 3 ? 90 : 0
+  const workloadBoost = /\b([4-9]|1\d)\s*(?:h|hr|hour)|high estimated workload|6 hr|long\b/i.test(`${summary} ${card?.estimatedTime ?? ''}`)
+    ? 55
+    : 0
+  const completedPenalty = isCompletedCard(card) ? -900 : 0
+  const genericFocusPenalty = type === 'focus_block' && /\bchoose one focused task|open work block\b/.test(title) ? -500 : 0
+  const sourcePenalty = ['weather', 'whoop', 'brown_dining'].includes(sourceType) ? -80 : 0
+
+  return score + deadlineBoost + workloadBoost + completedPenalty + genericFocusPenalty + sourcePenalty
+}
+
+function isLowPriorityLongTodoistCard(card) {
+  if (getCardType(card) !== 'task' || String(card?.source ?? '').toLowerCase() !== 'todoist') {
+    return false
+  }
+
+  const normalizedPriority = String(card?.sourcePayload?.normalizedPriority ?? '').toUpperCase()
+  const durationLabel = String(card?.sourcePayload?.todoistDurationLabel ?? '').toLowerCase()
+
+  return ['P3', 'P4'].includes(normalizedPriority) && ['long', 'very long'].includes(durationLabel)
+}
+
+function sortCardsForAiSelection(entries) {
+  return [...entries].sort((left, right) => {
+    const leftScore = getAiSelectionScore(left.card)
+    const rightScore = getAiSelectionScore(right.card)
+
+    if (rightScore !== leftScore) {
+      return rightScore - leftScore
+    }
+
+    return String(left.card?.title ?? '').localeCompare(String(right.card?.title ?? ''))
+  })
+}
+
 export function buildAIInsightInput({
   cards,
   now = new Date(),
@@ -936,18 +995,27 @@ export function buildAIInsightInput({
   weather = null,
   cardHistorySummaries = [],
   userPreferences = '',
+  userMemoryContext = '',
 } = {}) {
   const safeCards = (Array.isArray(cards) ? cards : []).filter((card) => !isAiGeneratedOrEnrichedCard(card))
   const sectionedCards = safeCards.map((card) => ({
     card,
     section: getCardSection(card),
   }))
-  const activeCards = sectionedCards
-    .filter((entry) => entry.section === 'Active' && !isWaitingLikeCard(entry.card))
+  const activeCards = sortCardsForAiSelection(
+    sectionedCards
+      .filter((entry) => entry.section === 'Active' && !isWaitingLikeCard(entry.card))
+      .filter((entry) => !isLowPriorityLongTodoistCard(entry.card))
+      .filter((entry) => !isCompletedCard(entry.card)),
+  )
     .map((entry) => summarizeCard(entry.card, entry.section))
     .slice(0, 8)
-  const needsReviewCards = sectionedCards
-    .filter((entry) => entry.section === 'Needs Review' && !isWaitingLikeCard(entry.card))
+  const needsReviewCards = sortCardsForAiSelection(
+    sectionedCards
+      .filter((entry) => entry.section === 'Needs Review' && !isWaitingLikeCard(entry.card))
+      .filter((entry) => !isLowPriorityLongTodoistCard(entry.card))
+      .filter((entry) => !isCompletedCard(entry.card)),
+  )
     .map((entry) => summarizeCard(entry.card, entry.section))
     .slice(0, 7)
   const usedCardIds = new Set([...activeCards, ...needsReviewCards].map((card) => card.id))
@@ -1076,6 +1144,7 @@ export function buildAIInsightInput({
     passedButIncompleteExams,
     cardHistory,
     userPreferences: compactText(userPreferences, 700),
+    userMemoryContext: compactText(userMemoryContext, 900),
     inlineInsightPolicy: {
       normalTargetCount: '2-4',
       maxInlineInsights,
@@ -1092,8 +1161,11 @@ export function buildAIInsightInput({
       ],
       selectionPriority: [
         'Today Schedule daily plan if present and useful',
+        'active assignment/project/admin/application with a near deadline and meaningful time commitment',
+        'clustered admin deadline groups',
         'Look Ahead future day rows if upcoming events, deadlines, Brown events, or shifts change planning',
-        'one highest-value overdue project/assignment/topic/exam',
+        'short overdue high-priority Todoist tasks',
+        'highly relevant Brown Events only when named, actionable, and schedule-compatible',
         'optional second project/topic only if it directly supports Today Schedule',
         'Waiting only if there is a specific concrete action for the actual waiting item or multiple stale waiting items require cleanup',
         'one pattern/cleanup standalone card only if no deterministic card owns it',
@@ -1112,11 +1184,15 @@ export function buildAIInsightInput({
         'Use estimateMinutes and scheduledMinutes. <=120 min urgent work should usually be completed in one day if feasible; larger work gets 60-120 min blocks.',
         'Long work may use multiple blocks with a different 30-60 min task between blocks; avoid excessive context switching.',
         'Todoist P1 is must-schedule when feasible; P2 comes after source-backed overdue/due-today work; P3/P4 are optional filler only.',
+        'Todoist raw priority is reversed: raw 4 means P1 highest, raw 3 means P2, raw 2 means P3, raw 1 means P4 lowest.',
         'Use Todoist duration labels for sizing: Very Quick 10-15, Quick 15-30, Moderate 30-60, Long 60-180, Very Long 180+.',
         'Do not schedule an ambiguous exam as a work block. Timed in-person exams appear only as locked calendar events; schedule review/prep only when backed by topics/study tasks.',
         'All-day events are contextual constraints, not locked timed blocks and not free-day signals. Vacation/travel/family/conference days should keep work light: quick tasks, topic review, light admin, short reading, or rest.',
         'Do not schedule waiting applications as active work. Submitted/reviewing applications are context only; interviewing is interview prep; offered is decision work.',
         'Optional buffer appears only after urgent/due work has meaningful coverage.',
+        'Do not write "optional Brown event" unless an actual Brown Events item is named and fits the free block.',
+        'If the plan already has Today Schedule rows, make Focus Block specific or omit generic focus language.',
+        'On long shift days, high WHOOP readiness supports focused pre-shift work; workouts are optional when they crowd the main plan.',
         'Daily brief must explain why the final schedule gives time to the highest-ranked work and what waits.',
       ],
     },
@@ -2126,7 +2202,7 @@ function getOpenMajorBlockRepairItems({ segmentStart, segmentEnd, blockEndLabel,
 
   if (segmentEnd - cursor >= 30) {
     const title = repairItems.length
-      ? 'Open recovery / optional Brown event after named work'
+      ? 'Open recovery / wind down'
       : getOpenBufferTitleForBlock(card, [...plannedItems, ...repairItems])
     repairItems.push({
       start: formatMinutesAsClockLabel(cursor),
@@ -2670,7 +2746,7 @@ function splitLargeVagueDailyPlanBlocks(items = [], card = {}, diagnostic = crea
         end: item.end,
         title: /\bpython|numpy/i.test(stableStringify(getScheduleContextForCard(card)))
           ? 'Open recovery / optional Python after due work'
-          : 'Open recovery / optional Brown event after due work',
+          : 'Open recovery / wind down',
         kind: 'optional',
         reason: 'Remaining large block is explicitly optional after named work.',
         startMinutes: cursor,
@@ -2740,7 +2816,7 @@ function ensurePriorityWorkItemsPlanned(items = [], card = {}, targetCards = [])
         startMinutes: workEnd,
         endMinutes: optionalItem.endMinutes,
         title: optionalItem.endMinutes - workEnd >= 90
-          ? 'Open recovery / optional Brown event after named work'
+          ? 'Open recovery / wind down'
           : optionalItem.title,
         kind: 'optional',
         sourceCardIds: [],

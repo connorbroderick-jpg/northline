@@ -309,6 +309,124 @@ function AiPreferencesSection({ profile, onPreferenceChange }) {
   )
 }
 
+function AiContextMemorySection({
+  memory,
+  onEntryAdd,
+  onEntryDelete,
+  onEntryUpdate,
+  onManualContextChange,
+  onPreferenceChange,
+}) {
+  if (!memory || typeof onManualContextChange !== 'function') {
+    return null
+  }
+
+  const entries = Array.isArray(memory.entries) ? memory.entries : []
+
+  return (
+    <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <div>
+        <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+          AI Context &amp; Memory
+        </h3>
+        <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
+          Soft planning context stored locally.
+        </p>
+      </div>
+
+      <label className="mt-4 block text-sm text-[color:var(--text-muted)]">
+        <span className="mb-2 block text-xs uppercase tracking-[0.18em] text-[color:var(--text-soft)]">
+          Manual context
+        </span>
+        <textarea
+          className="min-h-28 w-full resize-y rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-sm leading-6 text-[color:var(--text-primary)] outline-none transition duration-200 placeholder:text-[color:var(--text-soft)] focus:border-white/22"
+          value={memory.manualContext ?? ''}
+          onChange={(event) => onManualContextChange(event.target.value)}
+          placeholder="Recovering from backpacking trip; keep plans light through Jul 17."
+        />
+      </label>
+
+      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)]">
+        <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)]">
+          <input
+            type="checkbox"
+            className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
+            checked={memory.allowAiQuestions !== false}
+            onChange={(event) => onPreferenceChange?.({ allowAiQuestions: event.target.checked })}
+          />
+          <span>Allow AI questions</span>
+        </label>
+        <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)]">
+          <input
+            type="checkbox"
+            className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
+            checked={memory.allowAiSuggestedMemory !== false}
+            onChange={(event) => onPreferenceChange?.({ allowAiSuggestedMemory: event.target.checked })}
+          />
+          <span>Allow AI-suggested memory</span>
+        </label>
+      </div>
+
+      <div className="mt-4 flex items-center justify-between gap-3">
+        <h4 className="text-sm font-semibold text-[color:var(--text-primary)]">
+          Short-lived memory
+        </h4>
+        <button
+          type="button"
+          className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+          onClick={() => onEntryAdd?.()}
+        >
+          Add memory
+        </button>
+      </div>
+
+      <div className="mt-3 grid gap-2">
+        {entries.length ? entries.map((entry) => (
+          <article key={entry.id} className="rounded-2xl border border-white/10 bg-white/6 p-3">
+            <input
+              className="w-full rounded-xl border border-white/10 bg-black/10 px-3 py-2 text-sm text-[color:var(--text-primary)] outline-none focus:border-white/22"
+              value={entry.text}
+              onChange={(event) => onEntryUpdate?.(entry.id, { text: event.target.value })}
+            />
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <input
+                type="date"
+                className="rounded-xl border border-white/10 bg-black/10 px-3 py-2 text-xs text-[color:var(--text-muted)] outline-none focus:border-white/22"
+                value={entry.expiresAt ?? ''}
+                onChange={(event) => onEntryUpdate?.(entry.id, { expiresAt: event.target.value })}
+                aria-label="Memory expiration date"
+              />
+              <label className="flex items-center gap-2 text-xs text-[color:var(--text-muted)]">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 accent-[color:var(--icon-primary)]"
+                  checked={entry.enabled !== false}
+                  onChange={(event) => onEntryUpdate?.(entry.id, { enabled: event.target.checked })}
+                />
+                Enabled
+              </label>
+              <span className="text-xs text-[color:var(--text-soft)]">
+                {entry.source === 'ai_suggested' ? 'AI suggested' : 'Manual'}
+              </span>
+              <button
+                type="button"
+                className="ml-auto rounded-full border border-white/10 px-3 py-1.5 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+                onClick={() => onEntryDelete?.(entry.id)}
+              >
+                Delete
+              </button>
+            </div>
+          </article>
+        )) : (
+          <p className="rounded-2xl border border-white/10 bg-white/5 px-3 py-3 text-sm text-[color:var(--text-soft)]">
+            No short-lived memory entries yet.
+          </p>
+        )}
+      </div>
+    </section>
+  )
+}
+
 function AutomationSettingsSection({
   autoDailyBriefingState,
   devShowAiRefreshHealth,
@@ -343,7 +461,7 @@ function AutomationSettingsSection({
           />
           <span>
             <span className="block text-[color:var(--text-primary)]">
-              Auto-refresh sources hourly
+              Auto-refresh sources every 10 minutes
             </span>
             {sourceLastCompleted || sourceStatus ? (
               <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
@@ -797,6 +915,7 @@ function BackgroundSettingsSection({
 }
 
 export default function DataSourcesPanel({
+  aiContextMemory,
   aiPreferenceProfile,
   autoDailyBriefingState,
   background,
@@ -806,6 +925,11 @@ export default function DataSourcesPanel({
   isOpen,
   onClose,
   onAiPreferenceChange,
+  onAiContextMemoryAdd,
+  onAiContextMemoryDelete,
+  onAiContextMemoryManualChange,
+  onAiContextMemoryPreferenceChange,
+  onAiContextMemoryUpdate,
   onAutoDailyBriefingChange,
   onDevShowAiRefreshHealthChange,
   onPinCurrentWallpaper,
@@ -900,6 +1024,15 @@ export default function DataSourcesPanel({
             <AiPreferencesSection
               onPreferenceChange={onAiPreferenceChange}
               profile={aiPreferenceProfile}
+            />
+
+            <AiContextMemorySection
+              memory={aiContextMemory}
+              onEntryAdd={onAiContextMemoryAdd}
+              onEntryDelete={onAiContextMemoryDelete}
+              onEntryUpdate={onAiContextMemoryUpdate}
+              onManualContextChange={onAiContextMemoryManualChange}
+              onPreferenceChange={onAiContextMemoryPreferenceChange}
             />
 
             {panelSources.map((source) => (

@@ -371,6 +371,19 @@ function formatPriorityLabel(value) {
   return ''
 }
 
+function normalizeTodoistPriority(rawPriority) {
+  const raw = Number(rawPriority)
+  const safeRaw = Number.isFinite(raw) ? Math.min(4, Math.max(1, Math.round(raw))) : 1
+  const rank = 5 - safeRaw
+
+  return {
+    rawPriority: safeRaw,
+    normalizedPriority: `P${rank}`,
+    rank,
+    isHighPriority: rank === 1,
+  }
+}
+
 function formatDueFragment(days, absoluteDate = null) {
   if (days === null || days === undefined) {
     return absoluteDate ? `Due ${formatDate(absoluteDate)}` : ''
@@ -589,10 +602,18 @@ function formatReviewPhrase(days) {
   return `due for review in ${days} day${days === 1 ? '' : 's'}`
 }
 
-function getExamTopicNames(exams = []) {
+function getUpcomingExamTopicNames(exams = [], now = new Date()) {
   const names = new Set()
 
   for (const exam of Array.isArray(exams) ? exams : []) {
+    const examDate = parseSheetDateOnly(exam.date || exam.dueDate)
+    const daysUntilExam = examDate ? getDaysUntil(examDate, now) : null
+    const status = normalizeLookupKey(exam.status)
+
+    if (status.includes('complete') || status.includes('done') || daysUntilExam === null || daysUntilExam < 0) {
+      continue
+    }
+
     splitListLikeValue(exam.topics).forEach((topicName) => {
       const normalizedName = normalizeLookupKey(topicName)
 
@@ -1042,6 +1063,84 @@ function isIgnoredTopic(topic) {
   const searchText = `${topic.status ?? ''} ${topic.notes ?? ''}`.toLowerCase()
 
   return /\b(ignore|ignored|skip|skipped|archived?)\b/.test(searchText)
+}
+
+function isMasteredTopic(topic) {
+  const masteryText = normalizeLookupKey([
+    topic.mastery,
+    topic.understanding,
+    topic.level,
+    topic.status,
+  ].filter(Boolean).join(' '))
+  const masteryPercent = getTopicMasteryPercent(topic.mastery ?? topic.understanding ?? topic.level)
+
+  return masteryText.includes('mastered') || masteryPercent >= 95
+}
+
+function getAdminClusterKey(item) {
+  const text = normalizeLookupKey([item.area, item.item, item.notes].filter(Boolean).join(' '))
+  const deadlineKey = parseSheetDate(item.deadline) ? formatLocalDateOnly(parseSheetDate(item.deadline)) : ''
+
+  if (/\b(health|immunization|tb|medical|vaccine|patient|portal)\b/.test(text)) {
+    return `brown-health:${deadlineKey || 'no-date'}`
+  }
+
+  if (!deadlineKey || !item.area) {
+    return ''
+  }
+
+  return `${normalizeLookupKey(item.area)}:${deadlineKey}`
+}
+
+function getAdminClusterTitle(cluster) {
+  const firstText = normalizeLookupKey(cluster.items[0]?.item)
+
+  if (cluster.groupId.startsWith('brown-health') || /\b(health|immunization|tb|medical)\b/.test(firstText)) {
+    return 'Brown health forms'
+  }
+
+  return cleanText(cluster.items[0]?.area, 60) || 'Admin deadline group'
+}
+
+function getAdminClusterNextMove(cluster) {
+  if (cluster.groupId.startsWith('brown-health')) {
+    return 'Find immunization records first. Then upload the record and complete the TB Risk Screen in one sitting.'
+  }
+
+  return 'Batch these related admin items in one sitting, starting with the item that unlocks the rest.'
+}
+
+function buildAdminClusters(adminItems, now) {
+  const grouped = new Map()
+
+  for (const item of adminItems) {
+    const groupId = getAdminClusterKey(item)
+
+    if (!groupId) {
+      continue
+    }
+
+    const currentGroup = grouped.get(groupId) ?? []
+    currentGroup.push(item)
+    grouped.set(groupId, currentGroup)
+  }
+
+  return [...grouped.entries()]
+    .map(([groupId, items]) => ({
+      groupId,
+      items,
+      deadlineObject: items
+        .map((item) => parseSheetDate(item.deadline))
+        .filter(Boolean)
+        .sort((left, right) => left.getTime() - right.getTime())[0] ?? null,
+      priority: Math.max(...items.map((item) => getPriorityValue(item))),
+    }))
+    .filter((cluster) => cluster.items.length >= 2)
+    .map((cluster) => ({
+      ...cluster,
+      title: getAdminClusterTitle(cluster),
+      daysUntilDeadline: cluster.deadlineObject ? getDaysUntil(cluster.deadlineObject, now) : null,
+    }))
 }
 
 function formatTopicDigitizationDetail(topic) {
@@ -2122,7 +2221,8 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
     const daysUntilDue = getTodoistDaysUntil(task, now)
     const isOverdue = Boolean(task.isOverdue) || (daysUntilDue !== null && daysUntilDue < 0)
     const isDueSoon = daysUntilDue !== null && daysUntilDue >= 0 && daysUntilDue <= SOON_DAYS
-    const isHighPriority = Number(task.priority ?? 0) >= 4
+    const priorityModel = normalizeTodoistPriority(task.priority)
+    const isHighPriority = priorityModel.isHighPriority
     const isStale =
       typeof task.ageDays === 'number' && task.ageDays >= STALE_TASK_DAYS && !isOverdue
     const isWaiting = isWaitingTodoistTask(task)
@@ -2134,6 +2234,9 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
       isOverdue,
       isDueSoon,
       isHighPriority,
+      rawPriority: priorityModel.rawPriority,
+      normalizedPriority: priorityModel.normalizedPriority,
+      normalizedPriorityRank: priorityModel.rank,
       isStale,
       isWaiting,
       isOverdueForFollowUp: isWaiting && isOverdue,
@@ -2142,7 +2245,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
         Number(isDueSoon) * 60 +
         Number(isHighPriority) * 35 +
         Number(isStale) * 25 +
-        Number(task.priority ?? 0),
+        (5 - priorityModel.rank),
     }
   })
   const waitingTasks = enrichedTasks.filter((task) => task.isWaiting)
@@ -2243,7 +2346,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
     const taskFragments = [
       task.isOverdue || task.isDueSoon ? getTodoistDateSignal(task) : '',
       task.isWaiting ? 'waiting' : '',
-      task.isHighPriority ? formatPriorityLabel(task.priority) : '',
+      task.isHighPriority ? `${task.normalizedPriority} highest priority` : '',
       task.isStale ? `open for ${task.ageDays} days` : '',
     ]
       .filter(Boolean)
@@ -2252,7 +2355,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
     const evidenceFields = [
       isUsefulTodoistProjectName(task.projectName) ? { label: 'Project', value: task.projectName } : null,
       task.dueDate ? { label: getTodoistDateDetailLabel(task), value: formatDate(task.dueDate) } : null,
-      { label: 'Priority', value: task.priority ?? 'unknown' },
+      { label: 'Priority', value: `${task.normalizedPriority} (Todoist raw ${task.rawPriority})` },
       todoistDurationDisplay ? { label: 'Duration', value: todoistDurationDisplay } : null,
       typeof task.ageDays === 'number' ? { label: 'Age', value: `${task.ageDays} days` } : null,
     ].filter(Boolean)
@@ -2273,7 +2376,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
           title: 'Details',
           items: [
             isUsefulTodoistProjectName(task.projectName) ? `Project: ${task.projectName}` : '',
-            formatPriorityLabel(task.priority),
+            `${task.normalizedPriority} (Todoist raw ${task.rawPriority})`,
             typeof task.ageDays === 'number' ? `Age: ${task.ageDays} days` : '',
           ],
         },
@@ -2309,6 +2412,9 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
         taskId: task.id,
         url: task.url ?? null,
         labels: normalizeTodoistLabels(task),
+        rawPriority: task.rawPriority,
+        normalizedPriority: task.normalizedPriority,
+        normalizedPriorityRank: task.normalizedPriorityRank,
         todoistDurationLabel,
         todoistDurationRange: TODOIST_DURATION_LABEL_RANGES[todoistDurationLabel.toLowerCase()] ?? '',
         todoistCategory: inferTodoistCategory(task),
@@ -2423,9 +2529,15 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
   const projects = Array.isArray(tabs.projects) ? tabs.projects : []
   const adminItems = Array.isArray(tabs.admin) ? tabs.admin : []
   const applications = Array.isArray(tabs.applications) ? tabs.applications : []
+  const upcomingExamTopicNames = getUpcomingExamTopicNames(exams, now)
 
   const undigitizedTopics = topics
-    .filter((topic) => topic.topic && !isIgnoredTopic(topic) && !normalizeBoolean(topic.obsidian))
+    .filter((topic) =>
+      topic.topic &&
+      !isIgnoredTopic(topic) &&
+      !normalizeBoolean(topic.obsidian) &&
+      (!isMasteredTopic(topic) || upcomingExamTopicNames.has(normalizeLookupKey(topic.topic))),
+    )
     .map((topic) => {
       const reviewDate = parseSheetDate(topic.reviewDate)
 
@@ -2675,7 +2787,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     )
   }
 
-  const examTopicNames = getExamTopicNames(exams)
+  const examTopicNames = upcomingExamTopicNames
   const reviewTopic = topics
     .filter((topic) => topic.topic && isOpenSheetStatus(topic.status))
     .map((topic) => {
@@ -2687,6 +2799,7 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
       const rawMasteryOrUnderstanding = topic.mastery ?? topic.understanding ?? topic.level ?? ''
       const masteryPercent = getTopicMasteryPercent(rawMasteryOrUnderstanding)
       const normalizedTopicName = normalizeLookupKey(topic.topic)
+      const mastered = isMasteredTopic(topic)
       const hasLowUnderstanding =
         level.includes('shaky') ||
         level.includes('low') ||
@@ -2703,16 +2816,19 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
         priority,
         rawMasteryOrUnderstanding,
         masteryPercent,
+        mastered,
         hasLowUnderstanding,
         linkedToUpcomingExam,
       }
     })
     .filter(
       (topic) =>
-        (topic.daysUntilReview !== null && topic.daysUntilReview <= 0) ||
-        (topic.daysUntilReview !== null && topic.daysUntilReview <= SOON_DAYS && topic.hasLowUnderstanding) ||
         topic.linkedToUpcomingExam ||
-        topic.priority >= 3,
+        (!topic.mastered && (
+          (topic.daysUntilReview !== null && topic.daysUntilReview <= 0) ||
+          (topic.daysUntilReview !== null && topic.daysUntilReview <= SOON_DAYS && topic.hasLowUnderstanding) ||
+          topic.priority >= 3
+        )),
     )
     .sort((left, right) => {
       if ((left.daysUntilReview ?? 99) !== (right.daysUntilReview ?? 99)) {
@@ -2959,8 +3075,82 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
     )
   }
 
+  const adminClusters = buildAdminClusters(
+    adminItems.filter((item) => item.item && isOpenSheetStatus(item.status)),
+    now,
+  ).filter(
+    (cluster) =>
+      cluster.priority >= 3 ||
+      (cluster.daysUntilDeadline !== null && cluster.daysUntilDeadline <= 30),
+  )
+  const groupedAdminIds = new Set(adminClusters.flatMap((cluster) =>
+    cluster.items.map((item) => String(item.id ?? item.item)),
+  ))
+
+  for (const cluster of adminClusters.slice(0, 1)) {
+    const clusterFragments = [
+      cluster.deadlineObject ? `Due ${formatDate(cluster.deadlineObject)}` : '',
+      `${cluster.items.length} items`,
+      cluster.priority >= 4 ? formatPriorityLabel(cluster.priority) : '',
+    ].filter(Boolean)
+    const inclusionReason =
+      'Included because related admin tasks share an area, deadline, and completion context.'
+    const evidenceFields = [
+      cluster.deadlineObject ? { label: 'Deadline', value: formatDate(cluster.deadlineObject) } : null,
+      { label: 'Items', value: cluster.items.length },
+      { label: 'Grouped because', value: cluster.groupId.startsWith('brown-health') ? 'Brown health forms' : 'same area and deadline' },
+    ].filter(Boolean)
+
+    cards.push(
+      buildCard({
+        id: `sheets-admin-cluster-${cluster.groupId}`,
+        cardType: 'admin',
+        category: 'Admin',
+        tone: 'Admin cluster',
+        urgency: cluster.daysUntilDeadline !== null && cluster.daysUntilDeadline <= 7 ? 3 : 2,
+        title: cluster.title,
+        summary: joinFragments(clusterFragments) || `${cluster.items.length} related items`,
+        detailSections: [
+          { title: 'Items', items: cluster.items.map((item) => cleanText(item.item, 90)) },
+          { title: 'Next move', items: [getAdminClusterNextMove(cluster)] },
+          {
+            title: 'Details',
+            items: [
+              cluster.deadlineObject ? `Deadline: ${formatDate(cluster.deadlineObject)}` : '',
+              formatPriorityLabel(cluster.priority),
+            ],
+          },
+          { title: 'Source', items: ['Google Sheets Admin tab'] },
+        ],
+        actionLabel: 'Clear grouped admin',
+        source: 'Google Sheets',
+        sourceStatus,
+        estimatedTime: `${cluster.items.length} items`,
+        dueDate: cluster.deadlineObject?.toISOString() ?? null,
+        createdAt,
+        inclusionReason,
+        evidenceFields,
+        sourceMetadata: buildSheetMetadata({
+          sourceDetail: 'Admin',
+          groupName: 'Admin',
+          inclusionReason,
+          evidenceFields,
+          options: metadataOptions,
+        }, now),
+        sourcePayload: {
+          groupId: cluster.groupId,
+          groupTitle: cluster.title,
+          groupSourceType: 'admin',
+          groupedMemberIds: cluster.items.map((item) => String(item.id ?? item.item)),
+          reasonGrouped: inclusionReason,
+        },
+      }),
+    )
+  }
+
   const adminRisk = adminItems
     .filter((item) => item.item && isOpenSheetStatus(item.status))
+    .filter((item) => !groupedAdminIds.has(String(item.id ?? item.item)))
     .map((item) => {
       const deadline = parseSheetDate(item.deadline)
       const daysUntilDeadline = getDaysUntil(deadline, now)
@@ -3313,6 +3503,7 @@ function getTodayScheduleSummary(scheduleContext) {
   return parts.join(' \u00b7 ')
 }
 
+// eslint-disable-next-line no-unused-vars
 function getDaySignalLabels(day) {
   return [
     ...day.calendarEvents.map((event) => `${event.title}${getCalendarEventDisplayTimeText(event) ? ` \u00b7 ${getCalendarEventDisplayTimeText(event)}` : ''}`),
@@ -3383,8 +3574,28 @@ function getLookaheadDetailLines(scheduleContext) {
   const templateDays = getLookaheadTemplateDays(scheduleContext)
   return templateDays
     .map((day) => {
-      const labels = getDaySignalLabels(day)
-      return labels.length ? `${day.label}: ${withOverflow(labels, 4).join(', ')}` : ''
+      const eventLabels = withOverflow(
+        day.calendarEvents.map((event) => `${event.title}${getCalendarEventDisplayTimeText(event) ? ` ${getCalendarEventDisplayTimeText(event)}` : ''}`),
+        3,
+      )
+      const deadlineLabels = withOverflow([
+        ...day.assignmentsDue.map((assignment) => assignment.title),
+        ...day.adminDeadlines.map((deadline) => deadline.title),
+        ...day.projectDeadlines.map((project) => project.title),
+        ...(day.applications ?? []).map((application) => application.title),
+      ], 3)
+      const todoistLabels = withOverflow((day.todoistTasks ?? []).map((task) => task.title), 2)
+      const parts = [
+        eventLabels.length ? `Events: ${eventLabels.join(', ')}.` : '',
+        deadlineLabels.length ? `Deadlines: ${deadlineLabels.join(', ')}.` : '',
+        todoistLabels.length ? `Todoist: ${todoistLabels.join(', ')}.` : '',
+      ].filter(Boolean)
+
+      if (!parts.length) {
+        return ''
+      }
+
+      return `${day.label}: ${parts.join(' ')}`
     })
     .filter(Boolean)
 }
@@ -3686,6 +3897,12 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     todaySchedule.openBlocks[0] ??
     null
   const focusUseLabel = getFocusBlockUseLabel(scheduleContext)
+  const candidateBlockUseLabel = candidateBlock?.recommendedUse || focusUseLabel
+  const shouldShowFocusBlock = Boolean(
+    candidateBlock &&
+      candidateBlockUseLabel &&
+      !/^choose one focused task$/i.test(candidateBlockUseLabel),
+  )
   const workTimeLines = todaySchedule.openBlocks
     .slice(0, 4)
     .map((block) =>
@@ -3805,8 +4022,11 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     createdAt,
   })
 
-  if (candidateBlock) {
+  if (shouldShowFocusBlock) {
     const blockSubtitle = formatOpenBlockSummary(candidateBlock)
+    const focusTitle = /^next focus:/i.test(candidateBlockUseLabel)
+      ? candidateBlockUseLabel
+      : `Next focus: ${candidateBlockUseLabel}`
 
     cards.push(buildCard({
       id: `schedule-focus-${candidateBlock.id}`,
@@ -3814,14 +4034,14 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       category: 'Calendar',
       tone: 'Focus Block',
       urgency: !candidateBlock.isBeforeSleepCutoff ? 4 : 3,
-      title: 'Open work block',
+      title: focusTitle,
       summary: blockSubtitle,
       detailSections: [
         { title: 'Status', items: [blockSubtitle] },
         {
           title: 'Suggested action',
           items: [
-            focusUseLabel,
+            candidateBlockUseLabel,
             candidateBlock.overlapsMeal ? 'Meal overlap: keep this lighter or split it.' : '',
             !candidateBlock.isBeforeSleepCutoff ? 'Past sleep cutoff: use a shorter pass or reschedule.' : '',
           ].filter(Boolean),
@@ -3855,7 +4075,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
       sourcePayload: {
         scheduleKind: 'candidate-block',
         scheduleCandidateBlock: candidateBlock,
-        scheduleFocusUse: focusUseLabel,
+        scheduleFocusUse: candidateBlockUseLabel,
       },
     }))
   }
@@ -4832,10 +5052,10 @@ function getWhoopCandidateCards(snapshot, createdAt, workoutTrustDiagnostic, wor
       title: 'WHOOP: High readiness',
       summary: workoutLoggedToday
         ? 'WHOOP readiness is high, and a workout is already logged today, so place intensity into work only if the schedule supports it.'
-        : 'WHOOP readiness is high, so a harder workout or deeper work block can fit if the schedule supports it.',
+        : 'WHOOP readiness is high, so use it for focused work first when deadlines or a long shift are in the plan.',
       action: workoutLoggedToday
         ? 'Avoid defaulting to another workout; use the signal for deep work or recovery-aware planning.'
-        : snapshot.readiness?.trainingSuggestion || 'Place intensity intentionally instead of adding filler.',
+        : 'Workout is optional if it does not crowd the main plan.',
       details: [
         snapshot.recovery?.statusLabel ? `Recovery: ${snapshot.recovery.statusLabel}` : '',
         snapshot.sleep?.statusLabel ? `Sleep: ${snapshot.sleep.statusLabel}` : '',
@@ -5194,6 +5414,34 @@ function getBrownEventSelectionScore(
   return (Number(event.relevanceScore) || 0) + interestScore + priorityBoost
 }
 
+export function getBrownEventSuppressionReason(event, settings = null) {
+  const searchText = getBrownEventSearchText(event)
+  const explicitInterestTerms = getBrownEventInterestTerms(settings)
+  const interestTerms = [...new Set([...explicitInterestTerms, ...BROWN_EVENT_INTEREST_TERMS])]
+  const priorityTerms = [...new Set([...explicitInterestTerms, ...BROWN_EVENT_PRIORITY_TERMS])]
+  const relevanceScore = Number(event.relevanceScore) || 0
+  const interestScore = getBrownEventInterestScore(event, interestTerms)
+
+  if (/online and professional master'?s programs/.test(searchText)) {
+    return 'Suppressed because it is Online and Professional Masters registration noise for an incoming undergraduate.'
+  }
+
+  if (event.isAllDay && relevanceScore <= 0 && interestScore <= 0) {
+    return 'Suppressed because all-day campus-feed items are context only without relevance or actionability.'
+  }
+
+  if (
+    relevanceScore <= 0 &&
+    interestScore <= 0 &&
+    !isAthleticBrownEvent(event) &&
+    !isPriorityInterestBrownEvent(event, priorityTerms)
+  ) {
+    return 'Suppressed because this Brown event has no strong relevance, interest, or actionable fit signal.'
+  }
+
+  return ''
+}
+
 function pickUnchosenEvent(events, chosenEvents) {
   const chosenIds = new Set(chosenEvents.map((event) => event.id))
 
@@ -5204,16 +5452,18 @@ function chooseBalancedBrownEvents(sortedEvents, settings) {
   const explicitInterestTerms = getBrownEventInterestTerms(settings)
   const interestTerms = [...new Set([...explicitInterestTerms, ...BROWN_EVENT_INTEREST_TERMS])]
   const priorityTerms = [...new Set([...explicitInterestTerms, ...BROWN_EVENT_PRIORITY_TERMS])]
-  const rankedEvents = [...sortedEvents].sort((left, right) => {
-    const leftScore = getBrownEventSelectionScore(left, interestTerms, priorityTerms)
-    const rightScore = getBrownEventSelectionScore(right, interestTerms, priorityTerms)
+  const rankedEvents = [...sortedEvents]
+    .filter((event) => !getBrownEventSuppressionReason(event, settings))
+    .sort((left, right) => {
+      const leftScore = getBrownEventSelectionScore(left, interestTerms, priorityTerms)
+      const rightScore = getBrownEventSelectionScore(right, interestTerms, priorityTerms)
 
-    if (rightScore !== leftScore) {
-      return rightScore - leftScore
-    }
+      if (rightScore !== leftScore) {
+        return rightScore - leftScore
+      }
 
-    return new Date(left.start).getTime() - new Date(right.start).getTime()
-  })
+      return new Date(left.start).getTime() - new Date(right.start).getTime()
+    })
   const chosenEvents = []
   const interestEvent = pickUnchosenEvent(
     rankedEvents.filter((event) => isPriorityInterestBrownEvent(event, priorityTerms)),
@@ -5231,15 +5481,6 @@ function chooseBalancedBrownEvents(sortedEvents, settings) {
 
   if (athleticEvent) {
     chosenEvents.push(athleticEvent)
-  }
-
-  const otherEvent = pickUnchosenEvent(
-    rankedEvents.filter((event) => !isAthleticBrownEvent(event) && !isPriorityInterestBrownEvent(event, priorityTerms)),
-    chosenEvents,
-  )
-
-  if (otherEvent) {
-    chosenEvents.push(otherEvent)
   }
 
   while (chosenEvents.length < 3) {

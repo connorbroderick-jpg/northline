@@ -83,6 +83,7 @@ import { normalizeSuggestionCard } from './utils/suggestionCard.js'
 import {
   buildBrownDiningSuggestionCards,
   buildBrownEventsSuggestionCards,
+  getBrownEventSuppressionReason,
   buildDataIssueSuggestionCards,
   buildGoogleCalendarSuggestionCards,
   buildGoogleSheetsSuggestionCards,
@@ -90,6 +91,11 @@ import {
   buildWeatherSuggestionCards,
   buildWhoopSuggestionCards,
 } from './utils/sourceSuggestionCards.js'
+import {
+  buildAiMemoryPromptContext,
+  loadAiContextMemory,
+  saveAiContextMemory,
+} from './utils/aiContextMemory.js'
 import {
   formatWeatherLocationLabel,
   getSavedWeatherLocation,
@@ -208,6 +214,15 @@ const AI_REFRESH_HEALTH_PANEL_STORAGE_KEY = 'northline-dev-show-ai-refresh-healt
 const MANUAL_AI_READINESS_WAIT_TIMEOUT_MS = 15000
 const DEFAULT_FOCUS_GOAL_MINUTES = 240
 const DEFAULT_PROMPT_TEXT = 'Ask Northline what to do next...'
+const SOURCE_REFRESH_SOURCE_KEYS = Object.freeze([
+  'calendar',
+  'sheets',
+  'todoist',
+  'brownEvents',
+  'dining',
+  'weather',
+  'whoop',
+])
 const WORDMARK_SRC = '/brand/northline-wordmark.svg'
 const SOURCE_CACHE_KEYS = {
   todoist: 'todoist',
@@ -2470,11 +2485,11 @@ function getAiRefreshDecision({ triggerSource, semanticHashChanged = false } = {
   if (triggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh) {
     return {
       trigger: AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
-      shouldRunAi: true,
-      reason: 'first_daily_refresh',
-      bypassedHash: true,
-      bypassedCooldown: true,
-      hashChecked: false,
+      shouldRunAi: Boolean(semanticHashChanged),
+      reason: semanticHashChanged ? 'first_daily_planning_hash_changed' : 'first_daily_planning_hash_unchanged',
+      bypassedHash: false,
+      bypassedCooldown: false,
+      hashChecked: true,
       cooldownChecked: false,
     }
   }
@@ -2809,6 +2824,7 @@ function getPlanningHashChangedFieldReason(path = '') {
   if (path.startsWith('whoopPlanningStateBucket')) return 'WHOOP planning state bucket is included in the planning hash.'
   if (path.startsWith('weatherImpactBuckets')) return 'weather impact bucket is included in the planning hash.'
   if (path.startsWith('examTopicReadiness')) return 'topic mastery, review date, and exam date are included in the planning hash.'
+  if (path.startsWith('userMemoryContext')) return 'user memory/context is included in the planning hash.'
   return 'durable planning fact included in the simplified planning hash.'
 }
 
@@ -2964,6 +2980,7 @@ function createAiStabilityDiagnostic({
   currentPlanningHash = null,
   changedDurableFields = [],
   ignoredVolatileChanges = [],
+  nextEligibleAutomaticAiRefreshAt = null,
   previousAcceptedOutputContext = {},
   stableUpdate = {},
 } = {}) {
@@ -2980,6 +2997,7 @@ function createAiStabilityDiagnostic({
       after: cloneDiagnosticValue(change.after),
       reason: String(change.reason ?? 'Excluded as volatile metadata or display-only freshness.'),
     })),
+    nextEligibleAutomaticAiRefreshAt,
     previousAcceptedOutput: {
       available: Boolean(previousAcceptedOutputContext.available),
       localDate: previousAcceptedOutputContext.localDate ?? null,
@@ -3000,6 +3018,20 @@ function createAiStabilityDiagnostic({
         : {},
     },
   }
+}
+
+function getNextEligibleAutomaticAiRefreshAt(lastAiRefreshAt) {
+  if (!lastAiRefreshAt) {
+    return null
+  }
+
+  const lastRefreshDate = new Date(lastAiRefreshAt)
+
+  if (Number.isNaN(lastRefreshDate.getTime())) {
+    return null
+  }
+
+  return new Date(lastRefreshDate.getTime() + AI_AUTO_REFRESH_COOLDOWN_MS).toISOString()
 }
 
 function publishNorthlineAiStabilityDiagnosticNow(diagnostic) {
@@ -3835,6 +3867,7 @@ function summarizeAIInsightInputForRefresh(input = {}) {
     whoopPlanningStateBucket: getWhoopPlanningStateBucket(input.healthContext),
     weatherImpactBuckets,
     examTopicReadiness,
+    userMemoryContext: normalizePlanningText(input.userMemoryContext, 900),
   }
 }
 
@@ -3858,6 +3891,7 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
   const waitingItemsChanged = activeCardsChanged
   const healthContextChanged = (previousSummary.whoopPlanningStateBucket ?? '') !== (currentSummary.whoopPlanningStateBucket ?? '')
   const weatherImpactsChanged = arrayChanged(previousSummary.weatherImpactBuckets, currentSummary.weatherImpactBuckets)
+  const userMemoryContextChanged = (previousSummary.userMemoryContext ?? '') !== (currentSummary.userMemoryContext ?? '')
   const changedLabels = [
     localDateChanged ? 'local date' : '',
     activeCardsChanged ? 'active cards' : '',
@@ -3870,6 +3904,7 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     waitingItemsChanged ? 'stale waiting items' : '',
     healthContextChanged ? 'WHOOP planning context' : '',
     weatherImpactsChanged ? 'weather impacts' : '',
+    userMemoryContextChanged ? 'user memory/context' : '',
   ].filter(Boolean)
 
   return {
@@ -3884,6 +3919,7 @@ function diffAIInsightInputSummaries(previousSummary = {}, currentSummary = {}) 
     waitingItemsChanged,
     healthContextChanged,
     weatherImpactsChanged,
+    userMemoryContextChanged,
     hasMajorSemanticChange: changedLabels.length > 0,
     semanticDiffSummary: changedLabels.length
       ? `Changed: ${changedLabels.join(', ')}.`
@@ -3997,6 +4033,368 @@ function getRefreshSemanticDiffSummary(changedBySource) {
   }
 
   return `Meaningful source changes: ${changedSources.join(', ')}.`
+}
+
+function createSourceAttemptStatus({ attempted = false, success = false, completedAt = null, error = null } = {}) {
+  return {
+    attempted: Boolean(attempted),
+    success: Boolean(success),
+    completedAt,
+    error,
+  }
+}
+
+function createSourceAttemptStatuses(patch = {}) {
+  return Object.fromEntries(
+    SOURCE_REFRESH_SOURCE_KEYS.map((key) => [
+      key,
+      createSourceAttemptStatus(patch[key]),
+    ]),
+  )
+}
+
+function getSourceRefreshResultError(result) {
+  if (!result) {
+    return null
+  }
+
+  if (result.status === 'rejected') {
+    return buildSourceRefreshErrorMessage(result.reason, 'Source refresh failed.')
+  }
+
+  if (result.status === 'fulfilled' && result.value?.status === 'error') {
+    return sanitizeDiagnosticMessage(result.value.error || result.value.message, 'Source returned an error.')
+  }
+
+  if (result.status === 'fulfilled' && result.value?.mode === 'error') {
+    return sanitizeDiagnosticMessage(result.value.error || result.value.message, 'Source returned an error.')
+  }
+
+  return null
+}
+
+function buildSourceAttemptStatusesFromResults(results = {}, completedAt = null) {
+  const resultByDiagnosticKey = {
+    calendar: results.googleCalendar,
+    sheets: results.googleSheets,
+    todoist: results.todoist,
+    brownEvents: results.brownEvents,
+    dining: results.brownDining,
+    weather: results.weather,
+    whoop: results.whoop,
+  }
+
+  return Object.fromEntries(
+    SOURCE_REFRESH_SOURCE_KEYS.map((key) => {
+      const result = resultByDiagnosticKey[key]
+      const error = getSourceRefreshResultError(result)
+
+      return [
+        key,
+        createSourceAttemptStatus({
+          attempted: Boolean(result),
+          success: Boolean(result && result.status === 'fulfilled' && !error),
+          completedAt: result ? completedAt : null,
+          error,
+        }),
+      ]
+    }),
+  )
+}
+
+function buildNorthlineSourceRefreshDiagnostic(refreshDiagnostic = {}, sourceAutoRefreshState = {}) {
+  const nextAutomaticRefreshAt = refreshDiagnostic.lastRefreshStartedAt
+    ? new Date(new Date(refreshDiagnostic.lastRefreshStartedAt).getTime() + SOURCE_AUTO_REFRESH_INTERVAL_MS).toISOString()
+    : null
+
+  return {
+    lastStartedAt: refreshDiagnostic.lastRefreshStartedAt ?? null,
+    lastCompletedAt: refreshDiagnostic.lastRefreshFinishedAt ?? null,
+    automaticRefreshEnabled: sourceAutoRefreshState.autoRefreshEnabled !== false,
+    nextAutomaticRefreshAt,
+    intervalMinutes: Math.round(SOURCE_AUTO_REFRESH_INTERVAL_MS / 60000),
+    sources: createSourceAttemptStatuses(refreshDiagnostic.sourceAttemptStatusBySource),
+  }
+}
+
+function getQuestionCardCandidate(cards = [], memory = {}) {
+  if (memory?.allowAiQuestions === false) {
+    return null
+  }
+
+  const search = (card) => [
+    card?.title,
+    card?.summary,
+    card?.detail,
+    card?.sourcePayload?.groupTitle,
+  ].filter(Boolean).join(' ').toLowerCase()
+  const healthFormsCard = cards.find((card) =>
+    card?.sourcePayload?.groupId?.startsWith?.('brown-health') ||
+      /\b(health forms|immunization|tb risk)\b/.test(search(card)),
+  )
+
+  if (healthFormsCard) {
+    return {
+      question: 'Do you have your immunization records available?',
+      reason: 'Brown health admin is grouped and the next move depends on whether records are available.',
+      expectedPlanningImpact: 'If records are available, schedule one admin sitting; otherwise schedule a search/request step first.',
+      memoryUpdateSuggested: 'Immunization records availability is known for Brown health forms.',
+      relatedCardId: healthFormsCard.id,
+    }
+  }
+
+  const breadboardCard = cards.find((card) => /\bbreadboard basics\b/i.test(String(card?.title ?? '')))
+
+  if (breadboardCard) {
+    return {
+      question: 'Do you want Breadboard Basics to be the main focus before work this week?',
+      reason: 'Breadboard Basics has deadline/workload pressure and prime blocks may need protection.',
+      expectedPlanningImpact: 'A yes answer keeps prime pre-shift work on Breadboard before lower-priority tasks.',
+      memoryUpdateSuggested: 'Breadboard Basics should be the main pre-work focus this week.',
+      relatedCardId: breadboardCard.id,
+    }
+  }
+
+  const backpackingContext = [
+    memory.manualContext,
+    ...(memory.entries ?? []).map((entry) => entry.text),
+  ].join(' ')
+
+  if (/\b(backpacking|trip|recovering|tired)\b/i.test(backpackingContext)) {
+    return {
+      question: 'How tired are you after the backpacking trip?',
+      reason: 'Energy context would change whether Northline schedules deep work or lighter admin/review.',
+      expectedPlanningImpact: 'A tired answer keeps work blocks shorter and adds recovery buffers.',
+      memoryUpdateSuggested: 'Post-trip energy level should shape schedule intensity.',
+      relatedCardId: null,
+    }
+  }
+
+  return null
+}
+
+function buildAiQuestionSuggestionCard(cards = [], memory = {}, now = new Date()) {
+  const candidate = getQuestionCardCandidate(cards, memory)
+  const diagnostic = {
+    questionShown: Boolean(candidate),
+    question: candidate?.question ?? null,
+    reason: candidate?.reason ?? null,
+    expectedPlanningImpact: candidate?.expectedPlanningImpact ?? null,
+    memoryUpdateSuggested: candidate?.memoryUpdateSuggested ?? null,
+  }
+
+  if (!candidate) {
+    return { card: null, diagnostic }
+  }
+
+  const createdAt = now.toISOString()
+
+  return {
+    diagnostic,
+    card: {
+      id: `ai-question-${normalizeIdentityText(candidate.question, 80)}`,
+      cardType: 'ai_question',
+      category: 'AI',
+      decisionLabel: 'Question',
+      tone: 'Planning context',
+      urgency: 1,
+      title: candidate.question,
+      summary: candidate.expectedPlanningImpact,
+      detail: `${candidate.reason} ${candidate.expectedPlanningImpact}`,
+      detailSections: [
+        { title: 'Why asking', items: [candidate.reason] },
+        { title: 'Planning impact', items: [candidate.expectedPlanningImpact] },
+        memory.allowAiSuggestedMemory !== false
+          ? { title: 'Suggested memory', items: [candidate.memoryUpdateSuggested] }
+          : null,
+      ].filter(Boolean),
+      actionLabel: 'Answer in Ask Northline',
+      source: 'Northline',
+      sourceStatus: 'Local context question',
+      estimatedTime: '1 min',
+      dueDate: null,
+      createdAt,
+      inclusionReason: candidate.reason,
+      evidenceFields: [
+        { label: 'Expected planning impact', value: candidate.expectedPlanningImpact },
+      ],
+      sourceMetadata: {
+        sourceType: 'ai_question',
+        sourceName: 'Northline',
+        sourceDetail: 'AI question',
+        groupName: 'AI Context',
+        sourceHealth: 'healthy',
+        lastRefreshedAt: createdAt,
+        inclusionReason: candidate.reason,
+        evidenceFields: [
+          { label: 'Expected planning impact', value: candidate.expectedPlanningImpact },
+        ],
+      },
+      sourcePayload: {
+        aiQuestion: true,
+        relatedCardId: candidate.relatedCardId,
+        memoryUpdateSuggested: candidate.memoryUpdateSuggested,
+      },
+    },
+  }
+}
+
+function normalizeTodoistPriorityForDiagnostic(rawPriority) {
+  const raw = Number(rawPriority)
+  const safeRaw = Number.isFinite(raw) ? Math.min(4, Math.max(1, Math.round(raw))) : 1
+
+  return `P${5 - safeRaw}`
+}
+
+function getCardDiagnosticSourceType(card = {}) {
+  return String(
+    card.sourceMetadata?.sourceType ??
+      card.sourcePayload?.groupSourceType ??
+      card.cardType ??
+      card.type ??
+      card.source ??
+      'unknown',
+  )
+}
+
+function getCardSelectionScoreBreakdown(card = {}) {
+  const sourceType = getCardDiagnosticSourceType(card).toLowerCase()
+  const inlineKind = getDeterministicCardInlineKind(card)
+  const title = String(card.title ?? '')
+  const statusText = `${card.status ?? ''} ${card.sourcePayload?.status ?? ''}`.toLowerCase()
+  const rawTodoistPriority = card.sourcePayload?.rawPriority
+  const normalizedTodoistPriority = card.sourcePayload?.normalizedPriority ??
+    (/todoist/i.test(`${card.source ?? ''} ${sourceType}`)
+      ? normalizeTodoistPriorityForDiagnostic(rawTodoistPriority)
+      : '')
+  const dueDate = card.dueDate ? new Date(card.dueDate) : null
+  const daysUntilDue = dueDate && !Number.isNaN(dueDate.getTime())
+    ? Math.ceil((dueDate.getTime() - Date.now()) / 86400000)
+    : null
+  const hierarchy =
+    inlineKind === 'today_schedule' ? 1000
+      : ['assignment', 'project', 'admin', 'application'].includes(sourceType) ? 720
+        : card.sourcePayload?.groupedMemberIds?.length ? 700
+          : inlineKind === 'lookahead_schedule' ? 540
+            : /todoist/i.test(`${card.source ?? ''} ${sourceType}`)
+              ? normalizedTodoistPriority === 'P1' ? 430 : normalizedTodoistPriority === 'P2' ? 310 : normalizedTodoistPriority === 'P3' ? 190 : 80
+              : sourceType === 'brown_event' ? 230
+                : ['whoop', 'weather', 'dining', 'brown_dining'].includes(sourceType) ? 60
+                  : 120
+  const dueBoost = daysUntilDue !== null && daysUntilDue <= 0 ? 180 : daysUntilDue !== null && daysUntilDue <= 3 ? 100 : 0
+  const workloadBoost = /(\b6\s*h|\b6\s*hr|long|estimate)/i.test(`${card.summary ?? ''} ${card.detail ?? ''}`) ? 50 : 0
+  const suppressionPenalty =
+    /completed|submitted|closed|mastered/.test(statusText) ||
+    (/focus/i.test(title) && /choose one focused task/i.test(`${card.summary ?? ''} ${card.detail ?? ''}`))
+      ? -500
+      : 0
+
+  return {
+    hierarchy,
+    dueBoost,
+    workloadBoost,
+    suppressionPenalty,
+  }
+}
+
+function getCardSelectionPriorityTier(card = {}, score = 0) {
+  const sourceType = getCardDiagnosticSourceType(card).toLowerCase()
+  const inlineKind = getDeterministicCardInlineKind(card)
+
+  if (inlineKind === 'today_schedule') return 1
+  if (score >= 650 || ['assignment', 'project', 'admin', 'application'].includes(sourceType)) return 2
+  if (inlineKind === 'lookahead_schedule' || score >= 300) return 3
+  return 4
+}
+
+function getCardSkippedReason(card = {}) {
+  const sourceType = getCardDiagnosticSourceType(card).toLowerCase()
+  const statusText = `${card.status ?? ''} ${card.sourcePayload?.status ?? ''}`.toLowerCase()
+  const title = String(card.title ?? '')
+
+  if (/completed|submitted|closed/.test(statusText)) {
+    return 'Skipped because completed, submitted, or closed work is suppressed.'
+  }
+
+  if (/mastered/.test(statusText)) {
+    return 'Skipped because mastered topics are suppressed unless tied to an upcoming exam.'
+  }
+
+  if (/focus/i.test(title) && /choose one focused task/i.test(`${card.summary ?? ''} ${card.detail ?? ''}`)) {
+    return 'Skipped because Today Schedule already provides a specific plan.'
+  }
+
+  if (['weather', 'whoop', 'dining', 'brown_dining'].includes(sourceType)) {
+    return 'Skipped because this source is planning context, not a primary urgency card.'
+  }
+
+  return 'Skipped because stronger cards ranked higher for the current planning snapshot.'
+}
+
+function buildAiCardSelectionDiagnostic({
+  localDate = '',
+  allCards = [],
+  cardInsights = [],
+  todoistTasks = [],
+  brownEvents = [],
+  brownEventSettings = null,
+} = {}) {
+  const selectedIds = new Set(
+    (Array.isArray(cardInsights) ? cardInsights : [])
+      .map((insight) => String(insight.targetCardId ?? insight.cardId ?? ''))
+      .filter(Boolean),
+  )
+
+  return {
+    localDate,
+    selectedCards: allCards
+      .filter((card) => selectedIds.has(String(card.id ?? '')))
+      .map((card) => {
+        const scoreBreakdown = getCardSelectionScoreBreakdown(card)
+        const score = Object.values(scoreBreakdown).reduce((total, value) => total + (Number(value) || 0), 0)
+
+        return {
+          id: String(card.id ?? ''),
+          title: String(card.title ?? ''),
+          sourceType: getCardDiagnosticSourceType(card),
+          reasonSelected: String(card.inclusionReason ?? card.sourceMetadata?.inclusionReason ?? 'Selected by AI target ranking.'),
+          priorityTier: getCardSelectionPriorityTier(card, score),
+          score,
+          scoreBreakdown,
+        }
+      }),
+    skippedCards: allCards
+      .filter((card) => !selectedIds.has(String(card.id ?? '')))
+      .map((card) => ({
+        id: String(card.id ?? ''),
+        title: String(card.title ?? ''),
+        sourceType: getCardDiagnosticSourceType(card),
+        reasonSkipped: getCardSkippedReason(card),
+      })),
+    normalizedTodoistPriorities: (Array.isArray(todoistTasks) ? todoistTasks : [])
+      .map((task) => ({
+        id: String(task.id ?? task.content ?? task.title ?? ''),
+        title: String(task.content ?? task.title ?? ''),
+        rawPriority: Number(task.priority ?? 1) || 1,
+        normalizedPriority: normalizeTodoistPriorityForDiagnostic(task.priority),
+      })),
+    groupedCards: allCards
+      .filter((card) => Array.isArray(card.sourcePayload?.groupedMemberIds) && card.sourcePayload.groupedMemberIds.length)
+      .map((card) => ({
+        groupId: String(card.sourcePayload?.groupId ?? card.id ?? ''),
+        title: String(card.sourcePayload?.groupTitle ?? card.title ?? ''),
+        sourceType: getCardDiagnosticSourceType(card),
+        memberIds: card.sourcePayload.groupedMemberIds.map((id) => String(id)),
+        reasonGrouped: String(card.sourcePayload?.reasonGrouped ?? card.inclusionReason ?? 'Grouped related source items.'),
+      })),
+    suppressedEvents: (Array.isArray(brownEvents) ? brownEvents : [])
+      .map((event) => ({
+        id: String(event.id ?? event.title ?? ''),
+        title: String(event.title ?? ''),
+        reasonSuppressed: getBrownEventSuppressionReason(event, brownEventSettings),
+      }))
+      .filter((event) => event.reasonSuppressed),
+  }
 }
 
 function getDiagnosticSectionForCard(card) {
@@ -5170,6 +5568,7 @@ function App() {
   const [aiPreferenceProfile, setAiPreferenceProfile] = useState(() =>
     loadAiPreferenceProfile(new Date()),
   )
+  const [aiContextMemory, setAiContextMemory] = useState(loadAiContextMemory)
   const [backgroundPreferences, setBackgroundPreferences] = useState(loadBackgroundPreferences)
   const [activeSavedWallpaperId, setActiveSavedWallpaperId] = useState('')
   const [failedWallpaperImageUrl, setFailedWallpaperImageUrl] = useState('')
@@ -5307,6 +5706,7 @@ function App() {
     sourceStatusBySource: getRefreshSourceStatuses(initialSourceStateMap),
     sourceHashBySource: initialSourceHashes,
     sourceHashChangedBySource: Object.fromEntries(Object.keys(initialSourceHashes).map((key) => [key, false])),
+    sourceAttemptStatusBySource: createSourceAttemptStatuses(),
     snapshotHash: createContentHash(initialSourceHashes),
     snapshotChanged: false,
     partialFailureSources: [],
@@ -6521,6 +6921,10 @@ function App() {
   }, [backgroundPreferences])
 
   useEffect(() => {
+    saveAiContextMemory(aiContextMemory)
+  }, [aiContextMemory])
+
+  useEffect(() => {
     if (typeof window === 'undefined') {
       return
     }
@@ -6799,6 +7203,27 @@ function App() {
     weekForecastState.window,
   ])
 
+  const aiQuestionSuggestionResult = useMemo(
+    () =>
+      buildAiQuestionSuggestionCard(
+        [
+          ...todoistSuggestions,
+          ...googleCalendarSuggestions,
+          ...brownEventsSuggestions,
+          ...googleSheetsSuggestions,
+        ],
+        aiContextMemory,
+        now,
+      ),
+    [
+      aiContextMemory,
+      brownEventsSuggestions,
+      googleCalendarSuggestions,
+      googleSheetsSuggestions,
+      now,
+      todoistSuggestions,
+    ],
+  )
   const sourceEvidenceSuggestions = useMemo(() => {
     const suppressedSourceCardIds = getSuppressedSourceCardIds(googleCalendarSuggestions)
     const visibleGoogleSheetsSuggestions = googleSheetsSuggestions.filter(
@@ -6813,6 +7238,7 @@ function App() {
       ...dataIssueSuggestions,
       ...weatherSuggestions,
       ...whoopSuggestions,
+      ...(aiQuestionSuggestionResult.card ? [aiQuestionSuggestionResult.card] : []),
     ]
     const liveSourceIds = new Set(liveSourceCards.map((suggestion) => suggestion.id))
     const availableSuggestions = [
@@ -6824,6 +7250,7 @@ function App() {
 
     return sortAllSuggestions(availableSuggestions)
   }, [
+    aiQuestionSuggestionResult.card,
     brownDiningSuggestions,
     brownEventsSuggestions,
     dismissedSourceIds,
@@ -6882,6 +7309,10 @@ function App() {
       }),
     [aiPlanningNow, aiPreferenceProfile, googleSheetsState.tabs.settings, insightFeedbackState],
   )
+  const aiMemoryPromptContext = useMemo(
+    () => buildAiMemoryPromptContext(aiContextMemory, aiPlanningNow),
+    [aiContextMemory, aiPlanningNow],
+  )
   const aiInsightInputResult = useMemo(
     () =>
       buildAIInsightInput({
@@ -6891,9 +7322,11 @@ function App() {
         weather,
         cardHistorySummaries,
         userPreferences: aiPreferenceSummaryForNotifications,
+        userMemoryContext: aiMemoryPromptContext.promptText,
       }),
     [
       aiPreferenceSummaryForNotifications,
+      aiMemoryPromptContext.promptText,
       allTabSuggestions,
       cardHistorySummaries,
       aiPlanningNow,
@@ -7050,6 +7483,26 @@ function App() {
       }
     },
     [aiCreatedCardSuppressionResult.output, aiInlineFixtureResult, normalizedAiOutput],
+  )
+  const aiCardSelectionDiagnostic = useMemo(
+    () =>
+      buildAiCardSelectionDiagnostic({
+        localDate: aiInsightInput.localDate || todayKey,
+        allCards: allTabSuggestions,
+        cardInsights: renderableAiOutput.cardInsights,
+        todoistTasks: todoistState.tasks,
+        brownEvents: brownEventsState.events,
+        brownEventSettings: googleSheetsState.tabs.settings,
+      }),
+    [
+      aiInsightInput.localDate,
+      allTabSuggestions,
+      brownEventsState.events,
+      googleSheetsState.tabs.settings,
+      renderableAiOutput.cardInsights,
+      todayKey,
+      todoistState.tasks,
+    ],
   )
   const aiOutputUsedFromCache = Boolean(
     cachedAiOutput &&
@@ -7246,7 +7699,7 @@ function App() {
       const firstDailyAllRefreshTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh
       const manualSourceRefreshTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh
       const automaticSourceRefreshTriggered = normalizedTriggerSource === AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh
-      const forceRefresh = manualAiButtonClicked || firstDailyAllRefreshTriggered
+      const forceRefresh = manualAiButtonClicked
       const bypassSemanticHash = forceRefresh
       const bypassCooldown = forceRefresh
       const requireSemanticHashChange = !forceRefresh
@@ -7329,6 +7782,7 @@ function App() {
         currentPlanningHash: semanticHash || null,
         changedDurableFields: durableChangedFields,
         ignoredVolatileChanges,
+        nextEligibleAutomaticAiRefreshAt: getNextEligibleAutomaticAiRefreshAt(lastAiRefreshAt),
         previousAcceptedOutputContext,
         stableUpdate: {
           continuityContextProvided: false,
@@ -7777,7 +8231,7 @@ function App() {
         manualRefreshBypassedCooldown: bypassCooldown,
         manualRefreshBypassedSemanticHash: bypassSemanticHash,
         semanticDiffSummary: forceRefresh
-          ? `${triggerReason === 'manual_ai_forced' ? 'Manual AI refresh' : 'First daily all-refresh'} requested; planning hash and cooldown were bypassed.`
+          ? 'Manual AI refresh requested; planning hash and cooldown were bypassed.'
           : semanticHashChanged
             ? 'Durable planning facts changed; running AI after source/card refresh.'
             : 'No prior AI cache exists; running AI once for the current planning state.',
@@ -8684,8 +9138,8 @@ function App() {
         previous: previousSemanticHash || null,
         current: semanticHash || null,
         changed: !previousSemanticHash || previousSemanticHash !== semanticHash,
-        checked: effectTriggerSource !== AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
-        bypassed: effectTriggerSource === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+        checked: true,
+        bypassed: false,
       },
     })
 
@@ -9726,6 +10180,7 @@ function App() {
         after: null,
         reason: 'Ignored for automatic AI refresh because it is timestamp, freshness, cache, UI, or display-only metadata.',
       })),
+      nextEligibleAutomaticAiRefreshAt: getNextEligibleAutomaticAiRefreshAt(aiInsightCache.generatedAt),
       previousAcceptedOutputContext,
       stableUpdate: {
         continuityContextProvided: false,
@@ -11998,6 +12453,12 @@ function App() {
     window.__NORTHLINE_AI_REFRESH_DIAGNOSTIC__ = aiRefreshDiagnostic
     window.__NORTHLINE_AI_REFRESH_RULES_DIAGNOSTIC__ = aiRefreshRulesDiagnostic
     window.__NORTHLINE_AI_REFRESH_ATTEMPT_LOG__ = cloneDiagnosticValue(aiRefreshAttemptLogRef.current)
+    window.__NORTHLINE_AI_CARD_SELECTION_DIAGNOSTIC__ = aiCardSelectionDiagnostic
+    window.__NORTHLINE_SOURCE_REFRESH_DIAGNOSTIC__ = buildNorthlineSourceRefreshDiagnostic(
+      refreshDiagnostic,
+      sourceAutoRefreshState,
+    )
+    window.__NORTHLINE_AI_QUESTION_DIAGNOSTIC__ = aiQuestionSuggestionResult.diagnostic
     window.__NORTHLINE_AI_OUTPUT_QUALITY_DIAGNOSTIC__ = aiOutputQualityDiagnostic
     window.__NORTHLINE_AI_CONTENT_QUALITY_DIAGNOSTIC__ = aiContentQualityDiagnostic
     window.__NORTHLINE_AI_REFRESH_CALLER_TRACE__ = aiRefreshCallerTrace
@@ -12071,7 +12532,9 @@ function App() {
     aiCreatedCardSuppressionResult.suppressed,
     aiEnhancedSourceCards,
     aiGeneratedCards,
+    aiCardSelectionDiagnostic,
     aiInputDiagnostic,
+    aiQuestionSuggestionResult.diagnostic,
     aiInsightCache.output,
     aiInsightCache.inputSummary,
     aiInsightCache.generatedAt,
@@ -12118,6 +12581,7 @@ function App() {
     renderPerformanceDiagnostic,
     semanticHash,
     sheetsRefreshDiagnostic,
+    sourceAutoRefreshState,
     sourceAutoRefreshState.autoRefreshEnabled,
     todayKey,
     updateAiRefreshAttempt,
@@ -12419,6 +12883,55 @@ function App() {
       return saveAiPreferenceProfile(nextProfile, updatedAt)
     })
     setLocalActionNotice('AI preference saved.')
+  }
+
+  const handleAiContextMemoryManualChange = (manualContext) => {
+    setAiContextMemory((currentMemory) => ({
+      ...currentMemory,
+      manualContext,
+    }))
+  }
+
+  const handleAiContextMemoryPreferenceChange = (updates = {}) => {
+    setAiContextMemory((currentMemory) => ({
+      ...currentMemory,
+      ...updates,
+    }))
+    setLocalActionNotice('AI context setting saved.')
+  }
+
+  const handleAiContextMemoryAdd = () => {
+    setAiContextMemory((currentMemory) => ({
+      ...currentMemory,
+      entries: [
+        ...(currentMemory.entries ?? []),
+        {
+          id: `memory-${Date.now()}`,
+          text: '',
+          expiresAt: '',
+          source: 'manual',
+          enabled: true,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }))
+  }
+
+  const handleAiContextMemoryUpdate = (entryId, updates = {}) => {
+    setAiContextMemory((currentMemory) => ({
+      ...currentMemory,
+      entries: (currentMemory.entries ?? []).map((entry) =>
+        entry.id === entryId ? { ...entry, ...updates } : entry,
+      ),
+    }))
+  }
+
+  const handleAiContextMemoryDelete = (entryId) => {
+    setAiContextMemory((currentMemory) => ({
+      ...currentMemory,
+      entries: (currentMemory.entries ?? []).filter((entry) => entry.id !== entryId),
+    }))
+    setLocalActionNotice('AI memory entry deleted.')
   }
 
   const handleSourceAutoRefreshSettingChange = (value) => {
@@ -12912,12 +13425,11 @@ function App() {
     return nextState
   }
 
-  const applySourceRefreshSummary = (sourceRefreshSummary, options = {}) => {
+  const applySourceRefreshSummary = (sourceRefreshSummary) => {
     const results = sourceRefreshSummary?.results ?? {}
     const cacheUpdates = {}
-    const sourceHashChangedBySource = options.sourceHashChangedBySource ?? {}
 
-    if (results.todoist?.status === 'fulfilled' && sourceHashChangedBySource.todoist !== false) {
+    if (results.todoist?.status === 'fulfilled') {
       cacheUpdates[SOURCE_CACHE_KEYS.todoist] = results.todoist.value
       setTodoistState(getTodoistStateFromSnapshot(results.todoist.value))
     } else if (results.todoist?.status === 'rejected') {
@@ -12953,7 +13465,7 @@ function App() {
       }))
     }
 
-    if (results.googleCalendar?.status === 'fulfilled' && sourceHashChangedBySource.googleCalendar !== false) {
+    if (results.googleCalendar?.status === 'fulfilled') {
       cacheUpdates[SOURCE_CACHE_KEYS.googleCalendar] = results.googleCalendar.value
       setGoogleCalendarState(getGoogleCalendarStateFromSnapshot(results.googleCalendar.value))
     } else if (results.googleCalendar?.status === 'rejected') {
@@ -12968,7 +13480,7 @@ function App() {
       }))
     }
 
-    if (results.brownEvents?.status === 'fulfilled' && sourceHashChangedBySource.brownEvents !== false) {
+    if (results.brownEvents?.status === 'fulfilled') {
       cacheUpdates[SOURCE_CACHE_KEYS.brownEvents] = results.brownEvents.value
       setBrownEventsState(getBrownEventsStateFromSnapshot(results.brownEvents.value))
     } else if (results.brownEvents?.status === 'rejected') {
@@ -12983,7 +13495,7 @@ function App() {
       }))
     }
 
-    if (results.brownDining?.status === 'fulfilled' && sourceHashChangedBySource.brownDining !== false) {
+    if (results.brownDining?.status === 'fulfilled') {
       cacheUpdates[SOURCE_CACHE_KEYS.brownDining] = results.brownDining.value
       setBrownDiningState(getBrownDiningStateFromSnapshot(results.brownDining.value))
     } else if (results.brownDining?.status === 'rejected') {
@@ -12998,7 +13510,7 @@ function App() {
       }))
     }
 
-    if (results.whoop?.status === 'fulfilled' && sourceHashChangedBySource.whoop !== false) {
+    if (results.whoop?.status === 'fulfilled') {
       cacheUpdates[SOURCE_CACHE_KEYS.whoop] = results.whoop.value
       setWhoopState(getWhoopStateFromSnapshot(results.whoop.value))
     } else if (results.whoop?.status === 'rejected') {
@@ -13014,7 +13526,7 @@ function App() {
       }))
     }
 
-    if (results.weather?.status === 'fulfilled' && sourceHashChangedBySource.weather !== false) {
+    if (results.weather?.status === 'fulfilled') {
       const snapshot = results.weather.value
 
       setWeatherState({
@@ -13473,15 +13985,15 @@ function App() {
           previous: currentSemanticHashRef.current || semanticHash || null,
           current: null,
           changed: false,
-          checked: false,
-          bypassed: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+          checked: true,
+          bypassed: false,
         },
         decision: {
           shouldRunAi: false,
           reason: null,
-          bypassedHash: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
-          bypassedCooldown: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
-          hashChecked: sourceRefreshAiTrigger !== AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+          bypassedHash: false,
+          bypassedCooldown: false,
+          hashChecked: true,
           cooldownChecked: false,
         },
         aiRun: {
@@ -13532,6 +14044,14 @@ function App() {
       refreshInProgress: true,
       lastRefreshReason: reason,
       partialFailureSources: [],
+      sourceAttemptStatusBySource: createSourceAttemptStatuses(
+        Object.fromEntries(
+          SOURCE_REFRESH_SOURCE_KEYS.map((key) => [
+            key,
+            { attempted: true, success: false, completedAt: null, error: null },
+          ]),
+        ),
+      ),
     }))
 
     if (!isJoiningExistingRefresh) {
@@ -13582,9 +14102,9 @@ function App() {
           ? {
               shouldRunAi: false,
               reason: 'blocked_missing_openai_config',
-              bypassedHash: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
-              bypassedCooldown: sourceRefreshAiTrigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
-              hashChecked: sourceRefreshAiTrigger !== AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh,
+              bypassedHash: false,
+              bypassedCooldown: false,
+              hashChecked: true,
               cooldownChecked: false,
             }
           : undefined,
@@ -13607,6 +14127,19 @@ function App() {
         partialFailureSources: offlineSummary.failedSources,
         sourceStatusBySource: getRefreshSourceStatuses(sourceStateMap),
         sourceHashBySource: sourceHashesRef.current,
+        sourceAttemptStatusBySource: createSourceAttemptStatuses(
+          Object.fromEntries(
+            SOURCE_REFRESH_SOURCE_KEYS.map((key) => [
+              key,
+              {
+                attempted: false,
+                success: false,
+                completedAt: null,
+                error: 'Local backend is offline.',
+              },
+            ]),
+          ),
+        ),
         snapshotHash: snapshotHashRef.current,
         snapshotChanged: false,
         sourceSemanticDiffSummary: 'Refresh skipped because the local backend is offline.',
@@ -13649,7 +14182,7 @@ function App() {
       : 'success'
 
     maybeLogSourceApiResponseDiagnostic(sourceApiResponseDiagnostic)
-    applySourceRefreshSummary(sourceRefreshSummary, { sourceHashChangedBySource })
+    applySourceRefreshSummary(sourceRefreshSummary)
     setSheetsRefreshDiagnostic((currentDiagnostic) => ({
       ...currentDiagnostic,
       sheetsRefreshCompletedAt: completedAt.toISOString(),
@@ -13710,6 +14243,10 @@ function App() {
       sourceStatusBySource: getRefreshSourceStatuses(nextSourceStateMap),
       sourceHashBySource: nextSourceHashes,
       sourceHashChangedBySource,
+      sourceAttemptStatusBySource: buildSourceAttemptStatusesFromResults(
+        sourceRefreshSummary.results,
+        completedAt.toISOString(),
+      ),
       snapshotHash: nextSnapshotHash,
       snapshotChanged,
       partialFailureSources: sourceRefreshSummary.failedSources,
@@ -14610,6 +15147,7 @@ function App() {
       </div>
 
       <DataSourcesPanel
+        aiContextMemory={aiContextMemory}
         aiPreferenceProfile={aiPreferenceProfile}
         autoDailyBriefingState={autoDailyBriefingState}
         background={currentBackground}
@@ -14623,6 +15161,11 @@ function App() {
         backendStatus={backendStatus}
         devShowAiRefreshHealth={devShowAiRefreshHealth}
         isOpen={isSourcesPanelOpen}
+        onAiContextMemoryAdd={handleAiContextMemoryAdd}
+        onAiContextMemoryDelete={handleAiContextMemoryDelete}
+        onAiContextMemoryManualChange={handleAiContextMemoryManualChange}
+        onAiContextMemoryPreferenceChange={handleAiContextMemoryPreferenceChange}
+        onAiContextMemoryUpdate={handleAiContextMemoryUpdate}
         onAiPreferenceChange={handleAiPreferenceChange}
         onAutoDailyBriefingChange={handleAutoDailyBriefingSettingChange}
         onBackgroundPreferenceChange={handleBackgroundPreferenceChange}
