@@ -7553,8 +7553,9 @@ function App() {
         mandatoryTargetIds: mandatoryAiTargetIds,
         mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
         maxInlineInsights: aiInputDiagnostic.maxInlineInsights,
+        userMemoryContext: aiMemoryPromptContext.promptText,
       }),
-    [allTabSuggestions, aiInputDiagnostic.maxInlineInsights, aiInsightInput.mandatoryInsightTargets, cachedAiOutput, mandatoryAiTargetIds],
+    [allTabSuggestions, aiInputDiagnostic.maxInlineInsights, aiInsightInput.mandatoryInsightTargets, aiMemoryPromptContext.promptText, cachedAiOutput, mandatoryAiTargetIds],
   )
   const aiCreatedCardSuppressionResult = useMemo(
     () => getAiCreatedCardSuppressionResult(normalizedAiOutput, allTabSuggestions),
@@ -7731,9 +7732,11 @@ function App() {
       attachAIInsightsToCards(allTabSuggestions, renderableAiOutput.cardInsights, {
         cacheHit: aiOutputUsedFromCache,
         generatedAt: aiInsightCache.generatedAt,
+        userMemoryContext: aiMemoryPromptContext.promptText,
       }),
     [
       aiInsightCache.generatedAt,
+      aiMemoryPromptContext.promptText,
       aiOutputUsedFromCache,
       allTabSuggestions,
       renderableAiOutput.cardInsights,
@@ -8791,6 +8794,7 @@ function App() {
           mandatoryTargetIds: mandatoryAiTargetIds,
           mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
           maxInlineInsights: aiInputDiagnostic.maxInlineInsights,
+          userMemoryContext: aiMemoryPromptContext.promptText,
         })
         const validationCompletedAt = new Date().toISOString()
         const devForcedAiFailure = import.meta.env?.DEV
@@ -9288,6 +9292,7 @@ function App() {
       aiInlineFixtureResult.enabled,
       aiInputDiagnostic.includedCardsCount,
       aiInputDiagnostic.maxInlineInsights,
+      aiMemoryPromptContext.promptText,
       aiSemanticDiff,
       aiUsageSettings,
       allTabSuggestions,
@@ -11648,9 +11653,28 @@ function App() {
       duplicateScheduledItems: todayDailyPlanValidation.duplicateScheduledItems ?? [],
       durationCapViolations: todayDailyPlanValidation.durationCapViolations ?? [],
       openRecoveryBlocks: scheduleValidationOpenRecoveryBlocks,
+      unexplainedGaps: todayDailyPlanValidation.unexplainedGaps ?? [],
+      unsupportedEventMentions: todayDailyPlanValidation.unsupportedEventMentions ?? [],
+      briefValidation: todayDailyPlanValidation.briefValidation ?? {
+        passed: true,
+        issues: [],
+        repairedBrief: null,
+      },
+      contextOverridesApplied: todayDailyPlanValidation.contextOverridesApplied ?? [],
       repairsApplied: scheduleValidationRepairsApplied,
       fallbackUsed: Boolean(todayDailyPlanValidation.fallbackUsed),
       invalidRenderBlocked: scheduleValidationInvalidRenderBlocked,
+    }
+    const contextOverrideDiagnostic = {
+      overrides: (todayDailyPlanValidation.contextOverridesApplied ?? []).map((override) => ({
+        sourceItemId: override.sourceItemId ?? null,
+        title: String(override.title ?? ''),
+        overrideType: override.overrideType ?? 'completed',
+        sourceStatus: override.sourceStatus ?? null,
+        contextStatus: String(override.contextStatus ?? ''),
+        applied: Boolean(override.applied),
+        reason: String(override.reason ?? ''),
+      })),
     }
     const finalDailyBrief = compactDiagnosticText(todayDailyPlan?.brief)
     const scheduleRowText = finalDailyScheduleRows.map((item) => compactDiagnosticText(item.title)).join(' ')
@@ -12819,6 +12843,7 @@ function App() {
     window.__NORTHLINE_AI_REFRESH_ATTEMPT_LOG__ = cloneDiagnosticValue(aiRefreshAttemptLogRef.current)
     window.__NORTHLINE_AI_CARD_SELECTION_DIAGNOSTIC__ = aiCardSelectionDiagnostic
     window.__NORTHLINE_SCHEDULE_VALIDATION_DIAGNOSTIC__ = scheduleValidationDiagnostic
+    window.__NORTHLINE_CONTEXT_OVERRIDE_DIAGNOSTIC__ = contextOverrideDiagnostic
     window.__NORTHLINE_SETTINGS_DIAGNOSTIC__ = settingsDiagnostic
     window.__NORTHLINE_AI_MEMORY_DIAGNOSTIC__ = aiMemoryDiagnostic
     window.__NORTHLINE_SOURCE_REFRESH_DIAGNOSTIC__ = buildNorthlineSourceRefreshDiagnostic(
@@ -14863,6 +14888,7 @@ function App() {
           mandatoryTargetIds: mandatoryAiTargetIds,
           mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
           maxInlineInsights: currentInputDiagnostic.maxInlineInsights,
+          userMemoryContext: aiMemoryPromptContext.promptText,
         })
         const result = {
           currentLocalDate,
@@ -14925,6 +14951,7 @@ function App() {
           mandatoryTargetIds: mandatoryAiTargetIds,
           mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
           maxInlineInsights: currentInputDiagnostic.maxInlineInsights,
+          userMemoryContext: aiMemoryPromptContext.promptText,
         })
         const contractDiagnostic = getTodayScheduleContractDiagnostic(rawOutput, {
           requiredCardId: todayCardId,
@@ -15061,6 +15088,7 @@ function App() {
           mandatoryTargetIds: mandatoryAiTargetIds,
           mandatoryTargets: aiInsightInput.mandatoryInsightTargets,
           maxInlineInsights: currentInputDiagnostic.maxInlineInsights,
+          userMemoryContext: aiMemoryPromptContext.promptText,
         })
         const contractDiagnostic = getTodayScheduleContractDiagnostic(rawOutput, {
           requiredCardId: todayCardId,
@@ -15132,6 +15160,7 @@ function App() {
   }, [
     aiInsightInput.localDate,
     aiInsightInput.currentAiTargets?.todaySchedule?.cardId,
+    aiMemoryPromptContext.promptText,
     currentAIInsightInputSummary,
     handleRefreshAiInsights,
     aiInsightInput.mandatoryInsightTargets,

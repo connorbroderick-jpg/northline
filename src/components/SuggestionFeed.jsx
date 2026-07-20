@@ -321,8 +321,17 @@ function normalizeCardKind(value) {
 
 function getExplicitCardKind(suggestion = {}) {
   const cardType = normalizeCardKind(suggestion.cardType)
+  const scheduleKind = normalizeCardKind(suggestion.sourcePayload?.scheduleKind)
 
-  if (cardType === 'daily_schedule' || cardType === 'today_schedule') {
+  if (
+    cardType === 'daily_schedule' ||
+    cardType === 'today_schedule' ||
+    scheduleKind === 'today' ||
+    (
+      /^schedule-today-/i.test(String(suggestion.id ?? '')) &&
+      Boolean(suggestion.sourcePayload?.scheduleContext?.today)
+    )
+  ) {
     return 'today_schedule'
   }
 
@@ -340,12 +349,6 @@ function getExplicitCardKind(suggestion = {}) {
 
   if (cardType === 'schedule' && !isDailyAiBriefingV2Card(suggestion)) {
     return 'focus_block'
-  }
-
-  const scheduleKind = normalizeCardKind(suggestion.sourcePayload?.scheduleKind)
-
-  if (scheduleKind === 'today') {
-    return 'today_schedule'
   }
 
   if (scheduleKind === 'candidate_block') {
@@ -1579,6 +1582,177 @@ function repairDisplaySchedulePriority(items, suggestion) {
   return { items: repairedItems, repaired: true }
 }
 
+function getDisplayScheduleContext(suggestion) {
+  return suggestion?.sourcePayload?.scheduleContext ?? {}
+}
+
+function getDisplayUsableBlocks(suggestion) {
+  const blocks = getDisplayScheduleContext(suggestion)?.today?.openBlocks ?? []
+
+  return (Array.isArray(blocks) ? blocks : [])
+    .map((block) => {
+      const range = splitTimeRangeLabel(block.localRange)
+      const start = cleanDisplayText(block.startLocal || range?.startLabel)
+      const end = cleanDisplayText(block.endLocal || range?.endLabel)
+      const endMeridiem = getMeridiem(end)
+      const startMinutes = parseClockLabelToMinutes(start, getMeridiem(start) || endMeridiem)
+      const endMinutes = parseClockLabelToMinutes(end, endMeridiem)
+
+      return {
+        start,
+        end,
+        startMinutes,
+        endMinutes,
+      }
+    })
+    .filter((block) => block.startMinutes !== null && block.endMinutes !== null && block.endMinutes > block.startMinutes)
+}
+
+function getDisplayOpenLabel(startMinutes, endMinutes) {
+  const duration = endMinutes - startMinutes
+
+  if (endMinutes >= 22 * 60 && duration <= 45) {
+    return 'Wind down'
+  }
+
+  if (duration <= 45) {
+    return 'Light reset'
+  }
+
+  return 'Free evening / personal time'
+}
+
+function isDisplayOpenRow(title = '') {
+  return /\b(open|free|personal time|recovery|wind down|reset|optional|buffer|light)\b/i.test(String(title ?? ''))
+}
+
+function getDisplayScheduleMinutes(item = {}) {
+  const endMeridiem = getMeridiem(item.end)
+  const startMinutes = item.startMinutes ?? parseClockLabelToMinutes(item.start, getMeridiem(item.start) || endMeridiem)
+  const endMinutes = item.endMinutes ?? parseClockLabelToMinutes(item.end, endMeridiem)
+
+  return {
+    startMinutes,
+    endMinutes,
+  }
+}
+
+function formatMinutesAsClockLabel(totalMinutes) {
+  if (!Number.isFinite(totalMinutes)) {
+    return ''
+  }
+
+  const normalizedMinutes = ((Math.round(totalMinutes) % 1440) + 1440) % 1440
+  const hour24 = Math.floor(normalizedMinutes / 60)
+  const minute = normalizedMinutes % 60
+  const meridiem = hour24 >= 12 ? 'PM' : 'AM'
+  const hour12 = hour24 % 12 || 12
+
+  return `${hour12}:${String(minute).padStart(2, '0')} ${meridiem}`
+}
+
+function repairDisplayScheduleCoherence(items = [], suggestion) {
+  let repairedItems = items
+    .map((item) => {
+      const minutes = getDisplayScheduleMinutes(item)
+      const unsupportedEvent = /\b(brown event|optional event|event if energy)\b/i.test(item.title)
+
+      if (!unsupportedEvent) {
+        return {
+          ...item,
+          ...minutes,
+        }
+      }
+
+      return {
+        ...item,
+        ...minutes,
+        title: getDisplayOpenLabel(minutes.startMinutes, minutes.endMinutes),
+        kind: 'optional',
+      }
+    })
+    .filter((item) => item.startMinutes !== null && item.endMinutes !== null && item.endMinutes > item.startMinutes)
+
+  for (const block of getDisplayUsableBlocks(suggestion)) {
+    const overlappingRows = repairedItems
+      .filter((item) => item.startMinutes < block.endMinutes && item.endMinutes > block.startMinutes)
+      .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+    let cursor = block.startMinutes
+
+    for (const row of overlappingRows) {
+      const rowStart = Math.max(block.startMinutes, row.startMinutes)
+      const rowEnd = Math.min(block.endMinutes, row.endMinutes)
+
+      if (rowStart - cursor > 30) {
+        repairedItems.push({
+          start: formatMinutesAsClockLabel(cursor),
+          end: formatMinutesAsClockLabel(rowStart),
+          title: getDisplayOpenLabel(cursor, rowStart),
+          kind: 'optional',
+          locked: false,
+          startMinutes: cursor,
+          endMinutes: rowStart,
+        })
+      }
+
+      if (rowEnd > cursor) {
+        cursor = rowEnd
+      }
+    }
+
+    if (block.endMinutes - cursor > 30) {
+      repairedItems.push({
+        start: formatMinutesAsClockLabel(cursor),
+        end: formatMinutesAsClockLabel(block.endMinutes),
+        title: getDisplayOpenLabel(cursor, block.endMinutes),
+        kind: 'optional',
+        locked: false,
+        startMinutes: cursor,
+        endMinutes: block.endMinutes,
+      })
+    }
+  }
+
+  return repairedItems
+    .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+    .map((item) => ({
+      start: item.start,
+      end: item.end,
+      title: item.title,
+      kind: item.kind,
+      locked: Boolean(item.locked),
+    }))
+}
+
+function getDisplayScheduleBackedBrief(brief = '', items = []) {
+  const text = cleanDisplayText(brief)
+  const rowText = items.map((item) => item.title).join(' ')
+  const hasContradiction =
+    /\breserved for\b/i.test(text) ||
+    (/\bbrown event\b/i.test(text) && !/\bbrown event\b/i.test(rowText)) ||
+    (/\blaundry\b/i.test(text) && !/\blaundry\b/i.test(rowText))
+
+  if (!hasContradiction) {
+    return text
+  }
+
+  const locked = items.find((item) => item.locked)?.title
+  const meals = items.filter((item) => item.kind === 'meal').map((item) => item.title)
+  const work = items
+    .filter((item) => !item.locked && !['meal', 'optional', 'buffer'].includes(item.kind) && !isDisplayOpenRow(item.title))
+    .map((item) => item.title)
+  const hasOpen = items.some((item) => item.kind === 'optional' || isDisplayOpenRow(item.title))
+  const parts = [
+    locked ? `${locked} anchors the fixed part of the day.` : '',
+    [...new Set([...meals, ...work])].length
+      ? `Use the remaining rows for ${[...new Set([...meals, ...work])].slice(0, 4).join(', ')}.`
+      : '',
+    hasOpen ? 'Keep the explicit open time genuinely flexible.' : '',
+  ].filter(Boolean)
+
+  return cleanDisplayText(parts.join(' '))
+}
+
 function getAiDailySchedulePlan(suggestion) {
   const plan = getAiEnhancements(suggestion).aiDailySchedulePlan
 
@@ -1600,13 +1774,15 @@ function getAiDailySchedulePlan(suggestion) {
     .filter((item) => item.start && item.end && item.title)
 
   const priorityRepair = repairDisplaySchedulePriority(items, suggestion)
+  const coherentItems = repairDisplayScheduleCoherence(priorityRepair.items, suggestion)
+  const brief = priorityRepair.repaired
+    ? 'Overdue source-backed work stays ahead of optional recovery; quick P1 admin is grouped and the longest block stays on Learn Python.'
+    : cleanDisplayText(plan.brief)
 
-  return items.length
+  return coherentItems.length
     ? {
-        brief: priorityRepair.repaired
-          ? 'Overdue source-backed work stays ahead of optional recovery; quick P1 admin is grouped and the longest block stays on Learn Python.'
-          : cleanDisplayText(plan.brief),
-        items: priorityRepair.items,
+        brief: getDisplayScheduleBackedBrief(brief, coherentItems),
+        items: coherentItems,
         validationDiagnostic: plan.validationDiagnostic ?? null,
       }
     : null
