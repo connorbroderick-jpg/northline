@@ -627,10 +627,16 @@ function normalizeTodoistPriority(rawPriority) {
   const raw = Number(rawPriority)
   const safeRaw = Number.isFinite(raw) ? Math.min(4, Math.max(1, Math.round(raw))) : 1
   const rank = 5 - safeRaw
+  const userFacingPriority =
+    safeRaw >= 4 ? 'Urgent'
+      : safeRaw === 3 ? 'High priority'
+        : safeRaw === 2 ? 'Medium priority'
+          : 'Low priority'
 
   return {
     rawPriority: safeRaw,
     normalizedPriority: `P${rank}`,
+    userFacingPriority,
     rank,
     isHighPriority: rank === 1,
   }
@@ -844,6 +850,7 @@ function normalizeTodoistTasks(todoistSnapshot = {}, now = new Date()) {
         priority: priorityModel.rank,
         rawPriority: priorityModel.rawPriority,
         normalizedPriority: priorityModel.normalizedPriority,
+        userFacingPriority: priorityModel.userFacingPriority,
         normalizedPriorityRank: priorityModel.rank,
         status: cleanText(task.status ?? 'open', 60) || 'open',
         source: 'Todoist',
@@ -1489,6 +1496,7 @@ function buildRankedSchedulingItems({ events, assignments, projects, adminDeadli
         priority: getPriorityLabel(sourceType === 'todoist' ? (item.normalizedPriority ?? `P${item.priority}`) : item.priority),
         rawPriority: sourceType === 'todoist' ? item.rawPriority ?? null : null,
         normalizedPriority: sourceType === 'todoist' ? item.normalizedPriority ?? `P${item.priority}` : null,
+        userFacingPriority: sourceType === 'todoist' ? item.userFacingPriority ?? null : null,
         scheduledMinutes,
         reason: getRankReason({ item, sourceType, urgencyTier, scheduledMinutes }),
         nextStep: item.nextStep ?? null,
@@ -2001,7 +2009,7 @@ export function buildScheduleEngine({
     .filter((item) => Number(item.priority) <= 1 || item.isWaiting)
     .map((item) => ({
       ...item,
-      timing: item.isWaiting ? 'waiting' : `P${item.priority}`,
+      timing: item.isWaiting ? 'waiting' : (item.userFacingPriority || 'urgent'),
       type: 'todoist',
     }))
     .slice(0, 8)

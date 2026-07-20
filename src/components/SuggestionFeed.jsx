@@ -1766,6 +1766,8 @@ function sanitizeLookAheadNote(note, dayLabel, eventTitles = []) {
   const hasVacationEvent = eventTitles.some((title) => /\b(vacation|travel|trip|montreal)\b/i.test(title))
   const normalizedTemplateNote = withoutEventTitles
     .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/^\+\s*/, '')
+    .replace(/\s+-\s+/g, ', ')
     .trim()
 
   if (/^heavy day\.?$/i.test(normalizedTemplateNote)) {
@@ -1783,6 +1785,15 @@ function sanitizeLookAheadNote(note, dayLabel, eventTitles = []) {
     .replace(/\bthesis defense\b.*$/i, '')
     .replace(/\s*[;,.]\s*$/g, '')
     .trim()
+
+  if (/^shapes the day\b/i.test(sanitized)) {
+    const eventTitle = eventTitles.find(Boolean) || 'The main event'
+    return `${eventTitle} shapes the day, so keep extra work light.`
+  }
+
+  if (sanitized && sanitized.length < 20 && !/\b(rest|open|submit|exam|shift)\b/i.test(sanitized)) {
+    return ''
+  }
 
   return ensureCompleteLookAheadSentence(sanitized)
     .replace(/\s*\(\s*\)/g, '')
@@ -3016,6 +3027,8 @@ function getAiNotificationTemplate(suggestion, base) {
     : []
   const tag = isDailyBrief
     ? 'AI Brief'
+    : aiKind === 'ai_question'
+      ? 'AI Question'
     : aiKind === 'cleanup'
       ? 'AI Cleanup'
       : aiKind === 'pattern'
@@ -6857,6 +6870,7 @@ function SuggestionCard({
   expanded,
   feedbackEntry,
   isFocusActive,
+  onAiQuestionAnswer,
   onDismiss,
   onFeedbackChange,
   onFeedbackClear,
@@ -6870,6 +6884,7 @@ function SuggestionCard({
   suggestion,
 }) {
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false)
+  const [questionAnswer, setQuestionAnswer] = useState('')
   const [scheduleSubtitleNow, setScheduleSubtitleNow] = useState(() => new Date())
   const cardRef = useRef(null)
   const DismissIcon = commonIconMap.close
@@ -6881,6 +6896,7 @@ function SuggestionCard({
   const inlineAiInsight = getInlineAiInsightDisplay(suggestion)
   const suppressWaitingAi = shouldSuppressWaitingAiEnhancements(suggestion)
   const isNotificationAiCard = Boolean(suggestion.sourcePayload?.aiGenerated)
+  const isAiQuestionCard = Boolean(suggestion.sourcePayload?.aiQuestion)
   const template = isAiInsight && !isNotificationAiCard ? null : getRoutedNotificationTemplate(suggestion)
   const CategoryIcon = template?.icon || getSuggestionIcon(suggestion) || commonIconMap.panelTitle
   const isBrownEventCard = normalizeCardKind(suggestion.cardType) === 'brown_event'
@@ -6921,7 +6937,9 @@ function SuggestionCard({
         suggestion.aiSuppressionSuggestion
       ),
   )
-  const displayTags = hasAiEnrichment ? [...tags, AI_REVIEWED_TAG] : tags
+  const displayTags = (hasAiEnrichment || isAiQuestionCard)
+    ? [...tags.filter((tag) => tag !== 'AI' && tag !== AI_REVIEWED_TAG), AI_REVIEWED_TAG]
+    : tags
   const rawExpandedSections = template ? makeExpandedSections(template) : getExpandedSections(suggestion)
   const nativeExpandedSections = applyNativeEnhancementsToExpandedSections(suggestion, rawExpandedSections)
   const expandedSections = template ? getPolishedExpandedSections(suggestion, nativeExpandedSections) : nativeExpandedSections
@@ -6961,6 +6979,12 @@ function SuggestionCard({
 
   const handleStartFocus = (options = {}) => {
     onStartFocus(suggestion, options)
+  }
+
+  const handleQuestionAnswerSubmit = (event) => {
+    event.preventDefault()
+    onAiQuestionAnswer?.(suggestion, questionAnswer)
+    setQuestionAnswer('')
   }
 
   useEffect(() => {
@@ -7149,6 +7173,43 @@ function SuggestionCard({
               section={section}
             />
           ))}
+          {isAiQuestionCard ? (
+            <form
+              className="mt-3 rounded-[14px] border border-emerald-100/10 bg-emerald-100/6 p-3"
+              onSubmit={handleQuestionAnswerSubmit}
+              data-no-card-toggle
+            >
+              <label className="block text-xs font-semibold text-emerald-100/82">
+                Save answer to AI context
+                <textarea
+                  className="mt-2 min-h-20 w-full resize-y rounded-xl border border-white/10 bg-black/10 px-3 py-2 text-sm leading-5 text-[color:var(--text-primary)] outline-none placeholder:text-[color:var(--text-soft)] focus:border-emerald-100/25"
+                  value={questionAnswer}
+                  onChange={(event) => setQuestionAnswer(event.target.value)}
+                  placeholder="Type a short answer..."
+                />
+              </label>
+              {suggestion.sourcePayload?.memoryUpdateSuggested ? (
+                <p className="mt-2 text-xs leading-5 text-[color:var(--text-soft)]">
+                  Suggested context update: {suggestion.sourcePayload.memoryUpdateSuggested}
+                </p>
+              ) : null}
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  type="submit"
+                  className="rounded-full border border-emerald-100/15 bg-emerald-100/10 px-3 py-2 text-xs font-medium text-[color:var(--text-primary)] transition duration-200 hover:border-emerald-100/25"
+                >
+                  Save to AI context
+                </button>
+                <button
+                  type="button"
+                  className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+                  onClick={handleDismiss}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </form>
+          ) : null}
           {sourceUrl ? (
             <div
               className="mt-3 flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 border-t border-white/8 pt-2.5 text-[11px] leading-4 text-[color:var(--text-soft)] [overflow-wrap:anywhere]"
@@ -7197,6 +7258,7 @@ const MemoizedSuggestionCard = memo(SuggestionCard, (previousProps, nextProps) =
   previousProps.expanded === nextProps.expanded &&
   previousProps.feedbackEntry === nextProps.feedbackEntry &&
   previousProps.isFocusActive === nextProps.isFocusActive &&
+  previousProps.onAiQuestionAnswer === nextProps.onAiQuestionAnswer &&
   previousProps.renderIndex === nextProps.renderIndex &&
   previousProps.renderSection === nextProps.renderSection &&
   previousProps.showFeedbackControls === nextProps.showFeedbackControls
@@ -7287,6 +7349,7 @@ function SourceNotificationGroups({
   groupCollapseState,
   isAllSearchActive,
   isFocusActive,
+  onAiQuestionAnswer,
   onDismiss,
   onFeedbackChange,
   onFeedbackClear,
@@ -7325,6 +7388,7 @@ function SourceNotificationGroups({
                   expanded={Boolean(expandedIds?.[suggestion.id])}
                   feedbackEntry={null}
                   isFocusActive={isFocusActive}
+                  onAiQuestionAnswer={onAiQuestionAnswer}
                   onDismiss={() => onDismiss(suggestion)}
                   onFeedbackChange={onFeedbackChange}
                   onFeedbackClear={onFeedbackClear}
@@ -7402,6 +7466,7 @@ export default function SuggestionFeed({
   lastAiRefreshedAt = null,
   onSuggestionsTabChange,
   onAiRefresh,
+  onAiQuestionAnswer,
   onClearSnooze,
   onDismiss,
   onFeedbackChange,
@@ -7971,6 +8036,7 @@ export default function SuggestionFeed({
                 isAllSearchActive={isAllSearchActive}
                 isFocusActive={isFocusActive}
                 onDismiss={onDismiss}
+                onAiQuestionAnswer={onAiQuestionAnswer}
                 onFeedbackChange={onFeedbackChange}
                 onFeedbackClear={onFeedbackClear}
                 onMarkHandled={onMarkHandled}

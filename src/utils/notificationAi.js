@@ -1184,7 +1184,7 @@ export function buildAIInsightInput({
         'Use estimateMinutes and scheduledMinutes. <=120 min urgent work should usually be completed in one day if feasible; larger work gets 60-120 min blocks.',
         'Long work may use multiple blocks with a different 30-60 min task between blocks; avoid excessive context switching.',
         'Todoist P1 is must-schedule when feasible; P2 comes after source-backed overdue/due-today work; P3/P4 are optional filler only.',
-        'Todoist raw priority is reversed: raw 4 means P1 highest, raw 3 means P2, raw 2 means P3, raw 1 means P4 lowest.',
+        'Todoist API priority is inverted: value 4 is highest urgency, value 3 is high, value 2 is medium, and value 1 is low.',
         'Use Todoist duration labels for sizing: Very Quick 10-15, Quick 15-30, Moderate 30-60, Long 60-180, Very Long 180+.',
         'Do not schedule an ambiguous exam as a work block. Timed in-person exams appear only as locked calendar events; schedule review/prep only when backed by topics/study tasks.',
         'All-day events are contextual constraints, not locked timed blocks and not free-day signals. Vacation/travel/family/conference days should keep work light: quick tasks, topic review, light admin, short reading, or rest.',

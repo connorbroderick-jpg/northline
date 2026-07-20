@@ -6,6 +6,7 @@ import {
 } from '../utils/iconMap.js'
 import { AI_PREFERENCE_CONTROLS } from '../utils/aiPreferences.js'
 import { BACKGROUND_MODE_OPTIONS } from '../utils/backgroundPreferences.js'
+import { DEFAULT_AI_CONTEXT_TEXT } from '../utils/aiContextMemory.js'
 
 const SOURCE_ORDER = [
   'Local backend',
@@ -165,7 +166,7 @@ function SourceMetric({ label, value }) {
   )
 }
 
-function SourceRow({ onConnectWhoop, onDisconnectWhoop, onResetAiUsage, source }) {
+function SourceRow({ onConnectWhoop, onDisconnectWhoop, onResetAiUsage, showMetrics = false, source }) {
   const SourceIcon = getDataSourceIcon(source.name)
   const StatusIcon = getSourceStatusIcon(source.status)
   const displayName = source.displayName ?? source.name
@@ -224,15 +225,17 @@ function SourceRow({ onConnectWhoop, onDisconnectWhoop, onResetAiUsage, source }
         </span>
       </div>
 
-      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)] sm:grid-cols-2">
-        {metrics.map((metric) => (
-          <SourceMetric
-            key={`${source.name}-${metric.label}`}
-            label={metric.label}
-            value={metric.value}
-          />
-        ))}
-      </div>
+      {showMetrics ? (
+        <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)] sm:grid-cols-2">
+          {metrics.map((metric) => (
+            <SourceMetric
+              key={`${source.name}-${metric.label}`}
+              label={metric.label}
+              value={metric.value}
+            />
+          ))}
+        </div>
+      ) : null}
 
       {showResetAiUsage || showWhoopConnect || showWhoopDisconnect ? (
         <div className="mt-4 flex flex-wrap justify-end gap-2">
@@ -309,19 +312,40 @@ function AiPreferencesSection({ profile, onPreferenceChange }) {
   )
 }
 
+function SettingsGroup({ children, description = '', title }) {
+  return (
+    <section className="space-y-3">
+      <div className="px-1">
+        <h3 className="text-sm font-semibold uppercase tracking-[0.2em] text-[color:var(--text-soft)]">
+          {title}
+        </h3>
+        {description ? (
+          <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
+            {description}
+          </p>
+        ) : null}
+      </div>
+      {children}
+    </section>
+  )
+}
+
 function AiContextMemorySection({
   memory,
-  onEntryAdd,
-  onEntryDelete,
-  onEntryUpdate,
-  onManualContextChange,
+  onContextReset,
+  onContextSave,
   onPreferenceChange,
 }) {
-  if (!memory || typeof onManualContextChange !== 'function') {
+  const [draftContext, setDraftContext] = useState(memory?.contextText || DEFAULT_AI_CONTEXT_TEXT)
+
+  if (!memory || typeof onContextSave !== 'function') {
     return null
   }
 
-  const entries = Array.isArray(memory.entries) ? memory.entries : []
+  const savedContext = memory.contextText || DEFAULT_AI_CONTEXT_TEXT
+  const hasUnsavedChanges = draftContext !== savedContext
+  const updatedAt = memory.updatedAt ? formatSyncLabel(memory.updatedAt) : 'Not saved yet'
+  const updatedBy = memory.updatedBy ? String(memory.updatedBy).toUpperCase() : 'SYSTEM'
 
   return (
     <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
@@ -336,15 +360,39 @@ function AiContextMemorySection({
 
       <label className="mt-4 block text-sm text-[color:var(--text-muted)]">
         <span className="mb-2 block text-xs uppercase tracking-[0.18em] text-[color:var(--text-soft)]">
-          Manual context
+          Editable context
         </span>
         <textarea
-          className="min-h-28 w-full resize-y rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-sm leading-6 text-[color:var(--text-primary)] outline-none transition duration-200 placeholder:text-[color:var(--text-soft)] focus:border-white/22"
-          value={memory.manualContext ?? ''}
-          onChange={(event) => onManualContextChange(event.target.value)}
-          placeholder="Recovering from backpacking trip; keep plans light through Jul 17."
+          className="min-h-44 w-full resize-y rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-sm leading-6 text-[color:var(--text-primary)] outline-none transition duration-200 placeholder:text-[color:var(--text-soft)] focus:border-white/22"
+          value={draftContext}
+          onChange={(event) => setDraftContext(event.target.value)}
+          placeholder={DEFAULT_AI_CONTEXT_TEXT}
         />
       </label>
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          className="rounded-full border border-white/10 bg-white/8 px-3 py-2 text-xs font-medium text-[color:var(--text-primary)] transition duration-200 hover:border-white/20 disabled:cursor-not-allowed disabled:opacity-45"
+          onClick={() => onContextSave(draftContext)}
+          disabled={!hasUnsavedChanges}
+        >
+          Save context
+        </button>
+        <button
+          type="button"
+          className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+          onClick={() => {
+            setDraftContext(DEFAULT_AI_CONTEXT_TEXT)
+            onContextReset?.()
+          }}
+        >
+          Reset to default
+        </button>
+        <span className="text-xs text-[color:var(--text-soft)]">
+          Last updated: {updatedAt} / {updatedBy}
+        </span>
+      </div>
 
       <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)]">
         <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)]">
@@ -366,72 +414,65 @@ function AiContextMemorySection({
           <span>Allow AI-suggested memory</span>
         </label>
       </div>
-
-      <div className="mt-4 flex items-center justify-between gap-3">
-        <h4 className="text-sm font-semibold text-[color:var(--text-primary)]">
-          Short-lived memory
-        </h4>
-        <button
-          type="button"
-          className="rounded-full border border-white/10 px-3 py-2 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
-          onClick={() => onEntryAdd?.()}
-        >
-          Add memory
-        </button>
-      </div>
-
-      <div className="mt-3 grid gap-2">
-        {entries.length ? entries.map((entry) => (
-          <article key={entry.id} className="rounded-2xl border border-white/10 bg-white/6 p-3">
-            <input
-              className="w-full rounded-xl border border-white/10 bg-black/10 px-3 py-2 text-sm text-[color:var(--text-primary)] outline-none focus:border-white/22"
-              value={entry.text}
-              onChange={(event) => onEntryUpdate?.(entry.id, { text: event.target.value })}
-            />
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <input
-                type="date"
-                className="rounded-xl border border-white/10 bg-black/10 px-3 py-2 text-xs text-[color:var(--text-muted)] outline-none focus:border-white/22"
-                value={entry.expiresAt ?? ''}
-                onChange={(event) => onEntryUpdate?.(entry.id, { expiresAt: event.target.value })}
-                aria-label="Memory expiration date"
-              />
-              <label className="flex items-center gap-2 text-xs text-[color:var(--text-muted)]">
-                <input
-                  type="checkbox"
-                  className="h-4 w-4 accent-[color:var(--icon-primary)]"
-                  checked={entry.enabled !== false}
-                  onChange={(event) => onEntryUpdate?.(entry.id, { enabled: event.target.checked })}
-                />
-                Enabled
-              </label>
-              <span className="text-xs text-[color:var(--text-soft)]">
-                {entry.source === 'ai_suggested' ? 'AI suggested' : 'Manual'}
-              </span>
-              <button
-                type="button"
-                className="ml-auto rounded-full border border-white/10 px-3 py-1.5 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
-                onClick={() => onEntryDelete?.(entry.id)}
-              >
-                Delete
-              </button>
-            </div>
-          </article>
-        )) : (
-          <p className="rounded-2xl border border-white/10 bg-white/5 px-3 py-3 text-sm text-[color:var(--text-soft)]">
-            No short-lived memory entries yet.
-          </p>
-        )}
-      </div>
     </section>
+  )
+}
+
+function DeveloperDiagnosticsSection({
+  devShowAiRefreshHealth,
+  onConnectWhoop,
+  onDevShowAiRefreshHealthChange,
+  onDisconnectWhoop,
+  onResetAiUsage,
+  panelSources,
+}) {
+  return (
+    <details className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <summary className="cursor-pointer text-sm font-semibold text-[color:var(--text-primary)]">
+        Developer / Diagnostics
+      </summary>
+      <p className="mt-2 text-sm leading-6 text-[color:var(--text-muted)]">
+        Technical source metrics and developer-only refresh controls.
+      </p>
+
+      {import.meta.env?.DEV ? (
+        <label className="mt-4 flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-sm text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]">
+          <input
+            type="checkbox"
+            className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
+            checked={Boolean(devShowAiRefreshHealth)}
+            onChange={(event) => onDevShowAiRefreshHealthChange?.(event.target.checked)}
+          />
+          <span>
+            <span className="block text-[color:var(--text-primary)]">
+              Show AI Refresh Health
+            </span>
+            <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
+              Shows the floating AI refresh diagnostic panel.
+            </span>
+          </span>
+        </label>
+      ) : null}
+
+      <div className="mt-4 grid gap-3">
+        {panelSources.map((source) => (
+          <SourceRow
+            key={`diagnostic-${source.name}`}
+            onConnectWhoop={onConnectWhoop}
+            onDisconnectWhoop={onDisconnectWhoop}
+            onResetAiUsage={onResetAiUsage}
+            showMetrics
+            source={source}
+          />
+        ))}
+      </div>
+    </details>
   )
 }
 
 function AutomationSettingsSection({
   autoDailyBriefingState,
-  devShowAiRefreshHealth,
   onAutoDailyBriefingChange,
-  onDevShowAiRefreshHealthChange,
   onSourceAutoRefreshChange,
   sourceAutoRefreshState,
 }) {
@@ -494,24 +535,6 @@ function AutomationSettingsSection({
           </span>
         </label>
 
-        {import.meta.env?.DEV ? (
-          <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]">
-            <input
-              type="checkbox"
-              className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
-              checked={Boolean(devShowAiRefreshHealth)}
-              onChange={(event) => onDevShowAiRefreshHealthChange?.(event.target.checked)}
-            />
-            <span>
-              <span className="block text-[color:var(--text-primary)]">
-                Developer: Show AI Refresh Health
-              </span>
-              <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
-                Shows the floating AI refresh diagnostic panel.
-              </span>
-            </span>
-          </label>
-        ) : null}
       </div>
     </section>
   )
@@ -925,11 +948,9 @@ export default function DataSourcesPanel({
   isOpen,
   onClose,
   onAiPreferenceChange,
-  onAiContextMemoryAdd,
-  onAiContextMemoryDelete,
-  onAiContextMemoryManualChange,
+  onAiContextMemoryReset,
+  onAiContextMemorySave,
   onAiContextMemoryPreferenceChange,
-  onAiContextMemoryUpdate,
   onAutoDailyBriefingChange,
   onDevShowAiRefreshHealthChange,
   onPinCurrentWallpaper,
@@ -972,15 +993,14 @@ export default function DataSourcesPanel({
               <div className="flex items-center gap-2 text-[color:var(--icon-primary)]">
                 {createElement(PanelIcon, { className: 'h-[18px] w-[18px]', strokeWidth: 1.8 })}
                 <p className="text-xs uppercase tracking-[0.24em] text-[color:var(--text-soft)]">
-                  Data sources
+                  Settings
                 </p>
               </div>
               <h2 className="mt-3 font-[var(--font-display)] text-3xl font-semibold tracking-[-0.03em] text-[color:var(--text-primary)]">
-                Source status.
+                Settings.
               </h2>
               <p className="mt-2 max-w-lg text-sm leading-6 text-[color:var(--text-muted)]">
-                Live integrations, local settings, and source health in one place. Missing
-                sources stay clearly marked instead of creating fake evidence.
+                Core preferences, AI context, and live source status in one place.
               </p>
             </div>
 
@@ -996,54 +1016,66 @@ export default function DataSourcesPanel({
           </div>
 
           <div className="signal-scrollbar flex-1 space-y-3 overflow-y-auto px-5 py-5 sm:px-6">
-            <BackgroundSettingsSection
-              background={background}
-              onPinCurrentWallpaper={onPinCurrentWallpaper}
-              onPinSavedWallpaper={onPinSavedWallpaper}
-              onPreferenceChange={onBackgroundPreferenceChange}
-              onRefresh={onBackgroundRefresh}
-              onRemoveSavedWallpaper={onRemoveSavedWallpaper}
-              onSaveCurrentWallpaper={onSaveCurrentWallpaper}
-              onSetSavedWallpaperCurrent={onSetSavedWallpaperCurrent}
-              onUnpinWallpaper={onUnpinWallpaper}
-              preferences={backgroundPreferences}
-              refreshState={backgroundRefreshState}
-            />
-
-            <AutomationSettingsSection
-              autoDailyBriefingState={autoDailyBriefingState}
-              devShowAiRefreshHealth={devShowAiRefreshHealth}
-              onAutoDailyBriefingChange={onAutoDailyBriefingChange}
-              onDevShowAiRefreshHealthChange={onDevShowAiRefreshHealthChange}
-              onSourceAutoRefreshChange={onSourceAutoRefreshChange}
-              sourceAutoRefreshState={sourceAutoRefreshState}
-            />
-
-            <DesktopSettingsSection />
-
-            <AiPreferencesSection
-              onPreferenceChange={onAiPreferenceChange}
-              profile={aiPreferenceProfile}
-            />
-
-            <AiContextMemorySection
-              memory={aiContextMemory}
-              onEntryAdd={onAiContextMemoryAdd}
-              onEntryDelete={onAiContextMemoryDelete}
-              onEntryUpdate={onAiContextMemoryUpdate}
-              onManualContextChange={onAiContextMemoryManualChange}
-              onPreferenceChange={onAiContextMemoryPreferenceChange}
-            />
-
-            {panelSources.map((source) => (
-              <SourceRow
-                key={source.name}
-                onConnectWhoop={onConnectWhoop}
-                onDisconnectWhoop={onDisconnectWhoop}
-                onResetAiUsage={onResetAiUsage}
-                source={source}
+            <SettingsGroup title="General">
+              <BackgroundSettingsSection
+                background={background}
+                onPinCurrentWallpaper={onPinCurrentWallpaper}
+                onPinSavedWallpaper={onPinSavedWallpaper}
+                onPreferenceChange={onBackgroundPreferenceChange}
+                onRefresh={onBackgroundRefresh}
+                onRemoveSavedWallpaper={onRemoveSavedWallpaper}
+                onSaveCurrentWallpaper={onSaveCurrentWallpaper}
+                onSetSavedWallpaperCurrent={onSetSavedWallpaperCurrent}
+                onUnpinWallpaper={onUnpinWallpaper}
+                preferences={backgroundPreferences}
+                refreshState={backgroundRefreshState}
               />
-            ))}
+              <DesktopSettingsSection />
+            </SettingsGroup>
+
+            <SettingsGroup title="AI">
+              <AiPreferencesSection
+                onPreferenceChange={onAiPreferenceChange}
+                profile={aiPreferenceProfile}
+              />
+              <AutomationSettingsSection
+                autoDailyBriefingState={autoDailyBriefingState}
+                onAutoDailyBriefingChange={onAutoDailyBriefingChange}
+                onSourceAutoRefreshChange={onSourceAutoRefreshChange}
+                sourceAutoRefreshState={sourceAutoRefreshState}
+              />
+            </SettingsGroup>
+
+            <SettingsGroup title="AI Context & Memory">
+              <AiContextMemorySection
+                key={`${aiContextMemory?.updatedAt ?? ''}:${aiContextMemory?.contextText ?? ''}`}
+                memory={aiContextMemory}
+                onContextReset={onAiContextMemoryReset}
+                onContextSave={onAiContextMemorySave}
+                onPreferenceChange={onAiContextMemoryPreferenceChange}
+              />
+            </SettingsGroup>
+
+            <SettingsGroup title="Sources / Integrations">
+              {panelSources.map((source) => (
+                <SourceRow
+                  key={source.name}
+                  onConnectWhoop={onConnectWhoop}
+                  onDisconnectWhoop={onDisconnectWhoop}
+                  onResetAiUsage={onResetAiUsage}
+                  source={source}
+                />
+              ))}
+            </SettingsGroup>
+
+            <DeveloperDiagnosticsSection
+              devShowAiRefreshHealth={devShowAiRefreshHealth}
+              onConnectWhoop={onConnectWhoop}
+              onDevShowAiRefreshHealthChange={onDevShowAiRefreshHealthChange}
+              onDisconnectWhoop={onDisconnectWhoop}
+              onResetAiUsage={onResetAiUsage}
+              panelSources={panelSources}
+            />
           </div>
         </section>
       </div>

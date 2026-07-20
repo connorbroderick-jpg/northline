@@ -92,9 +92,12 @@ import {
   buildWhoopSuggestionCards,
 } from './utils/sourceSuggestionCards.js'
 import {
+  appendAiContextMemoryLine,
   buildAiMemoryPromptContext,
   loadAiContextMemory,
+  resetAiContextMemory,
   saveAiContextMemory,
+  updateAiContextText,
 } from './utils/aiContextMemory.js'
 import {
   formatWeatherLocationLabel,
@@ -1045,9 +1048,21 @@ function sanitizeDiagnosticLookAheadNote(note, dayLabel, eventTitles = []) {
 
   const withoutEventTitles = removeDiagnosticEventTitlesFromLookAheadNote(stripped, eventTitles)
   const sanitized = withoutEventTitles
+    .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/^\+\s*/, '')
+    .replace(/\s+-\s+/g, ', ')
     .replace(/\bthesis defense\b.*$/i, '')
     .replace(/\s*[;,.]\s*$/g, '')
     .trim()
+
+  if (/^shapes the day\b/i.test(sanitized)) {
+    const eventTitle = eventTitles.find(Boolean) || 'The main event'
+    return `${eventTitle} shapes the day, so keep extra work light.`
+  }
+
+  if (sanitized && sanitized.length < 20 && !/\b(rest|open|submit|exam|shift)\b/i.test(sanitized)) {
+    return ''
+  }
 
   return ensureCompleteDiagnosticLookAheadSentence(sanitized)
     .replace(/\s*\(\s*\)/g, '')
@@ -4156,6 +4171,7 @@ function getQuestionCardCandidate(cards = [], memory = {}) {
   }
 
   const backpackingContext = [
+    memory.contextText,
     memory.manualContext,
     ...(memory.entries ?? []).map((entry) => entry.text),
   ].join(' ')
@@ -4244,6 +4260,16 @@ function normalizeTodoistPriorityForDiagnostic(rawPriority) {
   const safeRaw = Number.isFinite(raw) ? Math.min(4, Math.max(1, Math.round(raw))) : 1
 
   return `P${5 - safeRaw}`
+}
+
+function getTodoistUserFacingPriority(rawPriority) {
+  const raw = Number(rawPriority)
+  const safeRaw = Number.isFinite(raw) ? Math.min(4, Math.max(1, Math.round(raw))) : 1
+
+  if (safeRaw >= 4) return 'Urgent'
+  if (safeRaw === 3) return 'High priority'
+  if (safeRaw === 2) return 'Medium priority'
+  return 'Low priority'
 }
 
 function getCardDiagnosticSourceType(card = {}) {
@@ -4377,6 +4403,7 @@ function buildAiCardSelectionDiagnostic({
         title: String(task.content ?? task.title ?? ''),
         rawPriority: Number(task.priority ?? 1) || 1,
         normalizedPriority: normalizeTodoistPriorityForDiagnostic(task.priority),
+        userFacingPriority: getTodoistUserFacingPriority(task.priority),
       })),
     groupedCards: allCards
       .filter((card) => Array.isArray(card.sourcePayload?.groupedMemberIds) && card.sourcePayload.groupedMemberIds.length)
@@ -5569,6 +5596,11 @@ function App() {
     loadAiPreferenceProfile(new Date()),
   )
   const [aiContextMemory, setAiContextMemory] = useState(loadAiContextMemory)
+  const [aiMemoryQuestionUpdate, setAiMemoryQuestionUpdate] = useState({
+    updatedFromQuestion: false,
+    lastQuestionAnswer: null,
+    lastSuggestedMemoryUpdate: null,
+  })
   const [backgroundPreferences, setBackgroundPreferences] = useState(loadBackgroundPreferences)
   const [activeSavedWallpaperId, setActiveSavedWallpaperId] = useState('')
   const [failedWallpaperImageUrl, setFailedWallpaperImageUrl] = useState('')
@@ -6254,7 +6286,7 @@ function App() {
             {
               label: 'Top priority',
               value: todoistPreview.highestPriorityTask
-                ? `${todoistPreview.highestPriorityTask.content} (P${todoistPreview.highestPriorityTask.priority})`
+                ? `${todoistPreview.highestPriorityTask.content} (${getTodoistUserFacingPriority(todoistPreview.highestPriorityTask.priority)})`
                 : 'No task loaded',
             },
           ]
@@ -7503,6 +7535,60 @@ function App() {
       todayKey,
       todoistState.tasks,
     ],
+  )
+  const settingsDiagnostic = useMemo(
+    () => ({
+      sections: [
+        'General',
+        'AI',
+        'AI Context & Memory',
+        'Sources / Integrations',
+        'Developer / Diagnostics',
+      ],
+      developerDiagnosticsCollapsed: true,
+      aiContextMemoryVisible: true,
+      contextTextLength: String(aiContextMemory.contextText ?? '').length,
+      contextUpdatedAt: aiContextMemory.updatedAt ?? null,
+      contextUpdatedBy: aiContextMemory.updatedBy ?? null,
+    }),
+    [aiContextMemory.contextText, aiContextMemory.updatedAt, aiContextMemory.updatedBy],
+  )
+  const aiMemoryDiagnostic = useMemo(
+    () => ({
+      contextTextPresent: Boolean(String(aiContextMemory.contextText ?? '').trim()),
+      contextTextLength: String(aiContextMemory.contextText ?? '').length,
+      includedInPrompt: Boolean(
+        String(aiContextMemory.contextText ?? '').trim() &&
+          aiMemoryPromptContext.promptText.includes(String(aiContextMemory.contextText ?? '').trim()),
+      ),
+      updatedFromQuestion: Boolean(aiMemoryQuestionUpdate.updatedFromQuestion),
+      lastQuestionAnswer: aiMemoryQuestionUpdate.lastQuestionAnswer,
+      lastSuggestedMemoryUpdate: aiMemoryQuestionUpdate.lastSuggestedMemoryUpdate,
+    }),
+    [
+      aiContextMemory.contextText,
+      aiMemoryPromptContext.promptText,
+      aiMemoryQuestionUpdate.lastQuestionAnswer,
+      aiMemoryQuestionUpdate.lastSuggestedMemoryUpdate,
+      aiMemoryQuestionUpdate.updatedFromQuestion,
+    ],
+  )
+  const groupedCardDiagnostic = useMemo(
+    () => ({
+      groupedCards: allTabSuggestions
+        .filter((card) => Array.isArray(card.sourcePayload?.groupedMemberIds) && card.sourcePayload.groupedMemberIds.length)
+        .map((card) => ({
+          id: String(card.id ?? ''),
+          title: String(card.title ?? ''),
+          sourceType: String(card.sourcePayload?.groupSourceType ?? card.sourceMetadata?.sourceType ?? card.cardType ?? ''),
+          deterministic: card.sourcePayload?.deterministicGroup !== false,
+          aiGenerated: Boolean(card.sourcePayload?.aiGenerated),
+          aiBadgeShown: Boolean(card.sourcePayload?.aiGenerated || hasInlineAiInsightFields(card)),
+          memberIds: card.sourcePayload.groupedMemberIds.map((id) => String(id)),
+          groupingReason: String(card.sourcePayload?.reasonGrouped ?? card.inclusionReason ?? ''),
+        })),
+    }),
+    [allTabSuggestions],
   )
   const aiOutputUsedFromCache = Boolean(
     cachedAiOutput &&
@@ -11663,6 +11749,75 @@ function App() {
           : []),
       ],
     }
+    const getLookAheadNoteIssue = (note) => {
+      const text = String(note ?? '').trim()
+
+      if (!text) return ''
+      if (/^note\s*:/i.test(text)) return 'note includes a duplicate Note label'
+      if (/^\+/.test(text)) return 'note starts with a template plus marker'
+      if (/^shapes the day\b/i.test(text)) return 'note starts with a missing-subject fragment'
+      if (/\s+-\s+/.test(text)) return 'note contains awkward template punctuation'
+      if (text.length < 20 && !/\b(rest|open|submit|exam|shift)\b/i.test(text)) return 'note is too short to be useful'
+      if (!/[.!?]$/.test(text)) return 'note appears cut off or lacks terminal punctuation'
+      if (/\b(?:if|when|unless|because|and|or|to|for|with)\.?$/i.test(text)) return 'note ends mid-thought'
+      return ''
+    }
+    const lookAheadTextAwkwardNotes = lookAheadDaysRendered
+      .map((day) => {
+        const note = String(day.note ?? '').trim()
+        const issue = getLookAheadNoteIssue(note)
+
+        return issue
+          ? {
+              day: String(day.label ?? day.date ?? ''),
+              note,
+              issue,
+            }
+          : null
+      })
+      .filter(Boolean)
+    const seenLookAheadNotes = new Set()
+    const duplicateLookAheadNotes = lookAheadDaysRendered
+      .map((day) => {
+        const note = String(day.note ?? '').trim().toLowerCase()
+
+        if (!note) return null
+        if (seenLookAheadNotes.has(note)) {
+          return {
+            day: String(day.label ?? day.date ?? ''),
+            note: String(day.note ?? ''),
+            issue: 'note duplicates an earlier Look Ahead note',
+          }
+        }
+
+        seenLookAheadNotes.add(note)
+        return null
+      })
+      .filter(Boolean)
+    const lookAheadTextDiagnostic = {
+      notesChecked: lookAheadDaysRendered.filter((day) => String(day.note ?? '').trim()).length,
+      awkwardNotesDetected: [
+        ...lookAheadTextAwkwardNotes,
+        ...duplicateLookAheadNotes,
+      ],
+      notesRepairedOrRemoved: [
+      ...lookAheadTextAwkwardNotes,
+      ...duplicateLookAheadNotes,
+      ].map((entry) => {
+        const sourceDay = getDiagnosticLookAheadDays(lookAheadCard ?? {}).find((candidate) =>
+          String(candidate.label ?? candidate.date ?? '') === entry.day,
+        )
+        const eventTitles = (Array.isArray(sourceDay?.calendarEvents) ? sourceDay.calendarEvents : [])
+          .map((event) => compactDiagnosticText(event.title))
+          .filter(Boolean)
+
+        return {
+          day: entry.day,
+          before: entry.note,
+          after: sanitizeDiagnosticLookAheadNote(entry.note, entry.day, eventTitles) || null,
+        }
+      }),
+    }
     const scheduledRowsForContentQuality = todayDailyPlan?.items ?? []
     const scheduledRowsTextForContentQuality = scheduledRowsForContentQuality
       .map((item) => `${item.start ?? ''}-${item.end ?? ''} ${item.title ?? ''}`.trim())
@@ -12454,11 +12609,15 @@ function App() {
     window.__NORTHLINE_AI_REFRESH_RULES_DIAGNOSTIC__ = aiRefreshRulesDiagnostic
     window.__NORTHLINE_AI_REFRESH_ATTEMPT_LOG__ = cloneDiagnosticValue(aiRefreshAttemptLogRef.current)
     window.__NORTHLINE_AI_CARD_SELECTION_DIAGNOSTIC__ = aiCardSelectionDiagnostic
+    window.__NORTHLINE_SETTINGS_DIAGNOSTIC__ = settingsDiagnostic
+    window.__NORTHLINE_AI_MEMORY_DIAGNOSTIC__ = aiMemoryDiagnostic
     window.__NORTHLINE_SOURCE_REFRESH_DIAGNOSTIC__ = buildNorthlineSourceRefreshDiagnostic(
       refreshDiagnostic,
       sourceAutoRefreshState,
     )
     window.__NORTHLINE_AI_QUESTION_DIAGNOSTIC__ = aiQuestionSuggestionResult.diagnostic
+    window.__NORTHLINE_LOOKAHEAD_TEXT_DIAGNOSTIC__ = lookAheadTextDiagnostic
+    window.__NORTHLINE_GROUPED_CARD_DIAGNOSTIC__ = groupedCardDiagnostic
     window.__NORTHLINE_AI_OUTPUT_QUALITY_DIAGNOSTIC__ = aiOutputQualityDiagnostic
     window.__NORTHLINE_AI_CONTENT_QUALITY_DIAGNOSTIC__ = aiContentQualityDiagnostic
     window.__NORTHLINE_AI_REFRESH_CALLER_TRACE__ = aiRefreshCallerTrace
@@ -12533,6 +12692,7 @@ function App() {
     aiEnhancedSourceCards,
     aiGeneratedCards,
     aiCardSelectionDiagnostic,
+    aiMemoryDiagnostic,
     aiInputDiagnostic,
     aiQuestionSuggestionResult.diagnostic,
     aiInsightCache.output,
@@ -12565,6 +12725,7 @@ function App() {
     aiRefinementDiagnostic,
     aiRenderDiagnostic,
     allTabSuggestions,
+    groupedCardDiagnostic,
     mandatoryAiTargetDiagnostic,
     normalizedAiOutput,
     normalizedAiOutput.aiCards.length,
@@ -12580,6 +12741,7 @@ function App() {
     renderableAiOutput.cardInsights,
     renderPerformanceDiagnostic,
     semanticHash,
+    settingsDiagnostic,
     sheetsRefreshDiagnostic,
     sourceAutoRefreshState,
     sourceAutoRefreshState.autoRefreshEnabled,
@@ -12885,13 +13047,6 @@ function App() {
     setLocalActionNotice('AI preference saved.')
   }
 
-  const handleAiContextMemoryManualChange = (manualContext) => {
-    setAiContextMemory((currentMemory) => ({
-      ...currentMemory,
-      manualContext,
-    }))
-  }
-
   const handleAiContextMemoryPreferenceChange = (updates = {}) => {
     setAiContextMemory((currentMemory) => ({
       ...currentMemory,
@@ -12900,38 +13055,70 @@ function App() {
     setLocalActionNotice('AI context setting saved.')
   }
 
-  const handleAiContextMemoryAdd = () => {
-    setAiContextMemory((currentMemory) => ({
-      ...currentMemory,
-      entries: [
-        ...(currentMemory.entries ?? []),
-        {
-          id: `memory-${Date.now()}`,
-          text: '',
-          expiresAt: '',
-          source: 'manual',
-          enabled: true,
-          createdAt: new Date().toISOString(),
-        },
-      ],
-    }))
+  const handleAiContextMemorySave = (contextText) => {
+    setAiContextMemory((currentMemory) =>
+      updateAiContextText(currentMemory, contextText, 'user', new Date()),
+    )
+    setLocalActionNotice('AI context saved.')
   }
 
-  const handleAiContextMemoryUpdate = (entryId, updates = {}) => {
-    setAiContextMemory((currentMemory) => ({
-      ...currentMemory,
-      entries: (currentMemory.entries ?? []).map((entry) =>
-        entry.id === entryId ? { ...entry, ...updates } : entry,
-      ),
-    }))
+  const handleAiContextMemoryReset = () => {
+    setAiContextMemory(resetAiContextMemory(new Date()))
+    setAiMemoryQuestionUpdate({
+      updatedFromQuestion: false,
+      lastQuestionAnswer: null,
+      lastSuggestedMemoryUpdate: null,
+    })
+    setLocalActionNotice('AI context reset.')
   }
 
-  const handleAiContextMemoryDelete = (entryId) => {
-    setAiContextMemory((currentMemory) => ({
-      ...currentMemory,
-      entries: (currentMemory.entries ?? []).filter((entry) => entry.id !== entryId),
-    }))
-    setLocalActionNotice('AI memory entry deleted.')
+  const buildAiQuestionContextLine = (suggestion, answer) => {
+    const question = String(suggestion?.title ?? suggestion?.sourcePayload?.question ?? '').trim()
+    const cleanAnswer = String(answer ?? '').replace(/\s+/g, ' ').trim()
+    const suggested = String(suggestion?.sourcePayload?.memoryUpdateSuggested ?? '').replace(/\s+/g, ' ').trim()
+
+    if (/backpacking|trip|tired|energy/i.test(`${question} ${cleanAnswer}`)) {
+      return cleanAnswer
+        ? `Recovering from backpacking trip; keep plans lighter for the next two days. User answer: ${cleanAnswer}`
+        : 'Recovering from backpacking trip; keep plans lighter for the next two days.'
+    }
+
+    if (/immunization|health forms|tb risk/i.test(`${question} ${cleanAnswer}`)) {
+      return cleanAnswer
+        ? `Brown health forms context: ${cleanAnswer}`
+        : 'Brown health forms need an immunization-record availability check.'
+    }
+
+    if (/breadboard/i.test(`${question} ${cleanAnswer}`)) {
+      return cleanAnswer
+        ? `Breadboard Basics planning preference: ${cleanAnswer}`
+        : 'Breadboard Basics should stay protected in prime pre-work blocks while active.'
+    }
+
+    return cleanAnswer
+      ? `AI question context: ${question || 'Planning question'} Answer: ${cleanAnswer}`
+      : suggested || question
+  }
+
+  const handleAiQuestionAnswer = (suggestion, answer) => {
+    const cleanAnswer = String(answer ?? '').replace(/\s+/g, ' ').trim()
+
+    if (!cleanAnswer) {
+      setLocalActionNotice('Add an answer before saving context.')
+      return
+    }
+
+    const suggestedMemoryUpdate = buildAiQuestionContextLine(suggestion, cleanAnswer)
+
+    setAiContextMemory((currentMemory) =>
+      appendAiContextMemoryLine(currentMemory, suggestedMemoryUpdate, 'ai', new Date()),
+    )
+    setAiMemoryQuestionUpdate({
+      updatedFromQuestion: true,
+      lastQuestionAnswer: cleanAnswer,
+      lastSuggestedMemoryUpdate: `- ${suggestedMemoryUpdate.replace(/^[-*]\s*/, '')}`,
+    })
+    setLocalActionNotice('Answer saved to AI context.')
   }
 
   const handleSourceAutoRefreshSettingChange = (value) => {
@@ -15105,6 +15292,7 @@ function App() {
                 lastRefreshedAt={visibleRefreshTimestamp}
                 lastAiRefreshedAt={aiInsightCache.lastAiSuccessfulRefreshAt}
                 refreshStatusDetail={insightRefreshStatusDetail}
+                onAiQuestionAnswer={handleAiQuestionAnswer}
                 onAiRefresh={handleRefreshAiInsights}
                 onSuggestionsTabChange={setActiveSuggestionsTab}
                 onClearSnooze={clearSnoozedItem}
@@ -15161,11 +15349,9 @@ function App() {
         backendStatus={backendStatus}
         devShowAiRefreshHealth={devShowAiRefreshHealth}
         isOpen={isSourcesPanelOpen}
-        onAiContextMemoryAdd={handleAiContextMemoryAdd}
-        onAiContextMemoryDelete={handleAiContextMemoryDelete}
-        onAiContextMemoryManualChange={handleAiContextMemoryManualChange}
+        onAiContextMemoryReset={handleAiContextMemoryReset}
+        onAiContextMemorySave={handleAiContextMemorySave}
         onAiContextMemoryPreferenceChange={handleAiContextMemoryPreferenceChange}
-        onAiContextMemoryUpdate={handleAiContextMemoryUpdate}
         onAiPreferenceChange={handleAiPreferenceChange}
         onAutoDailyBriefingChange={handleAutoDailyBriefingSettingChange}
         onBackgroundPreferenceChange={handleBackgroundPreferenceChange}

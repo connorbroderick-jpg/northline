@@ -1,15 +1,134 @@
 export const AI_CONTEXT_MEMORY_STORAGE_KEY = 'northline-ai-context-memory-v1'
 
+export const DEFAULT_AI_CONTEXT_TEXT = [
+  '- Prefer direct, concise AI cards.',
+  '- Prioritize deadlines and source-backed work over generic suggestions.',
+  '- Keep late-night work light after long Best Buy shifts.',
+].join('\n')
+
 const DEFAULT_AI_CONTEXT_MEMORY = Object.freeze({
+  version: 1,
+  contextText: DEFAULT_AI_CONTEXT_TEXT,
+  updatedAt: null,
+  updatedBy: 'system',
   manualContext: '',
   entries: [],
   allowAiQuestions: true,
   allowAiSuggestedMemory: true,
 })
 
-function cleanText(value, maxLength = 500) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
-  return text.length > maxLength ? `${text.slice(0, maxLength - 3).trimEnd()}...` : text
+function cleanText(value, maxLength = 500, options = {}) {
+  const text = String(value ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+  const normalizedText = options.preserveLines
+    ? text
+        .split('\n')
+        .map((line) => line.replace(/[ \t]+/g, ' ').trimEnd())
+        .join('\n')
+        .trim()
+    : text.replace(/\s+/g, ' ').trim()
+
+  return normalizedText.length > maxLength ? `${normalizedText.slice(0, maxLength - 3).trimEnd()}...` : normalizedText
+}
+
+function getContextTextFromLegacyShape(source) {
+  const explicitContext = cleanText(source.contextText, 2400, { preserveLines: true })
+
+  if (explicitContext) {
+    return explicitContext
+  }
+
+  const legacyManualContext = cleanText(source.manualContext, 1200, { preserveLines: true })
+  const legacyEntryLines = (Array.isArray(source.entries) ? source.entries : [])
+    .map(normalizeEntry)
+    .filter(Boolean)
+    .filter((entry) => entry.enabled)
+    .map((entry) => `- ${entry.text.replace(/^[-*]\s*/, '')}`)
+
+  if (legacyManualContext || legacyEntryLines.length) {
+    return [
+      legacyManualContext,
+      ...legacyEntryLines,
+    ].filter(Boolean).join('\n')
+  }
+
+  return DEFAULT_AI_CONTEXT_TEXT
+}
+
+function normalizeUpdatedBy(value) {
+  return ['user', 'ai', 'system'].includes(value) ? value : 'system'
+}
+
+function normalizeIsoDate(value) {
+  const text = cleanText(value, 40)
+
+  if (!text) {
+    return null
+  }
+
+  const date = new Date(text)
+
+  return Number.isNaN(date.getTime()) ? null : date.toISOString()
+}
+
+function ensureBulletLine(value) {
+  const text = cleanText(value, 260)
+
+  if (!text) {
+    return ''
+  }
+
+  return text.startsWith('- ') ? text : `- ${text.replace(/^[-*]\s*/, '')}`
+}
+
+export function appendAiContextMemoryLine(memory, line, updatedBy = 'ai', now = new Date()) {
+  const normalized = normalizeAiContextMemory(memory)
+  const nextLine = ensureBulletLine(line)
+
+  if (!nextLine) {
+    return normalized
+  }
+
+  const existingLines = normalized.contextText
+    .split('\n')
+    .map((item) => item.trim())
+    .filter(Boolean)
+
+  if (existingLines.some((item) => item.toLowerCase() === nextLine.toLowerCase())) {
+    return {
+      ...normalized,
+      updatedAt: now.toISOString(),
+      updatedBy: normalizeUpdatedBy(updatedBy),
+    }
+  }
+
+  return {
+    ...normalized,
+    contextText: [...existingLines, nextLine].join('\n'),
+    updatedAt: now.toISOString(),
+    updatedBy: normalizeUpdatedBy(updatedBy),
+  }
+}
+
+export function updateAiContextText(memory, contextText, updatedBy = 'user', now = new Date()) {
+  const normalized = normalizeAiContextMemory(memory)
+
+  return {
+    ...normalized,
+    contextText: cleanText(contextText, 2400, { preserveLines: true }) || DEFAULT_AI_CONTEXT_TEXT,
+    updatedAt: now.toISOString(),
+    updatedBy: normalizeUpdatedBy(updatedBy),
+  }
+}
+
+export function resetAiContextMemory(now = new Date()) {
+  return {
+    ...DEFAULT_AI_CONTEXT_MEMORY,
+    contextText: DEFAULT_AI_CONTEXT_TEXT,
+    updatedAt: now.toISOString(),
+    updatedBy: 'system',
+  }
 }
 
 function normalizeEntry(entry, index = 0) {
@@ -33,6 +152,10 @@ export function normalizeAiContextMemory(value = {}) {
   const source = value && typeof value === 'object' ? value : {}
 
   return {
+    version: 1,
+    contextText: getContextTextFromLegacyShape(source),
+    updatedAt: normalizeIsoDate(source.updatedAt),
+    updatedBy: normalizeUpdatedBy(source.updatedBy),
     manualContext: cleanText(source.manualContext, 900),
     entries: (Array.isArray(source.entries) ? source.entries : [])
       .map(normalizeEntry)
@@ -87,7 +210,7 @@ export function buildAiMemoryPromptContext(memory, now = new Date()) {
   const normalized = normalizeAiContextMemory(memory)
   const activeEntries = getActiveAiMemoryEntries(normalized, now)
   const parts = [
-    normalized.manualContext ? `User context: ${normalized.manualContext}` : '',
+    normalized.contextText ? `User context:\n${normalized.contextText}` : '',
     ...activeEntries.map((entry) => `Memory: ${entry.text}`),
   ].filter(Boolean)
 

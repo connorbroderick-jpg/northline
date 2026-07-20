@@ -375,13 +375,32 @@ function normalizeTodoistPriority(rawPriority) {
   const raw = Number(rawPriority)
   const safeRaw = Number.isFinite(raw) ? Math.min(4, Math.max(1, Math.round(raw))) : 1
   const rank = 5 - safeRaw
+  const userFacingPriority =
+    safeRaw >= 4 ? 'Urgent'
+      : safeRaw === 3 ? 'High priority'
+        : safeRaw === 2 ? 'Medium priority'
+          : 'Low priority'
 
   return {
     rawPriority: safeRaw,
     normalizedPriority: `P${rank}`,
+    userFacingPriority,
     rank,
     isHighPriority: rank === 1,
   }
+}
+
+function formatTodoistRankPriorityLabel(priority) {
+  const rank = Number(priority)
+
+  if (!Number.isFinite(rank)) {
+    return ''
+  }
+
+  if (rank <= 1) return 'Urgent'
+  if (rank === 2) return 'High priority'
+  if (rank === 3) return 'Medium priority'
+  return 'Low priority'
 }
 
 function formatDueFragment(days, absoluteDate = null) {
@@ -1104,10 +1123,10 @@ function getAdminClusterTitle(cluster) {
 
 function getAdminClusterNextMove(cluster) {
   if (cluster.groupId.startsWith('brown-health')) {
-    return 'Find immunization records first. Then upload the record and complete the TB Risk Screen in one sitting.'
+    return 'Start with the item that may require outside records, then complete the remaining health forms in one sitting.'
   }
 
-  return 'Batch these related admin items in one sitting, starting with the item that unlocks the rest.'
+  return 'Batch these related admin items in one sitting, starting with the item that may unlock the rest.'
 }
 
 function buildAdminClusters(adminItems, now) {
@@ -2236,6 +2255,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
       isHighPriority,
       rawPriority: priorityModel.rawPriority,
       normalizedPriority: priorityModel.normalizedPriority,
+      userFacingPriority: priorityModel.userFacingPriority,
       normalizedPriorityRank: priorityModel.rank,
       isStale,
       isWaiting,
@@ -2346,7 +2366,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
     const taskFragments = [
       task.isOverdue || task.isDueSoon ? getTodoistDateSignal(task) : '',
       task.isWaiting ? 'waiting' : '',
-      task.isHighPriority ? `${task.normalizedPriority} highest priority` : '',
+      task.isHighPriority ? task.userFacingPriority : '',
       task.isStale ? `open for ${task.ageDays} days` : '',
     ]
       .filter(Boolean)
@@ -2355,7 +2375,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
     const evidenceFields = [
       isUsefulTodoistProjectName(task.projectName) ? { label: 'Project', value: task.projectName } : null,
       task.dueDate ? { label: getTodoistDateDetailLabel(task), value: formatDate(task.dueDate) } : null,
-      { label: 'Priority', value: `${task.normalizedPriority} (Todoist raw ${task.rawPriority})` },
+      { label: 'Priority', value: task.userFacingPriority },
       todoistDurationDisplay ? { label: 'Duration', value: todoistDurationDisplay } : null,
       typeof task.ageDays === 'number' ? { label: 'Age', value: `${task.ageDays} days` } : null,
     ].filter(Boolean)
@@ -2376,7 +2396,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
           title: 'Details',
           items: [
             isUsefulTodoistProjectName(task.projectName) ? `Project: ${task.projectName}` : '',
-            `${task.normalizedPriority} (Todoist raw ${task.rawPriority})`,
+            task.userFacingPriority,
             typeof task.ageDays === 'number' ? `Age: ${task.ageDays} days` : '',
           ],
         },
@@ -2414,6 +2434,7 @@ export function buildTodoistSuggestionCards(tasks, mode, now = new Date(), optio
         labels: normalizeTodoistLabels(task),
         rawPriority: task.rawPriority,
         normalizedPriority: task.normalizedPriority,
+        userFacingPriority: task.userFacingPriority,
         normalizedPriorityRank: task.normalizedPriorityRank,
         todoistDurationLabel,
         todoistDurationRange: TODOIST_DURATION_LABEL_RANGES[todoistDurationLabel.toLowerCase()] ?? '',
@@ -3141,6 +3162,9 @@ export function buildGoogleSheetsSuggestionCards(tabs, mode, now, options = {}) 
           groupId: cluster.groupId,
           groupTitle: cluster.title,
           groupSourceType: 'admin',
+          groupedCard: true,
+          deterministicGroup: true,
+          aiGenerated: false,
           groupedMemberIds: cluster.items.map((item) => String(item.id ?? item.item)),
           reasonGrouped: inclusionReason,
         },
@@ -3918,7 +3942,7 @@ export function buildGoogleCalendarSuggestionCards(snapshot, now, options = {}) 
     ...(todaySchedule.projectDeadlines ?? []).map((project) => `${cleanText(project.title, 80)} ${project.timing}`),
     ...(todaySchedule.applications ?? []).map((application) => `${cleanText(application.title, 80)} ${application.timing}`),
     ...(todaySchedule.todoistDueToday ?? []).map((task) =>
-      `${cleanText(task.title, 80)} ${task.priority ? `P${task.priority}` : task.timing}`,
+      `${cleanText(task.title, 80)} ${task.userFacingPriority || formatTodoistRankPriorityLabel(task.priority) || task.timing}`,
     ),
     workoutLoggedToday ? 'Workout logged' : '',
     ...relevantMealWindows.map((meal) => `${meal.label}: ${meal.localRange}`),
