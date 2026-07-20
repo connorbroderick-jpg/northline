@@ -1927,6 +1927,7 @@ function createDailyPlanValidationDiagnostic() {
     waitingApplicationRowsRemoved: [],
     briefMentionsMissingScheduleItems: [],
     priorityViolationsDetected: [],
+    scheduleValidationRepairs: [],
     schedulingDecisions: [],
     usableBlocksSeen: [],
     usableBlocksCovered: [],
@@ -2834,6 +2835,155 @@ function ensurePriorityWorkItemsPlanned(items = [], card = {}, targetCards = [])
   return nextItems
 }
 
+function getScheduledMinutesForWorkItem(workItem = {}, items = []) {
+  return items.reduce((total, item) => {
+    if (!planTitleMatchesRankedItem(item.title, workItem.title)) {
+      return total
+    }
+
+    return total + (dailyPlanItemDurationMinutes(item) ?? 0)
+  }, 0)
+}
+
+function getLargestScheduledBlockForWorkItem(workItem = {}, items = []) {
+  return items.reduce((largest, item) => {
+    if (!planTitleMatchesRankedItem(item.title, workItem.title)) {
+      return largest
+    }
+
+    return Math.max(largest, dailyPlanItemDurationMinutes(item) ?? 0)
+  }, 0)
+}
+
+function getHardDueTodayWorkItemsForDailyPlan(card = {}, targetCards = []) {
+  const dueKeys = new Set(
+    getTodayDueItemsForDailyPlan(card)
+      .map((item) => normalizePlanTitleKey(item.title))
+      .filter(Boolean),
+  )
+
+  return getPriorityWorkItemsForDailyPlan(targetCards)
+    .filter((workItem) => {
+      const key = normalizePlanTitleKey(workItem.title)
+      return Boolean(key && [...dueKeys].some((dueKey) => key.includes(dueKey) || dueKey.includes(key)))
+    })
+    .map((workItem) => ({
+      ...workItem,
+      durationMinutes: Math.max(90, Number(workItem.durationMinutes) || 90),
+    }))
+}
+
+function isReclaimableFutureAdminBlock(item = {}, dueWorkItem = {}) {
+  const title = String(item?.title ?? '')
+
+  return !item.locked &&
+    !planTitleMatchesRankedItem(title, dueWorkItem.title) &&
+    /\b(tb risk|health forms?|immunization|admin|forms?|application)\b/i.test(title) &&
+    !/\b(today|tonight|due now|submit tonight)\b/i.test(title)
+}
+
+function isReclaimableRecoveryBlock(item = {}) {
+  const duration = dailyPlanItemDurationMinutes(item)
+
+  return duration !== null &&
+    duration > 60 &&
+    !item.locked &&
+    /\b(open|recovery|recover|wind down|optional|buffer|free|decompress)\b/i.test(item.title)
+}
+
+function replaceScheduleBlockWithDueWork(items, index, workItem, diagnostic, reason) {
+  const item = items[index]
+  const duration = dailyPlanItemDurationMinutes(item)
+
+  if (duration === null || duration < 30) {
+    return items
+  }
+
+  const isRecovery = /\b(recovery|recover|wind down|decompress|open)\b/i.test(item.title)
+  const preservedWindDownMinutes = isRecovery ? Math.min(45, Math.max(0, duration - 90)) : 0
+  const workMinutes = Math.max(30, duration - preservedWindDownMinutes)
+  const workEnd = item.startMinutes + workMinutes
+  const before = `${item.start}-${item.end} ${item.title}`
+  const replacementItems = [
+    {
+      ...item,
+      title: workItem.title,
+      kind: workItem.kind || 'assignment',
+      sourceCardIds: workItem.sourceCardIds ?? [],
+      reason,
+      aiSuggested: true,
+      locked: false,
+      end: formatMinutesAsClockLabel(workEnd),
+      endMinutes: workEnd,
+    },
+  ]
+
+  if (preservedWindDownMinutes >= 20 && item.endMinutes - workEnd >= 20) {
+    replacementItems.push({
+      ...item,
+      start: formatMinutesAsClockLabel(workEnd),
+      startMinutes: workEnd,
+      title: 'Wind down',
+      kind: 'optional',
+      sourceCardIds: [],
+      reason: 'Capped wind-down after due-tonight work received a meaningful block.',
+      aiSuggested: true,
+      locked: false,
+    })
+  }
+
+  diagnostic.scheduleValidationRepairs.push({
+    reason,
+    before,
+    after: replacementItems.map((replacement) => `${replacement.start}-${replacement.end} ${replacement.title}`).join(' / '),
+  })
+
+  return [
+    ...items.slice(0, index),
+    ...replacementItems,
+    ...items.slice(index + 1),
+  ]
+}
+
+function enforceDueTodayDailyPlanConstraints(items = [], card = {}, targetCards = [], diagnostic = createDailyPlanValidationDiagnostic()) {
+  let nextItems = [...items]
+  const hardDueItems = getHardDueTodayWorkItemsForDailyPlan(card, targetCards)
+
+  for (const workItem of hardDueItems) {
+    const scheduledMinutes = getScheduledMinutesForWorkItem(workItem, nextItems)
+    const largestBlock = getLargestScheduledBlockForWorkItem(workItem, nextItems)
+    const underScheduled = scheduledMinutes < 45 || largestBlock < 45
+
+    if (!underScheduled) {
+      continue
+    }
+
+    const futureAdminIndex = nextItems.findIndex((item) => isReclaimableFutureAdminBlock(item, workItem))
+    if (futureAdminIndex !== -1) {
+      nextItems = replaceScheduleBlockWithDueWork(
+        nextItems,
+        futureAdminIndex,
+        workItem,
+        diagnostic,
+        `${workItem.title} is due today/tonight, so it replaced future admin that can wait.`,
+      )
+    }
+
+    const recoveryIndex = nextItems.findIndex((item) => isReclaimableRecoveryBlock(item))
+    if (getScheduledMinutesForWorkItem(workItem, nextItems) < 90 && recoveryIndex !== -1) {
+      nextItems = replaceScheduleBlockWithDueWork(
+        nextItems,
+        recoveryIndex,
+        workItem,
+        diagnostic,
+        `${workItem.title} is due today/tonight, so long recovery was capped and reclaimed for source-backed work.`,
+      )
+    }
+  }
+
+  return nextItems
+}
+
 function getApplicationCardsById(targetCards = []) {
   return new Map(
     (Array.isArray(targetCards) ? targetCards : [])
@@ -3087,6 +3237,7 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
   items = ensureMajorUsableBlockCoverage(items, card, diagnostic, targetCards)
   items = splitLargeVagueDailyPlanBlocks(items, card, diagnostic)
   items = ensurePriorityWorkItemsPlanned(items, card, targetCards)
+  items = enforceDueTodayDailyPlanConstraints(items, card, targetCards, diagnostic)
   items = repairApplicationAndMixedDailyPlanRows(items, targetCards, diagnostic)
   items = coalesceShortDailyPlanItems(items)
     .filter((item) => item.title && item.startMinutes !== null && item.endMinutes !== null && item.endMinutes > item.startMinutes)
@@ -3099,6 +3250,15 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
   ]
 
   const validationFailureReasons = []
+  for (const workItem of getHardDueTodayWorkItemsForDailyPlan(card, targetCards)) {
+    const scheduledMinutes = getScheduledMinutesForWorkItem(workItem, items)
+    const largestBlock = getLargestScheduledBlockForWorkItem(workItem, items)
+    const longRecovery = items.find((item) => isReclaimableRecoveryBlock(item))
+
+    if ((scheduledMinutes < 45 || largestBlock < 45) && longRecovery) {
+      validationFailureReasons.push(`${workItem.title} due today is under-scheduled while long recovery remains`)
+    }
+  }
   const oldSectionTitlePattern = /^(?:events|work time|suggested|also today)\b/i
   const oldSectionBriefPattern = /(?:^|[\n.;:]\s*)(?:work time|suggested|also today)\b/i
   const rawBrief = compactAiSentence(rawPlan?.brief, 190)
@@ -5278,7 +5438,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
       const existingAiEnhancements = isPlainObject(insight?.aiEnhancements)
         ? insight.aiEnhancements
         : null
-      const aiEnhancements = existingAiEnhancements && hasUsefulAIEnhancement(existingAiEnhancements)
+      let aiEnhancements = existingAiEnhancements && hasUsefulAIEnhancement(existingAiEnhancements)
         ? existingAiEnhancements
         : normalizeAIEnhancements({
             insight,
@@ -5294,6 +5454,32 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
             schedulePlanDiagnostics,
             qualityDiagnostic: outputQualityDiagnostic,
           })
+
+      if (
+        getCardType(targetCard) === 'today_schedule' &&
+        Array.isArray(aiEnhancements?.aiDailySchedulePlan?.items)
+      ) {
+        const dailyPlanResult = validateAndFinalizeDailyPlan({
+          rawPlan: aiEnhancements.aiDailySchedulePlan,
+          insight: {
+            ...insight,
+            aiDailySchedulePlan: aiEnhancements.aiDailySchedulePlan,
+          },
+          card: targetCard,
+          targetSet,
+          scheduleBlockPlans: Array.isArray(aiEnhancements.scheduleBlockPlans) ? aiEnhancements.scheduleBlockPlans : [],
+          targetCards,
+        })
+
+        aiEnhancements = {
+          ...aiEnhancements,
+          aiDailySchedulePlan: dailyPlanResult.plan ?? null,
+        }
+
+        if (!dailyPlanResult.plan) {
+          delete aiEnhancements.aiDailySchedulePlan
+        }
+      }
 
       if (!hasUsefulAIEnhancement(aiEnhancements)) {
         invalidOutputs.push({ type: 'cardInsight', index, targetCardId, reason: 'no useful native enhancement survived validation' })

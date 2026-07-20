@@ -4,7 +4,6 @@ import {
   getDataSourceIcon,
   getSourceStatusIcon,
 } from '../utils/iconMap.js'
-import { AI_PREFERENCE_CONTROLS } from '../utils/aiPreferences.js'
 import { BACKGROUND_MODE_OPTIONS } from '../utils/backgroundPreferences.js'
 import { DEFAULT_AI_CONTEXT_TEXT } from '../utils/aiContextMemory.js'
 
@@ -19,6 +18,20 @@ const SOURCE_ORDER = [
   'Weather',
   'Focus',
   'WHOOP',
+]
+
+const DEVELOPER_DIAGNOSTIC_WINDOWS = [
+  ['AI refresh health', '__NORTHLINE_AI_STABILITY_DIAGNOSTIC__'],
+  ['AI card selection', '__NORTHLINE_AI_CARD_SELECTION_DIAGNOSTIC__'],
+  ['Source refresh', '__NORTHLINE_SOURCE_REFRESH_DIAGNOSTIC__'],
+  ['AI memory', '__NORTHLINE_AI_MEMORY_DIAGNOSTIC__'],
+  ['AI question', '__NORTHLINE_AI_QUESTION_DIAGNOSTIC__'],
+  ['Look Ahead text', '__NORTHLINE_LOOKAHEAD_TEXT_DIAGNOSTIC__'],
+  ['Grouped cards', '__NORTHLINE_GROUPED_CARD_DIAGNOSTIC__'],
+  ['Schedule validation', '__NORTHLINE_SCHEDULE_VALIDATION_DIAGNOSTIC__'],
+  ['Desktop backend', '__NORTHLINE_DESKTOP_DIAGNOSTIC__'],
+  ['Snooze state', '__NORTHLINE_CARD_ACTION_DIAGNOSTIC__'],
+  ['Deadline tracker', '__NORTHLINE_DEADLINE_DIAGNOSTIC__'],
 ]
 
 function getStatusClasses(status) {
@@ -274,44 +287,6 @@ function SourceRow({ onConnectWhoop, onDisconnectWhoop, onResetAiUsage, showMetr
   )
 }
 
-function AiPreferencesSection({ profile, onPreferenceChange }) {
-  if (!profile || typeof onPreferenceChange !== 'function') {
-    return null
-  }
-
-  return (
-    <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
-            AI Preferences
-          </h3>
-          <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
-            Tunes future AI responses. No AI call starts from this panel.
-          </p>
-        </div>
-      </div>
-
-      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)] sm:grid-cols-2">
-        {AI_PREFERENCE_CONTROLS.map((control) => (
-          <label
-            key={control.key}
-            className="flex min-h-11 items-center gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
-          >
-            <input
-              type="checkbox"
-              className="h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
-              checked={Boolean(profile.explicit?.[control.key])}
-              onChange={(event) => onPreferenceChange(control.key, event.target.checked)}
-            />
-            <span>{control.label}</span>
-          </label>
-        ))}
-      </div>
-    </section>
-  )
-}
-
 function SettingsGroup({ children, description = '', title }) {
   return (
     <section className="space-y-3">
@@ -426,6 +401,15 @@ function DeveloperDiagnosticsSection({
   onResetAiUsage,
   panelSources,
 }) {
+  const copyDiagnosticJson = (key) => {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined' || !navigator.clipboard) {
+      return
+    }
+
+    const value = window[key]
+    navigator.clipboard.writeText(JSON.stringify(value ?? null, null, 2)).catch(() => {})
+  }
+
   return (
     <details className="rounded-[22px] border border-white/10 bg-black/10 p-4">
       <summary className="cursor-pointer text-sm font-semibold text-[color:var(--text-primary)]">
@@ -454,6 +438,29 @@ function DeveloperDiagnosticsSection({
         </label>
       ) : null}
 
+      <div className="mt-4 grid gap-2 text-sm">
+        {DEVELOPER_DIAGNOSTIC_WINDOWS.map(([label, key]) => (
+          <div
+            key={key}
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2"
+          >
+            <span>
+              <span className="block text-[color:var(--text-primary)]">{label}</span>
+              <span className="mt-0.5 block break-all text-xs text-[color:var(--text-soft)]">
+                window.{key}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="rounded-full border border-white/10 px-3 py-1.5 text-xs text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
+              onClick={() => copyDiagnosticJson(key)}
+            >
+              Copy JSON
+            </button>
+          </div>
+        ))}
+      </div>
+
       <div className="mt-4 grid gap-3">
         {panelSources.map((source) => (
           <SourceRow
@@ -471,24 +478,20 @@ function DeveloperDiagnosticsSection({
 }
 
 function AutomationSettingsSection({
-  autoDailyBriefingState,
-  onAutoDailyBriefingChange,
   onSourceAutoRefreshChange,
   sourceAutoRefreshState,
 }) {
   const sourceLastCompleted = sourceAutoRefreshState?.lastSourceRefreshCompletedAt
   const sourceStatus = sourceAutoRefreshState?.lastSourceRefreshStatus
-  const autoDailyStatus = autoDailyBriefingState?.lastAutoDailyBriefingStatus
-  const autoDailyDate = autoDailyBriefingState?.lastAutoDailyBriefingDate
 
   return (
     <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
       <div>
         <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
-          Automation
+          Source refresh
         </h3>
         <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
-          Local refresh preferences.
+          Live sources update separately from AI planning.
         </p>
       </div>
 
@@ -513,28 +516,39 @@ function AutomationSettingsSection({
           </span>
         </label>
 
-        <label className="flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]">
-          <input
-            type="checkbox"
-            className="mt-1 h-4 w-4 shrink-0 accent-[color:var(--icon-primary)]"
-            checked={Boolean(autoDailyBriefingState?.autoDailyBriefingEnabled)}
-            onChange={(event) => onAutoDailyBriefingChange?.(event.target.checked)}
-          />
-          <span>
-            <span className="block text-[color:var(--text-primary)]">
-              Auto-generate Daily Briefing once per day
-            </span>
-            <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
-              Runs once on first open each day after sources refresh. Uses OpenAI.
-            </span>
-            {autoDailyDate && autoDailyStatus && autoDailyStatus !== 'idle' ? (
-              <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
-                Last auto check {autoDailyDate} / {autoDailyStatus}
-              </span>
-            ) : null}
-          </span>
-        </label>
+      </div>
+    </section>
+  )
+}
 
+function AiPlanningSettingsSection() {
+  const planningItems = [
+    'Today Schedule uses source-backed tasks, calendar blocks, and guarded AI planning.',
+    'Look Ahead summarizes upcoming days and filters awkward or irrelevant notes.',
+    'AI-enhanced cards add concise next moves without replacing source facts.',
+    'AI questions can update the editable context document.',
+  ]
+
+  return (
+    <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <div>
+        <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+          AI Planning
+        </h3>
+        <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
+          Current Northline planning surfaces.
+        </p>
+      </div>
+
+      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)]">
+        {planningItems.map((item) => (
+          <div
+            key={item}
+            className="rounded-2xl border border-white/10 bg-white/6 px-3 py-2 leading-6 text-[color:var(--text-muted)]"
+          >
+            {item}
+          </div>
+        ))}
       </div>
     </section>
   )
@@ -939,19 +953,15 @@ function BackgroundSettingsSection({
 
 export default function DataSourcesPanel({
   aiContextMemory,
-  aiPreferenceProfile,
-  autoDailyBriefingState,
   background,
   backgroundPreferences,
   backendStatus,
   devShowAiRefreshHealth,
   isOpen,
   onClose,
-  onAiPreferenceChange,
   onAiContextMemoryReset,
   onAiContextMemorySave,
   onAiContextMemoryPreferenceChange,
-  onAutoDailyBriefingChange,
   onDevShowAiRefreshHealthChange,
   onPinCurrentWallpaper,
   onPinSavedWallpaper,
@@ -1017,6 +1027,45 @@ export default function DataSourcesPanel({
 
           <div className="signal-scrollbar flex-1 space-y-3 overflow-y-auto px-5 py-5 sm:px-6">
             <SettingsGroup title="General">
+              <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+                <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+                  Planning defaults
+                </h3>
+                <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
+                  Northline prioritizes source-backed deadlines, calendar constraints, useful work blocks, meals, and realistic wind-down.
+                </p>
+              </section>
+            </SettingsGroup>
+
+            <SettingsGroup title="Sources">
+              <AutomationSettingsSection
+                onSourceAutoRefreshChange={onSourceAutoRefreshChange}
+                sourceAutoRefreshState={sourceAutoRefreshState}
+              />
+              {panelSources.map((source) => (
+                <SourceRow
+                  key={source.name}
+                  onConnectWhoop={onConnectWhoop}
+                  source={source}
+                />
+              ))}
+            </SettingsGroup>
+
+            <SettingsGroup title="AI Planning">
+              <AiPlanningSettingsSection />
+            </SettingsGroup>
+
+            <SettingsGroup title="AI Context & Memory">
+              <AiContextMemorySection
+                key={`${aiContextMemory?.updatedAt ?? ''}:${aiContextMemory?.contextText ?? ''}`}
+                memory={aiContextMemory}
+                onContextReset={onAiContextMemoryReset}
+                onContextSave={onAiContextMemorySave}
+                onPreferenceChange={onAiContextMemoryPreferenceChange}
+              />
+            </SettingsGroup>
+
+            <SettingsGroup title="Appearance / Desktop">
               <BackgroundSettingsSection
                 background={background}
                 onPinCurrentWallpaper={onPinCurrentWallpaper}
@@ -1031,41 +1080,6 @@ export default function DataSourcesPanel({
                 refreshState={backgroundRefreshState}
               />
               <DesktopSettingsSection />
-            </SettingsGroup>
-
-            <SettingsGroup title="AI">
-              <AiPreferencesSection
-                onPreferenceChange={onAiPreferenceChange}
-                profile={aiPreferenceProfile}
-              />
-              <AutomationSettingsSection
-                autoDailyBriefingState={autoDailyBriefingState}
-                onAutoDailyBriefingChange={onAutoDailyBriefingChange}
-                onSourceAutoRefreshChange={onSourceAutoRefreshChange}
-                sourceAutoRefreshState={sourceAutoRefreshState}
-              />
-            </SettingsGroup>
-
-            <SettingsGroup title="AI Context & Memory">
-              <AiContextMemorySection
-                key={`${aiContextMemory?.updatedAt ?? ''}:${aiContextMemory?.contextText ?? ''}`}
-                memory={aiContextMemory}
-                onContextReset={onAiContextMemoryReset}
-                onContextSave={onAiContextMemorySave}
-                onPreferenceChange={onAiContextMemoryPreferenceChange}
-              />
-            </SettingsGroup>
-
-            <SettingsGroup title="Sources / Integrations">
-              {panelSources.map((source) => (
-                <SourceRow
-                  key={source.name}
-                  onConnectWhoop={onConnectWhoop}
-                  onDisconnectWhoop={onDisconnectWhoop}
-                  onResetAiUsage={onResetAiUsage}
-                  source={source}
-                />
-              ))}
             </SettingsGroup>
 
             <DeveloperDiagnosticsSection

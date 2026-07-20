@@ -13,6 +13,7 @@ const DEFAULT_AI_CONTEXT_MEMORY = Object.freeze({
   updatedBy: 'system',
   manualContext: '',
   entries: [],
+  answeredQuestions: [],
   allowAiQuestions: true,
   allowAiSuggestedMemory: true,
 })
@@ -111,6 +112,64 @@ export function appendAiContextMemoryLine(memory, line, updatedBy = 'ai', now = 
   }
 }
 
+function normalizeAnsweredQuestion(entry, index = 0) {
+  const question = cleanText(entry?.question, 220)
+  const answer = cleanText(entry?.answer, 500)
+
+  if (!question || !answer) {
+    return null
+  }
+
+  return {
+    questionId: cleanText(entry?.questionId, 120) || `question-${index}`,
+    question,
+    answer,
+    answeredAt: normalizeIsoDate(entry?.answeredAt) || new Date().toISOString(),
+    contextUpdate: cleanText(entry?.contextUpdate, 500),
+  }
+}
+
+export function hasAnsweredAiQuestion(memory, questionId) {
+  const id = cleanText(questionId, 120)
+
+  if (!id) {
+    return false
+  }
+
+  return normalizeAiContextMemory(memory).answeredQuestions.some((entry) => entry.questionId === id)
+}
+
+export function recordAiQuestionAnswer(
+  memory,
+  { questionId, question, answer, contextUpdate },
+  now = new Date(),
+) {
+  const normalized = normalizeAiContextMemory(memory)
+  const id = cleanText(questionId, 120)
+  const cleanQuestion = cleanText(question, 220)
+  const cleanAnswer = cleanText(answer, 500)
+
+  if (!id || !cleanQuestion || !cleanAnswer) {
+    return normalized
+  }
+
+  const record = {
+    questionId: id,
+    question: cleanQuestion,
+    answer: cleanAnswer,
+    answeredAt: now.toISOString(),
+    contextUpdate: cleanText(contextUpdate, 500),
+  }
+
+  return {
+    ...normalized,
+    answeredQuestions: [
+      record,
+      ...normalized.answeredQuestions.filter((entry) => entry.questionId !== id),
+    ].slice(0, 24),
+  }
+}
+
 export function updateAiContextText(memory, contextText, updatedBy = 'user', now = new Date()) {
   const normalized = normalizeAiContextMemory(memory)
 
@@ -161,6 +220,10 @@ export function normalizeAiContextMemory(value = {}) {
       .map(normalizeEntry)
       .filter(Boolean)
       .slice(0, 12),
+    answeredQuestions: (Array.isArray(source.answeredQuestions) ? source.answeredQuestions : [])
+      .map(normalizeAnsweredQuestion)
+      .filter(Boolean)
+      .slice(0, 24),
     allowAiQuestions: source.allowAiQuestions !== false,
     allowAiSuggestedMemory: source.allowAiSuggestedMemory !== false,
   }

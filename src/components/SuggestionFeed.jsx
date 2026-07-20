@@ -1747,6 +1747,8 @@ function removeEventTitlesFromLookAheadNote(note, eventTitles = []) {
 
 function sanitizeLookAheadNote(note, dayLabel, eventTitles = []) {
   const stripped = stripMalformedLookAheadCharacters(stripDuplicatedDayLabel(note, dayLabel))
+    .replace(/^note\s*:\s*/i, '')
+    .trim()
   const day = cleanDisplayText(dayLabel)
 
   if (!stripped) {
@@ -1764,10 +1766,33 @@ function sanitizeLookAheadNote(note, dayLabel, eventTitles = []) {
 
   const withoutEventTitles = removeEventTitlesFromLookAheadNote(stripped, eventTitles)
   const hasVacationEvent = eventTitles.some((title) => /\b(vacation|travel|trip|montreal)\b/i.test(title))
+  const hasShiftEvent = eventTitles.some((title) => /\b(best buy|shift)\b/i.test(title))
+  const eventHeavyNote = /\b(symposium|session|event-heavy|heavier event day|heavy event day|event day)\b/i.test(stripped)
+  const parentheticalOnly = stripped.match(/^\s*\(([^)]+)\)\s*\.?\s*$/)
+
+  if (parentheticalOnly) {
+    const parentheticalText = parentheticalOnly[1]
+
+    if (/\b(workload|work|light|pre\/post|before and after|shift)\b/i.test(parentheticalText)) {
+      return hasShiftEvent
+        ? 'The Best Buy shift makes this a lighter work day.'
+        : 'Keep this as a lighter work day.'
+    }
+
+    return ''
+  }
+
+  if (eventHeavyNote && /\+/.test(stripped)) {
+    return 'This is an event-heavy day, so avoid adding major work unless needed.'
+  }
+
   const normalizedTemplateNote = withoutEventTitles
     .replace(/[\u2010-\u2015]/g, '-')
     .replace(/^\+\s*/, '')
+    .replace(/\bpre\/post\b/gi, 'before and after')
+    .replace(/\s+\+\s+/g, ', ')
     .replace(/\s+-\s+/g, ', ')
+    .replace(/,\s*[A-Z]\.?$/g, '')
     .trim()
 
   if (/^heavy day\.?$/i.test(normalizedTemplateNote)) {
@@ -1785,6 +1810,12 @@ function sanitizeLookAheadNote(note, dayLabel, eventTitles = []) {
     .replace(/\bthesis defense\b.*$/i, '')
     .replace(/\s*[;,.]\s*$/g, '')
     .trim()
+
+  if (/^\s*\(/.test(sanitized) || /\+/.test(sanitized) || /\bpre\/post\b/i.test(sanitized) || /,\s*[A-Z]\.?$/i.test(sanitized)) {
+    return eventHeavyNote
+      ? 'This is an event-heavy day, so avoid adding major work unless needed.'
+      : ''
+  }
 
   if (/^shapes the day\b/i.test(sanitized)) {
     const eventTitle = eventTitles.find(Boolean) || 'The main event'

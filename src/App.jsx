@@ -94,7 +94,9 @@ import {
 import {
   appendAiContextMemoryLine,
   buildAiMemoryPromptContext,
+  hasAnsweredAiQuestion,
   loadAiContextMemory,
+  recordAiQuestionAnswer,
   resetAiContextMemory,
   saveAiContextMemory,
   updateAiContextText,
@@ -1031,6 +1033,8 @@ function removeDiagnosticEventTitlesFromLookAheadNote(note, eventTitles = []) {
 
 function sanitizeDiagnosticLookAheadNote(note, dayLabel, eventTitles = []) {
   const stripped = stripMalformedDiagnosticLookAheadCharacters(stripDiagnosticLookAheadDayLabel(note, dayLabel))
+    .replace(/^note\s*:\s*/i, '')
+    .trim()
   const day = compactDiagnosticText(dayLabel)
 
   if (!stripped) {
@@ -1047,13 +1051,42 @@ function sanitizeDiagnosticLookAheadNote(note, dayLabel, eventTitles = []) {
   }
 
   const withoutEventTitles = removeDiagnosticEventTitlesFromLookAheadNote(stripped, eventTitles)
+  const hasShiftEvent = eventTitles.some((title) => /\b(best buy|shift)\b/i.test(title))
+  const eventHeavyNote = /\b(symposium|session|event-heavy|heavier event day|heavy event day|event day)\b/i.test(stripped)
+  const parentheticalOnly = stripped.match(/^\s*\(([^)]+)\)\s*\.?\s*$/)
+
+  if (parentheticalOnly) {
+    const parentheticalText = parentheticalOnly[1]
+
+    if (/\b(workload|work|light|pre\/post|before and after|shift)\b/i.test(parentheticalText)) {
+      return hasShiftEvent
+        ? 'The Best Buy shift makes this a lighter work day.'
+        : 'Keep this as a lighter work day.'
+    }
+
+    return ''
+  }
+
+  if (eventHeavyNote && /\+/.test(stripped)) {
+    return 'This is an event-heavy day, so avoid adding major work unless needed.'
+  }
+
   const sanitized = withoutEventTitles
     .replace(/[\u2010-\u2015]/g, '-')
     .replace(/^\+\s*/, '')
+    .replace(/\bpre\/post\b/gi, 'before and after')
+    .replace(/\s+\+\s+/g, ', ')
     .replace(/\s+-\s+/g, ', ')
+    .replace(/,\s*[A-Z]\.?$/g, '')
     .replace(/\bthesis defense\b.*$/i, '')
     .replace(/\s*[;,.]\s*$/g, '')
     .trim()
+
+  if (/^\s*\(/.test(sanitized) || /\+/.test(sanitized) || /\bpre\/post\b/i.test(sanitized) || /,\s*[A-Z]\.?$/i.test(sanitized)) {
+    return eventHeavyNote
+      ? 'This is an event-heavy day, so avoid adding major work unless needed.'
+      : ''
+  }
 
   if (/^shapes the day\b/i.test(sanitized)) {
     const eventTitle = eventTitles.find(Boolean) || 'The main event'
@@ -4149,11 +4182,17 @@ function getQuestionCardCandidate(cards = [], memory = {}) {
   )
 
   if (healthFormsCard) {
+    const questionId = 'brown-health-forms-immunization-records'
+    if (hasAnsweredAiQuestion(memory, questionId)) {
+      return null
+    }
+
     return {
+      questionId,
       question: 'Do you have your immunization records available?',
       reason: 'Brown health admin is grouped and the next move depends on whether records are available.',
       expectedPlanningImpact: 'If records are available, schedule one admin sitting; otherwise schedule a search/request step first.',
-      memoryUpdateSuggested: 'Immunization records availability is known for Brown health forms.',
+      memoryUpdateSuggested: 'Answer this to update Brown health forms context.',
       relatedCardId: healthFormsCard.id,
     }
   }
@@ -4161,7 +4200,13 @@ function getQuestionCardCandidate(cards = [], memory = {}) {
   const breadboardCard = cards.find((card) => /\bbreadboard basics\b/i.test(String(card?.title ?? '')))
 
   if (breadboardCard) {
+    const questionId = 'breadboard-basics-main-focus'
+    if (hasAnsweredAiQuestion(memory, questionId)) {
+      return null
+    }
+
     return {
+      questionId,
       question: 'Do you want Breadboard Basics to be the main focus before work this week?',
       reason: 'Breadboard Basics has deadline/workload pressure and prime blocks may need protection.',
       expectedPlanningImpact: 'A yes answer keeps prime pre-shift work on Breadboard before lower-priority tasks.',
@@ -4177,7 +4222,13 @@ function getQuestionCardCandidate(cards = [], memory = {}) {
   ].join(' ')
 
   if (/\b(backpacking|trip|recovering|tired)\b/i.test(backpackingContext)) {
+    const questionId = 'post-backpacking-energy'
+    if (hasAnsweredAiQuestion(memory, questionId)) {
+      return null
+    }
+
     return {
+      questionId,
       question: 'How tired are you after the backpacking trip?',
       reason: 'Energy context would change whether Northline schedules deep work or lighter admin/review.',
       expectedPlanningImpact: 'A tired answer keeps work blocks shorter and adds recovery buffers.',
@@ -4193,10 +4244,15 @@ function buildAiQuestionSuggestionCard(cards = [], memory = {}, now = new Date()
   const candidate = getQuestionCardCandidate(cards, memory)
   const diagnostic = {
     questionShown: Boolean(candidate),
+    questionId: candidate?.questionId ?? null,
     question: candidate?.question ?? null,
+    answered: false,
+    answeredAt: null,
+    answer: null,
     reason: candidate?.reason ?? null,
     expectedPlanningImpact: candidate?.expectedPlanningImpact ?? null,
-    memoryUpdateSuggested: candidate?.memoryUpdateSuggested ?? null,
+    contextUpdateSavedOrSuggested: candidate?.memoryUpdateSuggested ?? null,
+    removedAfterSubmit: false,
   }
 
   if (!candidate) {
@@ -4248,6 +4304,8 @@ function buildAiQuestionSuggestionCard(cards = [], memory = {}, now = new Date()
       },
       sourcePayload: {
         aiQuestion: true,
+        questionId: candidate.questionId,
+        question: candidate.question,
         relatedCardId: candidate.relatedCardId,
         memoryUpdateSuggested: candidate.memoryUpdateSuggested,
       },
@@ -5598,6 +5656,12 @@ function App() {
   const [aiContextMemory, setAiContextMemory] = useState(loadAiContextMemory)
   const [aiMemoryQuestionUpdate, setAiMemoryQuestionUpdate] = useState({
     updatedFromQuestion: false,
+    questionId: null,
+    question: null,
+    answeredAt: null,
+    answer: null,
+    contextUpdateSavedOrSuggested: null,
+    removedAfterSubmit: false,
     lastQuestionAnswer: null,
     lastSuggestedMemoryUpdate: null,
   })
@@ -7540,18 +7604,45 @@ function App() {
     () => ({
       sections: [
         'General',
-        'AI',
+        'Sources',
+        'AI Planning',
         'AI Context & Memory',
-        'Sources / Integrations',
+        'Appearance / Desktop',
         'Developer / Diagnostics',
       ],
+      obsoleteSettingsHiddenOrRemoved: [
+        'retired daily AI briefing setting',
+        'retired week forecast setting',
+        'generic AI preference checkboxes',
+        'normal-view AI usage counters',
+      ],
       developerDiagnosticsCollapsed: true,
-      aiContextMemoryVisible: true,
-      contextTextLength: String(aiContextMemory.contextText ?? '').length,
-      contextUpdatedAt: aiContextMemory.updatedAt ?? null,
-      contextUpdatedBy: aiContextMemory.updatedBy ?? null,
+      devDiagnosticsAvailable: [
+        'window.__NORTHLINE_AI_STABILITY_DIAGNOSTIC__',
+        'window.__NORTHLINE_AI_CARD_SELECTION_DIAGNOSTIC__',
+        'window.__NORTHLINE_SOURCE_REFRESH_DIAGNOSTIC__',
+        'window.__NORTHLINE_AI_MEMORY_DIAGNOSTIC__',
+        'window.__NORTHLINE_AI_QUESTION_DIAGNOSTIC__',
+        'window.__NORTHLINE_LOOKAHEAD_TEXT_DIAGNOSTIC__',
+        'window.__NORTHLINE_GROUPED_CARD_DIAGNOSTIC__',
+        'window.__NORTHLINE_SCHEDULE_VALIDATION_DIAGNOSTIC__',
+      ],
+      normalSettingsActions: [
+        'Save AI context',
+        'Reset AI context',
+        'Toggle source auto-refresh',
+        'Refresh or save wallpaper',
+        'Set desktop startup',
+        'Connect WHOOP',
+      ],
+      developerActions: [
+        'Show AI Refresh Health',
+        'Reset AI counters',
+        'Disconnect WHOOP',
+        'Copy diagnostic JSON',
+      ],
     }),
-    [aiContextMemory.contextText, aiContextMemory.updatedAt, aiContextMemory.updatedBy],
+    [],
   )
   const aiMemoryDiagnostic = useMemo(
     () => ({
@@ -7571,6 +7662,33 @@ function App() {
       aiMemoryQuestionUpdate.lastQuestionAnswer,
       aiMemoryQuestionUpdate.lastSuggestedMemoryUpdate,
       aiMemoryQuestionUpdate.updatedFromQuestion,
+    ],
+  )
+  const aiQuestionDiagnostic = useMemo(
+    () => ({
+      questionShown: Boolean(aiQuestionSuggestionResult.card),
+      questionId: aiMemoryQuestionUpdate.questionId ?? aiQuestionSuggestionResult.diagnostic.questionId ?? null,
+      question: aiMemoryQuestionUpdate.question ?? aiQuestionSuggestionResult.diagnostic.question ?? null,
+      answered: Boolean(aiMemoryQuestionUpdate.answeredAt),
+      answeredAt: aiMemoryQuestionUpdate.answeredAt ?? null,
+      answer: aiMemoryQuestionUpdate.answer ?? null,
+      contextUpdateSavedOrSuggested:
+        aiMemoryQuestionUpdate.contextUpdateSavedOrSuggested ??
+        aiQuestionSuggestionResult.diagnostic.contextUpdateSavedOrSuggested ??
+        null,
+      removedAfterSubmit: Boolean(aiMemoryQuestionUpdate.removedAfterSubmit),
+    }),
+    [
+      aiMemoryQuestionUpdate.answer,
+      aiMemoryQuestionUpdate.answeredAt,
+      aiMemoryQuestionUpdate.contextUpdateSavedOrSuggested,
+      aiMemoryQuestionUpdate.question,
+      aiMemoryQuestionUpdate.questionId,
+      aiMemoryQuestionUpdate.removedAfterSubmit,
+      aiQuestionSuggestionResult.card,
+      aiQuestionSuggestionResult.diagnostic.contextUpdateSavedOrSuggested,
+      aiQuestionSuggestionResult.diagnostic.question,
+      aiQuestionSuggestionResult.diagnostic.questionId,
     ],
   )
   const groupedCardDiagnostic = useMemo(
@@ -11447,6 +11565,69 @@ function App() {
       },
     }
     const finalDailyScheduleRows = todayDailyPlan?.items ?? []
+    const dueTodayRankedItemsForScheduleValidation = (Array.isArray(rankedSchedulingItemsForDiagnostic)
+      ? rankedSchedulingItemsForDiagnostic
+      : [])
+      .filter((item) =>
+        Number(item?.urgencyTier) <= 1 &&
+          !['calendar', 'exam', 'brown_event', 'weather', 'whoop'].includes(String(item?.sourceType ?? '').toLowerCase()),
+      )
+    const getScheduleValidationRowsForTitle = (title) => {
+      const titleKey = normalizeDiagnosticKey(title)
+
+      if (!titleKey) {
+        return []
+      }
+
+      return finalDailyScheduleRows.filter((row) => {
+        const rowKey = normalizeDiagnosticKey(row?.title)
+        return rowKey && (rowKey.includes(titleKey) || titleKey.includes(rowKey))
+      })
+    }
+    const scheduleValidationDueTodayItems = dueTodayRankedItemsForScheduleValidation.map((item) => {
+      const matchingRows = getScheduleValidationRowsForTitle(item.title)
+      const scheduledMinutes = matchingRows.reduce((total, row) => total + getDiagnosticScheduleMinutes(row), 0)
+      const largestScheduledBlockMinutes = matchingRows.reduce(
+        (largest, row) => Math.max(largest, getDiagnosticScheduleMinutes(row)),
+        0,
+      )
+
+      return {
+        id: String(item.id ?? ''),
+        title: String(item.title ?? ''),
+        dueAt: item.dueAt ?? item.dueDate ?? null,
+        estimateMinutes: Number.isFinite(Number(item.estimateMinutes)) ? Number(item.estimateMinutes) : null,
+        scheduledMinutes,
+        largestScheduledBlockMinutes,
+        underScheduled: scheduledMinutes < 45 || largestScheduledBlockMinutes < 45,
+      }
+    })
+    const scheduleValidationOpenRecoveryBlocks = finalDailyScheduleRows
+      .filter((row) => /\b(open|recovery|recover|wind down|decompress|optional|buffer|free)\b/i.test(String(row?.title ?? '')))
+      .map((row) => {
+        const durationMinutes = getDiagnosticScheduleMinutes(row)
+        const dueTodayUnderScheduled = scheduleValidationDueTodayItems.some((item) => item.underScheduled)
+
+        return {
+          start: row.start ?? null,
+          end: row.end ?? null,
+          durationMinutes,
+          allowed: !(dueTodayUnderScheduled && durationMinutes > 45),
+          reason: dueTodayUnderScheduled && durationMinutes > 45
+            ? 'Long recovery/open time remains while due-today work is under-scheduled.'
+            : 'Recovery/open time is within the due-today guardrail.',
+        }
+      })
+    const scheduleValidationDiagnostic = {
+      localDate: todayKey,
+      dueTodayItems: scheduleValidationDueTodayItems,
+      openRecoveryBlocks: scheduleValidationOpenRecoveryBlocks,
+      repairsApplied: todayDailyPlanValidation.scheduleValidationRepairs ?? [],
+      validationPassed:
+        Boolean(todayDailyPlan?.items?.length) &&
+        !scheduleValidationDueTodayItems.some((item) => item.underScheduled) &&
+        !scheduleValidationOpenRecoveryBlocks.some((block) => !block.allowed),
+    }
     const finalDailyBrief = compactDiagnosticText(todayDailyPlan?.brief)
     const scheduleRowText = finalDailyScheduleRows.map((item) => compactDiagnosticText(item.title)).join(' ')
     const dailyBriefMatchesSchedule = Boolean(
@@ -11754,7 +11935,11 @@ function App() {
 
       if (!text) return ''
       if (/^note\s*:/i.test(text)) return 'note includes a duplicate Note label'
+      if (/^\s*\(/.test(text)) return 'note starts with a parenthetical fragment'
       if (/^\+/.test(text)) return 'note starts with a template plus marker'
+      if (/\+/.test(text)) return 'note uses plus signs as sentence glue'
+      if (/\bpre\/post\b/i.test(text)) return 'note uses shorthand instead of natural wording'
+      if (/,\s*[A-Z]\.?$/i.test(text)) return 'note has an unfinished trailing fragment'
       if (/^shapes the day\b/i.test(text)) return 'note starts with a missing-subject fragment'
       if (/\s+-\s+/.test(text)) return 'note contains awkward template punctuation'
       if (text.length < 20 && !/\b(rest|open|submit|exam|shift)\b/i.test(text)) return 'note is too short to be useful'
@@ -12609,13 +12794,14 @@ function App() {
     window.__NORTHLINE_AI_REFRESH_RULES_DIAGNOSTIC__ = aiRefreshRulesDiagnostic
     window.__NORTHLINE_AI_REFRESH_ATTEMPT_LOG__ = cloneDiagnosticValue(aiRefreshAttemptLogRef.current)
     window.__NORTHLINE_AI_CARD_SELECTION_DIAGNOSTIC__ = aiCardSelectionDiagnostic
+    window.__NORTHLINE_SCHEDULE_VALIDATION_DIAGNOSTIC__ = scheduleValidationDiagnostic
     window.__NORTHLINE_SETTINGS_DIAGNOSTIC__ = settingsDiagnostic
     window.__NORTHLINE_AI_MEMORY_DIAGNOSTIC__ = aiMemoryDiagnostic
     window.__NORTHLINE_SOURCE_REFRESH_DIAGNOSTIC__ = buildNorthlineSourceRefreshDiagnostic(
       refreshDiagnostic,
       sourceAutoRefreshState,
     )
-    window.__NORTHLINE_AI_QUESTION_DIAGNOSTIC__ = aiQuestionSuggestionResult.diagnostic
+    window.__NORTHLINE_AI_QUESTION_DIAGNOSTIC__ = aiQuestionDiagnostic
     window.__NORTHLINE_LOOKAHEAD_TEXT_DIAGNOSTIC__ = lookAheadTextDiagnostic
     window.__NORTHLINE_GROUPED_CARD_DIAGNOSTIC__ = groupedCardDiagnostic
     window.__NORTHLINE_AI_OUTPUT_QUALITY_DIAGNOSTIC__ = aiOutputQualityDiagnostic
@@ -12694,7 +12880,7 @@ function App() {
     aiCardSelectionDiagnostic,
     aiMemoryDiagnostic,
     aiInputDiagnostic,
-    aiQuestionSuggestionResult.diagnostic,
+    aiQuestionDiagnostic,
     aiInsightCache.output,
     aiInsightCache.inputSummary,
     aiInsightCache.generatedAt,
@@ -13066,6 +13252,12 @@ function App() {
     setAiContextMemory(resetAiContextMemory(new Date()))
     setAiMemoryQuestionUpdate({
       updatedFromQuestion: false,
+      questionId: null,
+      question: null,
+      answeredAt: null,
+      answer: null,
+      contextUpdateSavedOrSuggested: null,
+      removedAfterSubmit: false,
       lastQuestionAnswer: null,
       lastSuggestedMemoryUpdate: null,
     })
@@ -13084,6 +13276,14 @@ function App() {
     }
 
     if (/immunization|health forms|tb risk/i.test(`${question} ${cleanAnswer}`)) {
+      if (/\b(yes|yep|yeah|have them|available|ready|found|got them)\b/i.test(cleanAnswer)) {
+        return 'Immunization records are available; Brown health forms can be completed in one sitting.'
+      }
+
+      if (/\b(no|not yet|need to|request|find|missing|do not have|don't have|unavailable)\b/i.test(cleanAnswer)) {
+        return 'Immunization records are not available yet; schedule a request/find-records step before Brown health form submission.'
+      }
+
       return cleanAnswer
         ? `Brown health forms context: ${cleanAnswer}`
         : 'Brown health forms need an immunization-record availability check.'
@@ -13109,12 +13309,38 @@ function App() {
     }
 
     const suggestedMemoryUpdate = buildAiQuestionContextLine(suggestion, cleanAnswer)
+    const questionId = String(suggestion?.sourcePayload?.questionId ?? suggestion?.id ?? '').trim()
+    const question = String(suggestion?.sourcePayload?.question ?? suggestion?.title ?? '').trim()
+    const answeredAt = new Date()
 
-    setAiContextMemory((currentMemory) =>
-      appendAiContextMemoryLine(currentMemory, suggestedMemoryUpdate, 'ai', new Date()),
-    )
+    setAiContextMemory((currentMemory) => {
+      const withContextLine = appendAiContextMemoryLine(
+        currentMemory,
+        suggestedMemoryUpdate,
+        'ai',
+        answeredAt,
+      )
+
+      return recordAiQuestionAnswer(
+        withContextLine,
+        {
+          questionId,
+          question,
+          answer: cleanAnswer,
+          contextUpdate: suggestedMemoryUpdate,
+        },
+        answeredAt,
+      )
+    })
+    dismissSuggestion(suggestion)
     setAiMemoryQuestionUpdate({
       updatedFromQuestion: true,
+      questionId,
+      question,
+      answeredAt: answeredAt.toISOString(),
+      answer: cleanAnswer,
+      contextUpdateSavedOrSuggested: `- ${suggestedMemoryUpdate.replace(/^[-*]\s*/, '')}`,
+      removedAfterSubmit: true,
       lastQuestionAnswer: cleanAnswer,
       lastSuggestedMemoryUpdate: `- ${suggestedMemoryUpdate.replace(/^[-*]\s*/, '')}`,
     })
@@ -13134,7 +13360,7 @@ function App() {
       ...currentState,
       autoDailyBriefingEnabled: Boolean(value),
     }))
-    setLocalActionNotice('Daily Briefing setting saved.')
+    setLocalActionNotice('AI planning automation setting saved.')
   }
 
   const restoreSnoozedItem = (item) => {
