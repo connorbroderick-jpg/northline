@@ -554,6 +554,39 @@ function AiPlanningSettingsSection() {
   )
 }
 
+function GeneralPlanningSettingsSection() {
+  const planningDefaults = [
+    ['Preferred wake time', 'Used by Today Schedule when source context provides a planning day.'],
+    ['Preferred sleep time', 'Used to cap late work and wind-down timing.'],
+    ['Daily focus goal', 'Used by focus tracking and work-block planning.'],
+    ['Minimum useful work block', 'Protects the schedule from tiny ineffective work rows.'],
+    ['Ideal deep work block', 'Guides large assignment/project blocks.'],
+    ['Default planning style', 'Balanced source-backed planning.'],
+    ['Risk tolerance', 'Deadline-first when due-today work is active.'],
+  ]
+
+  return (
+    <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
+      <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
+        Planning defaults
+      </h3>
+      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)]">
+        {planningDefaults.map(([label, description]) => (
+          <div
+            key={label}
+            className="rounded-2xl border border-white/10 bg-white/6 px-3 py-2"
+          >
+            <span className="block text-[color:var(--text-primary)]">{label}</span>
+            <span className="mt-0.5 block leading-5 text-[color:var(--text-muted)]">
+              {description}
+            </span>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
 function DesktopSettingsSection() {
   const getDesktopApi = () =>
     typeof window === 'undefined' ? null : window.northlineDesktop
@@ -986,6 +1019,16 @@ export default function DataSourcesPanel({
   const CloseIcon = commonIconMap.close
   const PanelIcon = commonIconMap.sourcePanelTitle
   const panelSources = sortSources([buildBackendSource(backendStatus), ...(sources ?? [])])
+  const userSourceNames = new Set([
+    'Google Calendar',
+    'Google Sheets',
+    'Todoist',
+    'Brown Events',
+    'Dining Menus',
+    'Weather',
+    'WHOOP',
+  ])
+  const userSources = panelSources.filter((source) => userSourceNames.has(source.name))
 
   return (
     <div className="fixed inset-0 z-40">
@@ -1026,15 +1069,25 @@ export default function DataSourcesPanel({
           </div>
 
           <div className="signal-scrollbar flex-1 space-y-3 overflow-y-auto px-5 py-5 sm:px-6">
-            <SettingsGroup title="General">
-              <section className="rounded-[22px] border border-white/10 bg-black/10 p-4">
-                <h3 className="text-base font-semibold text-[color:var(--text-primary)]">
-                  Planning defaults
-                </h3>
-                <p className="mt-1 text-sm leading-6 text-[color:var(--text-muted)]">
-                  Northline prioritizes source-backed deadlines, calendar constraints, useful work blocks, meals, and realistic wind-down.
-                </p>
-              </section>
+            <SettingsGroup title="Appearance">
+              <BackgroundSettingsSection
+                background={background}
+                onPinCurrentWallpaper={onPinCurrentWallpaper}
+                onPinSavedWallpaper={onPinSavedWallpaper}
+                onPreferenceChange={onBackgroundPreferenceChange}
+                onRefresh={onBackgroundRefresh}
+                onRemoveSavedWallpaper={onRemoveSavedWallpaper}
+                onSaveCurrentWallpaper={onSaveCurrentWallpaper}
+                onSetSavedWallpaperCurrent={onSetSavedWallpaperCurrent}
+                onUnpinWallpaper={onUnpinWallpaper}
+                preferences={backgroundPreferences}
+                refreshState={backgroundRefreshState}
+              />
+              <DesktopSettingsSection />
+            </SettingsGroup>
+
+            <SettingsGroup title="General Planning">
+              <GeneralPlanningSettingsSection />
             </SettingsGroup>
 
             <SettingsGroup title="Sources">
@@ -1042,7 +1095,7 @@ export default function DataSourcesPanel({
                 onSourceAutoRefreshChange={onSourceAutoRefreshChange}
                 sourceAutoRefreshState={sourceAutoRefreshState}
               />
-              {panelSources.map((source) => (
+              {userSources.map((source) => (
                 <SourceRow
                   key={source.name}
                   onConnectWhoop={onConnectWhoop}
@@ -1063,23 +1116,6 @@ export default function DataSourcesPanel({
                 onContextSave={onAiContextMemorySave}
                 onPreferenceChange={onAiContextMemoryPreferenceChange}
               />
-            </SettingsGroup>
-
-            <SettingsGroup title="Appearance / Desktop">
-              <BackgroundSettingsSection
-                background={background}
-                onPinCurrentWallpaper={onPinCurrentWallpaper}
-                onPinSavedWallpaper={onPinSavedWallpaper}
-                onPreferenceChange={onBackgroundPreferenceChange}
-                onRefresh={onBackgroundRefresh}
-                onRemoveSavedWallpaper={onRemoveSavedWallpaper}
-                onSaveCurrentWallpaper={onSaveCurrentWallpaper}
-                onSetSavedWallpaperCurrent={onSetSavedWallpaperCurrent}
-                onUnpinWallpaper={onUnpinWallpaper}
-                preferences={backgroundPreferences}
-                refreshState={backgroundRefreshState}
-              />
-              <DesktopSettingsSection />
             </SettingsGroup>
 
             <DeveloperDiagnosticsSection

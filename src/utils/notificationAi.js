@@ -1928,6 +1928,11 @@ function createDailyPlanValidationDiagnostic() {
     briefMentionsMissingScheduleItems: [],
     priorityViolationsDetected: [],
     scheduleValidationRepairs: [],
+    duplicateScheduledItems: [],
+    durationCapViolations: [],
+    renderedScheduleSource: 'ai',
+    fallbackUsed: false,
+    invalidRenderBlocked: false,
     schedulingDecisions: [],
     usableBlocksSeen: [],
     usableBlocksCovered: [],
@@ -2177,8 +2182,22 @@ function getOpenMajorBlockRepairItems({ segmentStart, segmentEnd, blockEndLabel,
     return true
   }
 
+  const hardDueItems = getHardDueTodayWorkItemsForDailyPlan(card, targetCards)
+    .filter((workItem) => {
+      const plannedText = plannedItems.map((item) => normalizePlanTitleKey(item.title)).join(' ')
+      const key = normalizePlanTitleKey(workItem.title)
+      return key && !plannedText.includes(key)
+    })
   const dueItems = getUnplannedDueItems(card, plannedItems)
-  if (dueItems.length) {
+  if (hardDueItems.length) {
+    appendItem({
+      title: hardDueItems[0].title,
+      kind: hardDueItems[0].kind || 'assignment',
+      durationMinutes: Math.min(Math.max(Number(hardDueItems[0].durationMinutes) || 90, 90), 150),
+      sourceCardIds: hardDueItems[0].sourceCardIds ?? [],
+      reason: 'Repaired missing major usable block with source-backed due-today work.',
+    })
+  } else if (dueItems.length) {
     appendItem({
       title: getConcretePlanTitleForDueItems(dueItems.slice(0, 2)),
       durationMinutes: dueItems.length > 1 ? 40 : 30,
@@ -2434,10 +2453,12 @@ function getPriorityWorkItemsForDailyPlan(targetCards = []) {
   const rankedItems = getRankedSchedulingItemsForDailyPlan(targetCards)
   const rankedWorkItems = rankedItems.length
     ? rankedItems.map((item) => ({
-        title: compactText(item.title, 80),
-        kind: getDailyPlanKindForRankedSource(item.sourceType),
-        sourceCardIds: [String(item.id ?? '')].filter(Boolean),
-        durationMinutes: Math.max(
+      title: compactText(item.title, 80),
+      kind: getDailyPlanKindForRankedSource(item.sourceType),
+      sourceType: String(item.sourceType ?? '').toLowerCase(),
+      estimateMinutes: Number(item.estimateMinutes) || Number(item.estimatedMinutes) || null,
+      sourceCardIds: [String(item.id ?? '')].filter(Boolean),
+      durationMinutes: Math.max(
           Number(item.urgencyTier) <= 1 ? 60 : 30,
           Math.min(Number(item.scheduledMinutes) || Number(item.estimateMinutes) || 45, 120),
         ),
@@ -2863,6 +2884,7 @@ function getHardDueTodayWorkItemsForDailyPlan(card = {}, targetCards = []) {
   )
 
   return getPriorityWorkItemsForDailyPlan(targetCards)
+    .filter((workItem) => !['todoist', 'task'].includes(String(workItem.sourceType ?? '').toLowerCase()))
     .filter((workItem) => {
       const key = normalizePlanTitleKey(workItem.title)
       return Boolean(key && [...dueKeys].some((dueKey) => key.includes(dueKey) || dueKey.includes(key)))
@@ -2871,6 +2893,76 @@ function getHardDueTodayWorkItemsForDailyPlan(card = {}, targetCards = []) {
       ...workItem,
       durationMinutes: Math.max(90, Number(workItem.durationMinutes) || 90),
     }))
+}
+
+function getRankedSchedulingItemForPlanTitle(card = {}, planTitle = '') {
+  const rankedItems = getScheduleContextForCard(card)?.today?.rankedSchedulingItems ?? []
+  const title = String(planTitle ?? '')
+
+  return (Array.isArray(rankedItems) ? rankedItems : []).find((item) =>
+    planTitleMatchesRankedItem(title, item?.title),
+  ) ?? null
+}
+
+function getPlanItemLabelOrEstimate(item = {}, card = {}) {
+  const rankedItem = getRankedSchedulingItemForPlanTitle(card, item.title)
+  const labelText = [
+    item.label,
+    item.durationLabel,
+    item.todoistDurationLabel,
+    rankedItem?.label,
+    rankedItem?.durationLabel,
+    rankedItem?.todoistDurationLabel,
+    ...(Array.isArray(rankedItem?.labels) ? rankedItem.labels : []),
+  ].filter(Boolean).join(' ')
+  const estimateMinutes = Number(rankedItem?.estimateMinutes ?? rankedItem?.estimatedMinutes)
+
+  return {
+    rankedItem,
+    labelOrEstimate: compactText(
+      labelText ||
+        (Number.isFinite(estimateMinutes) && estimateMinutes > 0 ? `${Math.round(estimateMinutes)} min estimate` : ''),
+      80,
+    ) || null,
+    estimateMinutes: Number.isFinite(estimateMinutes) && estimateMinutes > 0 ? Math.round(estimateMinutes) : null,
+  }
+}
+
+function getDurationCapForPlanItem(item = {}, card = {}) {
+  const { rankedItem, labelOrEstimate, estimateMinutes } = getPlanItemLabelOrEstimate(item, card)
+  const title = String(item?.title ?? '')
+  const text = `${title} ${labelOrEstimate ?? ''}`.toLowerCase()
+  const sourceType = String(rankedItem?.sourceType ?? '').toLowerCase()
+
+  if (['calendar', 'exam', 'weather', 'whoop', 'brown_event'].includes(sourceType) || item.locked || item.kind === 'calendar_event') {
+    return { maxAllowedMinutes: null, labelOrEstimate, reason: '' }
+  }
+
+  if (/\bvery\s*quick\b/.test(text)) {
+    return { maxAllowedMinutes: 15, labelOrEstimate: labelOrEstimate || 'Very Quick', reason: 'Very Quick items should stay in a 5-15 minute block.' }
+  }
+
+  if (/\bquick\b/.test(text) || /\b(laundry|trash|dish(?:es)?|email|errand)\b/.test(text)) {
+    return { maxAllowedMinutes: 30, labelOrEstimate: labelOrEstimate || 'Quick', reason: 'Quick tasks should be one short duration-capped block.' }
+  }
+
+  if (/\bmoderate\b/.test(text)) {
+    return { maxAllowedMinutes: 60, labelOrEstimate: labelOrEstimate || 'Moderate', reason: 'Moderate tasks should stay under an hour unless the source estimate says otherwise.' }
+  }
+
+  if (/\blong\b/.test(text) && !/\bvery\s*long\b/.test(text)) {
+    return { maxAllowedMinutes: 180, labelOrEstimate: labelOrEstimate || 'Long', reason: 'Long tasks can use a larger block, but should not consume the whole day by accident.' }
+  }
+
+  if (estimateMinutes !== null && estimateMinutes > 0 && sourceType === 'todoist') {
+    return {
+      maxAllowedMinutes: Math.max(15, Math.min(180, estimateMinutes)),
+      labelOrEstimate,
+      reason: 'Todoist scheduled time should not exceed its source estimate.',
+    }
+  }
+
+  return { maxAllowedMinutes: null, labelOrEstimate, reason: '' }
 }
 
 function isReclaimableFutureAdminBlock(item = {}, dueWorkItem = {}) {
@@ -2886,7 +2978,7 @@ function isReclaimableRecoveryBlock(item = {}) {
   const duration = dailyPlanItemDurationMinutes(item)
 
   return duration !== null &&
-    duration > 60 &&
+    duration > 45 &&
     !item.locked &&
     /\b(open|recovery|recover|wind down|optional|buffer|free|decompress)\b/i.test(item.title)
 }
@@ -2900,7 +2992,7 @@ function replaceScheduleBlockWithDueWork(items, index, workItem, diagnostic, rea
   }
 
   const isRecovery = /\b(recovery|recover|wind down|decompress|open)\b/i.test(item.title)
-  const preservedWindDownMinutes = isRecovery ? Math.min(45, Math.max(0, duration - 90)) : 0
+  const preservedWindDownMinutes = isRecovery && duration > 60 ? 45 : 0
   const workMinutes = Math.max(30, duration - preservedWindDownMinutes)
   const workEnd = item.startMinutes + workMinutes
   const before = `${item.start}-${item.end} ${item.title}`
@@ -2945,38 +3037,214 @@ function replaceScheduleBlockWithDueWork(items, index, workItem, diagnostic, rea
   ]
 }
 
+function getDuplicatePlanItemGroups(items = []) {
+  const groups = new Map()
+
+  items.forEach((item, index) => {
+    if (item.locked || ['calendar_event', 'meal', 'optional', 'buffer'].includes(item.kind)) {
+      return
+    }
+
+    const key = normalizePlanTitleKey(item.title)
+    if (!key) {
+      return
+    }
+
+    const current = groups.get(key) ?? { title: item.title, entries: [] }
+    current.entries.push({ item, index, durationMinutes: dailyPlanItemDurationMinutes(item) ?? 0 })
+    groups.set(key, current)
+  })
+
+  return [...groups.values()].filter((group) => group.entries.length > 1)
+}
+
+function isHardDueWorkTitle(title, hardDueItems = []) {
+  return hardDueItems.some((workItem) => planTitleMatchesRankedItem(title, workItem.title))
+}
+
+function splitCappedPlanItemWithDueWork(items, index, capMinutes, dueWorkItem, diagnostic, reason) {
+  const item = items[index]
+  const duration = dailyPlanItemDurationMinutes(item)
+
+  if (duration === null || duration <= capMinutes || duration - capMinutes < 20) {
+    return items
+  }
+
+  const cappedEnd = item.startMinutes + capMinutes
+  const before = `${item.start}-${item.end} ${item.title}`
+  const cappedItem = {
+    ...item,
+    end: formatMinutesAsClockLabel(cappedEnd),
+    endMinutes: cappedEnd,
+    reason: reason || 'Capped quick task duration before due work.',
+  }
+  const dueItem = {
+    ...item,
+    start: formatMinutesAsClockLabel(cappedEnd),
+    startMinutes: cappedEnd,
+    title: dueWorkItem.title,
+    kind: dueWorkItem.kind || 'assignment',
+    sourceCardIds: dueWorkItem.sourceCardIds ?? [],
+    reason: `${dueWorkItem.title} is due today/tonight, so excess quick-task time was reclaimed.`,
+    aiSuggested: true,
+    locked: false,
+  }
+
+  diagnostic.scheduleValidationRepairs.push({
+    reason: dueItem.reason,
+    before,
+    after: `${cappedItem.start}-${cappedItem.end} ${cappedItem.title} / ${dueItem.start}-${dueItem.end} ${dueItem.title}`,
+  })
+
+  return [
+    ...items.slice(0, index),
+    cappedItem,
+    dueItem,
+    ...items.slice(index + 1),
+  ]
+}
+
+function repairDuplicateAndOverlongTasksForDueWork(items = [], card = {}, hardDueItems = [], diagnostic = createDailyPlanValidationDiagnostic()) {
+  let nextItems = [...items]
+  const primaryDueWork = hardDueItems.find((workItem) => getScheduledMinutesForWorkItem(workItem, nextItems) < 90) ?? hardDueItems[0] ?? null
+
+  if (!primaryDueWork) {
+    return nextItems
+  }
+
+  for (const group of getDuplicatePlanItemGroups(nextItems)) {
+    if (isHardDueWorkTitle(group.title, hardDueItems)) {
+      diagnostic.duplicateScheduledItems.push({
+        title: group.title,
+        count: group.entries.length,
+        totalMinutes: group.entries.reduce((total, entry) => total + entry.durationMinutes, 0),
+        allowed: true,
+        reason: 'Allowed split because this is source-backed due-today work.',
+      })
+      continue
+    }
+
+    const firstEntry = group.entries[0]
+    const cap = getDurationCapForPlanItem(firstEntry.item, card)
+    const maxAllowedMinutes = cap.maxAllowedMinutes ?? Math.max(30, firstEntry.durationMinutes)
+
+    diagnostic.duplicateScheduledItems.push({
+      title: group.title,
+      count: group.entries.length,
+      totalMinutes: group.entries.reduce((total, entry) => total + entry.durationMinutes, 0),
+      allowed: false,
+      reason: 'Repeated non-source-backed task blocks were reclaimed for due-today work.',
+    })
+
+    for (const entry of [...group.entries].slice(1).sort((left, right) => right.index - left.index)) {
+      nextItems = replaceScheduleBlockWithDueWork(
+        nextItems,
+        entry.index,
+        primaryDueWork,
+        diagnostic,
+        `${primaryDueWork.title} is due today/tonight, so repeated ${group.title} time was reclaimed.`,
+      )
+    }
+
+    const firstIndex = nextItems.findIndex((item) =>
+      normalizePlanTitleKey(item.title) === normalizePlanTitleKey(group.title),
+    )
+    if (firstIndex !== -1) {
+      nextItems = splitCappedPlanItemWithDueWork(
+        nextItems,
+        firstIndex,
+        maxAllowedMinutes,
+        primaryDueWork,
+        diagnostic,
+        'Capped repeated quick task before due-today work.',
+      )
+    }
+  }
+
+  for (let index = nextItems.length - 1; index >= 0; index -= 1) {
+    const item = nextItems[index]
+    if (isHardDueWorkTitle(item.title, hardDueItems)) {
+      continue
+    }
+
+    const duration = dailyPlanItemDurationMinutes(item)
+    const cap = getDurationCapForPlanItem(item, card)
+
+    if (duration === null || cap.maxAllowedMinutes === null || duration <= cap.maxAllowedMinutes) {
+      continue
+    }
+
+    diagnostic.durationCapViolations.push({
+      title: item.title,
+      labelOrEstimate: cap.labelOrEstimate,
+      scheduledMinutes: duration,
+      maxAllowedMinutes: cap.maxAllowedMinutes,
+      reason: cap.reason,
+    })
+
+    nextItems = splitCappedPlanItemWithDueWork(
+      nextItems,
+      index,
+      cap.maxAllowedMinutes,
+      primaryDueWork,
+      diagnostic,
+      cap.reason,
+    )
+  }
+
+  return nextItems
+}
+
 function enforceDueTodayDailyPlanConstraints(items = [], card = {}, targetCards = [], diagnostic = createDailyPlanValidationDiagnostic()) {
   let nextItems = [...items]
   const hardDueItems = getHardDueTodayWorkItemsForDailyPlan(card, targetCards)
 
+  nextItems = repairDuplicateAndOverlongTasksForDueWork(nextItems, card, hardDueItems, diagnostic)
+
   for (const workItem of hardDueItems) {
     const scheduledMinutes = getScheduledMinutesForWorkItem(workItem, nextItems)
     const largestBlock = getLargestScheduledBlockForWorkItem(workItem, nextItems)
-    const underScheduled = scheduledMinutes < 45 || largestBlock < 45
+    const targetMinutes = Math.min(90, Math.max(45, Number(workItem.durationMinutes) || 90))
+    const targetLargestBlock = Math.min(60, targetMinutes)
+    const underScheduled = scheduledMinutes < targetMinutes || largestBlock < targetLargestBlock
 
-    if (!underScheduled) {
-      continue
+    if (underScheduled) {
+      const futureAdminIndex = nextItems.findIndex((item) => isReclaimableFutureAdminBlock(item, workItem))
+      if (futureAdminIndex !== -1) {
+        nextItems = replaceScheduleBlockWithDueWork(
+          nextItems,
+          futureAdminIndex,
+          workItem,
+          diagnostic,
+          `${workItem.title} is due today/tonight, so it replaced future admin that can wait.`,
+        )
+      }
+
+      const recoveryIndex = nextItems.findIndex((item) => isReclaimableRecoveryBlock(item))
+      if (getScheduledMinutesForWorkItem(workItem, nextItems) < 90 && recoveryIndex !== -1) {
+        nextItems = replaceScheduleBlockWithDueWork(
+          nextItems,
+          recoveryIndex,
+          workItem,
+          diagnostic,
+          `${workItem.title} is due today/tonight, so long recovery was capped and reclaimed for source-backed work.`,
+        )
+      }
     }
 
-    const futureAdminIndex = nextItems.findIndex((item) => isReclaimableFutureAdminBlock(item, workItem))
-    if (futureAdminIndex !== -1) {
+    const estimatedNeed = Number(workItem.estimateMinutes) || Number(workItem.durationMinutes) || 0
+    const remainingRecoveryIndex = nextItems.findIndex((item) => isReclaimableRecoveryBlock(item))
+    if (
+      estimatedNeed >= 120 &&
+      getScheduledMinutesForWorkItem(workItem, nextItems) < Math.min(estimatedNeed, 240) &&
+      remainingRecoveryIndex !== -1
+    ) {
       nextItems = replaceScheduleBlockWithDueWork(
         nextItems,
-        futureAdminIndex,
+        remainingRecoveryIndex,
         workItem,
         diagnostic,
-        `${workItem.title} is due today/tonight, so it replaced future admin that can wait.`,
-      )
-    }
-
-    const recoveryIndex = nextItems.findIndex((item) => isReclaimableRecoveryBlock(item))
-    if (getScheduledMinutesForWorkItem(workItem, nextItems) < 90 && recoveryIndex !== -1) {
-      nextItems = replaceScheduleBlockWithDueWork(
-        nextItems,
-        recoveryIndex,
-        workItem,
-        diagnostic,
-        `${workItem.title} is due today/tonight, so long recovery was capped and reclaimed for source-backed work.`,
+        `${workItem.title} still needs substantial due-tonight progress, so excess recovery was capped.`,
       )
     }
   }
@@ -3250,12 +3518,60 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
   ]
 
   const validationFailureReasons = []
+  const hardDueItemsForFinalValidation = getHardDueTodayWorkItemsForDailyPlan(card, targetCards)
+  for (const group of getDuplicatePlanItemGroups(items)) {
+    const totalMinutes = group.entries.reduce((total, entry) => total + entry.durationMinutes, 0)
+    const allowed = isHardDueWorkTitle(group.title, hardDueItemsForFinalValidation)
+
+    if (!diagnostic.duplicateScheduledItems.some((entry) => normalizePlanTitleKey(entry.title) === normalizePlanTitleKey(group.title))) {
+      diagnostic.duplicateScheduledItems.push({
+        title: group.title,
+        count: group.entries.length,
+        totalMinutes,
+        allowed,
+        reason: allowed
+          ? 'Allowed split because this is source-backed due-today work.'
+          : 'Duplicate non-source-backed task remained after repair.',
+      })
+    }
+
+    if (!allowed) {
+      validationFailureReasons.push(`duplicate task blocks remain: ${group.title}`)
+    }
+  }
+  for (const item of items) {
+    if (isHardDueWorkTitle(item.title, hardDueItemsForFinalValidation)) {
+      continue
+    }
+
+    const duration = dailyPlanItemDurationMinutes(item)
+    const cap = getDurationCapForPlanItem(item, card)
+
+    if (duration === null || cap.maxAllowedMinutes === null || duration <= cap.maxAllowedMinutes) {
+      continue
+    }
+
+    if (!diagnostic.durationCapViolations.some((entry) =>
+      normalizePlanTitleKey(entry.title) === normalizePlanTitleKey(item.title) &&
+        Number(entry.scheduledMinutes) === duration,
+    )) {
+      diagnostic.durationCapViolations.push({
+        title: item.title,
+        labelOrEstimate: cap.labelOrEstimate,
+        scheduledMinutes: duration,
+        maxAllowedMinutes: cap.maxAllowedMinutes,
+        reason: cap.reason,
+      })
+    }
+
+    validationFailureReasons.push(`${item.title} exceeds duration cap`)
+  }
   for (const workItem of getHardDueTodayWorkItemsForDailyPlan(card, targetCards)) {
     const scheduledMinutes = getScheduledMinutesForWorkItem(workItem, items)
     const largestBlock = getLargestScheduledBlockForWorkItem(workItem, items)
     const longRecovery = items.find((item) => isReclaimableRecoveryBlock(item))
 
-    if ((scheduledMinutes < 45 || largestBlock < 45) && longRecovery) {
+    if ((scheduledMinutes < 90 || largestBlock < 60) && longRecovery) {
       validationFailureReasons.push(`${workItem.title} due today is under-scheduled while long recovery remains`)
     }
   }
@@ -3412,8 +3728,11 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
   diagnostic.chronological = chronological
   diagnostic.validationFailureReasons = [...new Set(validationFailureReasons)]
   diagnostic.validationPassed = diagnostic.validationFailureReasons.length === 0
+  diagnostic.renderedScheduleSource = diagnostic.scheduleValidationRepairs.length ? 'ai_repaired' : 'ai'
+  diagnostic.invalidRenderBlocked = diagnostic.scheduleValidationRepairs.length > 0
 
   if (!items.length || !diagnostic.validationPassed) {
+    diagnostic.invalidRenderBlocked = true
     return { plan: null, diagnostic }
   }
 
@@ -4763,6 +5082,13 @@ function ensureDeterministicTodayScheduleInsights({
         reason: planResult.diagnostic?.validationFailureReasons?.join('; ') || 'deterministic Today Schedule repair did not pass validation',
       })
       continue
+    }
+
+    planResult.plan.validationDiagnostic = {
+      ...(planResult.plan.validationDiagnostic ?? {}),
+      renderedScheduleSource: 'deterministic_fallback',
+      fallbackUsed: true,
+      invalidRenderBlocked: Boolean(existingInsight),
     }
 
     const nativeText = compactNativeLabel(planResult.plan.brief, 120)

@@ -6622,46 +6622,46 @@ function App() {
         if (source.name === 'OpenAI') {
           const metrics = [
             {
-              label: 'Daily briefing',
+              label: 'Today Schedule AI',
               value: `${todayAiUsage.briefingRefreshesToday} / ${aiUsageSettings.briefingDailyLimit} today`,
             },
             {
-              label: 'Briefing cache',
+              label: 'AI cache',
               value: `${aiUsageSettings.aiCacheMinutes} min`,
             },
-            { label: 'Cards returned', value: briefingState.cards.length },
+            { label: 'AI cards returned', value: briefingState.cards.length },
             {
-              label: 'Week forecast',
+              label: 'Look Ahead AI',
               value: `${todayAiUsage.weekForecastsToday} / ${aiUsageSettings.maxWeekForecastsPerDay} today`,
             },
             {
-              label: 'Week cooldown',
+              label: 'Look Ahead cooldown',
               value: `${aiUsageSettings.weekForecastCooldownMinutes} min`,
             },
-            { label: 'Week cards', value: weekForecastState.cards.length },
+            { label: 'Look Ahead cards', value: weekForecastState.cards.length },
             {
-              label: 'Last briefing',
+              label: 'Last AI run',
               value: formatStatusMetricTime(
                 todayAiUsage.lastBriefingRefreshAt ?? briefingState.refreshedAt,
-                'No briefing refresh recorded today',
+                'No AI refresh recorded today',
               ),
             },
             {
-              label: 'Direct questions',
+              label: 'Ask Northline',
               value: `${todayAiUsage.directQuestionsToday} / ${aiUsageSettings.maxDirectQuestionsPerDay}`,
             },
             {
-              label: 'Briefings today',
+              label: 'AI planning runs',
               value: `${todayAiUsage.briefingRefreshesToday} / ${aiUsageSettings.briefingDailyLimit}`,
             },
             {
-              label: 'Direct cooldown',
+              label: 'Ask cooldown',
               value: `${aiUsageSettings.directQuestionCooldownMinutes} min`,
             },
           ]
 
           const aiOptions = {
-            displayName: 'OpenAI / AI',
+            displayName: 'AI Planning',
             health: {
               configured: sourceConfigured.openAi,
               expected: sourceConfigured.openAi,
@@ -7603,11 +7603,11 @@ function App() {
   const settingsDiagnostic = useMemo(
     () => ({
       sections: [
-        'General',
+        'Appearance',
+        'General Planning',
         'Sources',
         'AI Planning',
         'AI Context & Memory',
-        'Appearance / Desktop',
         'Developer / Diagnostics',
       ],
       obsoleteSettingsHiddenOrRemoved: [
@@ -11570,7 +11570,7 @@ function App() {
       : [])
       .filter((item) =>
         Number(item?.urgencyTier) <= 1 &&
-          !['calendar', 'exam', 'brown_event', 'weather', 'whoop'].includes(String(item?.sourceType ?? '').toLowerCase()),
+          !['calendar', 'exam', 'brown_event', 'weather', 'whoop', 'todoist', 'task'].includes(String(item?.sourceType ?? '').toLowerCase()),
       )
     const getScheduleValidationRowsForTitle = (title) => {
       const titleKey = normalizeDiagnosticKey(title)
@@ -11599,7 +11599,7 @@ function App() {
         estimateMinutes: Number.isFinite(Number(item.estimateMinutes)) ? Number(item.estimateMinutes) : null,
         scheduledMinutes,
         largestScheduledBlockMinutes,
-        underScheduled: scheduledMinutes < 45 || largestScheduledBlockMinutes < 45,
+        underScheduled: scheduledMinutes < 90 || largestScheduledBlockMinutes < 60,
       }
     })
     const scheduleValidationOpenRecoveryBlocks = finalDailyScheduleRows
@@ -11618,15 +11618,39 @@ function App() {
             : 'Recovery/open time is within the due-today guardrail.',
         }
       })
+    const scheduleValidationRepairsApplied = todayDailyPlanValidation.scheduleValidationRepairs ?? []
+    const scheduleValidationRenderedSource =
+      todayDailyPlanValidation.renderedScheduleSource ??
+      (todayDailyPlanValidation.fallbackUsed
+        ? 'deterministic_fallback'
+        : scheduleValidationRepairsApplied.length
+          ? 'ai_repaired'
+          : 'ai')
+    const scheduleValidationInvalidRenderBlocked = Boolean(
+      todayDailyPlanValidation.invalidRenderBlocked ||
+        scheduleValidationRepairsApplied.length ||
+        todayDailyPlanValidation.fallbackUsed,
+    )
     const scheduleValidationDiagnostic = {
       localDate: todayKey,
-      dueTodayItems: scheduleValidationDueTodayItems,
-      openRecoveryBlocks: scheduleValidationOpenRecoveryBlocks,
-      repairsApplied: todayDailyPlanValidation.scheduleValidationRepairs ?? [],
+      aiScheduleReceived: normalizedAiOutput.cardInsights.some((insight) =>
+        Array.isArray(insight.aiEnhancements?.aiDailySchedulePlan?.items) &&
+          insight.aiEnhancements.aiDailySchedulePlan.items.length > 0,
+      ),
       validationPassed:
         Boolean(todayDailyPlan?.items?.length) &&
+        Boolean(todayDailyPlanValidation.validationPassed) &&
+        !scheduleValidationInvalidRenderBlocked &&
         !scheduleValidationDueTodayItems.some((item) => item.underScheduled) &&
         !scheduleValidationOpenRecoveryBlocks.some((block) => !block.allowed),
+      renderedScheduleSource: scheduleValidationRenderedSource,
+      dueTodayItems: scheduleValidationDueTodayItems,
+      duplicateScheduledItems: todayDailyPlanValidation.duplicateScheduledItems ?? [],
+      durationCapViolations: todayDailyPlanValidation.durationCapViolations ?? [],
+      openRecoveryBlocks: scheduleValidationOpenRecoveryBlocks,
+      repairsApplied: scheduleValidationRepairsApplied,
+      fallbackUsed: Boolean(todayDailyPlanValidation.fallbackUsed),
+      invalidRenderBlocked: scheduleValidationInvalidRenderBlocked,
     }
     const finalDailyBrief = compactDiagnosticText(todayDailyPlan?.brief)
     const scheduleRowText = finalDailyScheduleRows.map((item) => compactDiagnosticText(item.title)).join(' ')
