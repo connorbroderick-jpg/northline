@@ -21,6 +21,8 @@ const SOURCE_ORDER = [
 ]
 
 const DEVELOPER_DIAGNOSTIC_WINDOWS = [
+  ['AI planning telemetry', '__NORTHLINE_AI_PLANNING_TELEMETRY__'],
+  ['AI model routing', '__NORTHLINE_AI_MODEL_ROUTING_DIAGNOSTIC__'],
   ['AI refresh health', '__NORTHLINE_AI_STABILITY_DIAGNOSTIC__'],
   ['AI card selection', '__NORTHLINE_AI_CARD_SELECTION_DIAGNOSTIC__'],
   ['Source refresh', '__NORTHLINE_SOURCE_REFRESH_DIAGNOSTIC__'],
@@ -278,7 +280,7 @@ function SourceRow({ onConnectWhoop, onDisconnectWhoop, onResetAiUsage, showMetr
               className="rounded-full border border-white/10 px-3 py-2 text-xs uppercase tracking-[0.18em] text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]"
               onClick={onResetAiUsage}
             >
-              Reset today&apos;s counters
+              Reset AI telemetry/debug counters
             </button>
           ) : null}
         </div>
@@ -394,6 +396,7 @@ function AiContextMemorySection({
 }
 
 function DeveloperDiagnosticsSection({
+  aiPlanningTelemetry,
   devShowAiRefreshHealth,
   onConnectWhoop,
   onDevShowAiRefreshHealthChange,
@@ -409,6 +412,26 @@ function DeveloperDiagnosticsSection({
     const value = window[key]
     navigator.clipboard.writeText(JSON.stringify(value ?? null, null, 2)).catch(() => {})
   }
+  const routing = aiPlanningTelemetry?.modelRouting
+  const routeRows = routing
+    ? [
+        [
+          'Planning',
+          routing.planning?.model,
+          routing.planning?.reasoningLevel,
+        ],
+        [
+          'Card insights',
+          routing.cardInsight?.model,
+          routing.cardInsight?.reasoningLevel,
+        ],
+        [
+          'Ask / questions',
+          routing.ask?.model,
+          routing.ask?.reasoningLevel,
+        ],
+      ]
+    : []
 
   return (
     <details className="rounded-[22px] border border-white/10 bg-black/10 p-4">
@@ -418,6 +441,22 @@ function DeveloperDiagnosticsSection({
       <p className="mt-2 text-sm leading-6 text-[color:var(--text-muted)]">
         Technical source metrics and developer-only refresh controls.
       </p>
+
+      {routeRows.length ? (
+        <div className="mt-4 grid gap-2 text-sm">
+          {routeRows.map(([label, model, reasoningLevel]) => (
+            <div
+              key={label}
+              className="rounded-2xl border border-white/10 bg-white/6 px-3 py-2"
+            >
+              <span className="block text-[color:var(--text-primary)]">{label}</span>
+              <span className="mt-0.5 block text-xs text-[color:var(--text-soft)]">
+                {formatMetricValue(model || 'Unknown')} / {formatMetricValue(reasoningLevel || 'Unknown')} reasoning
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {import.meta.env?.DEV ? (
         <label className="mt-4 flex min-h-11 items-start gap-3 rounded-2xl border border-white/10 bg-white/6 px-3 py-2 text-sm text-[color:var(--text-muted)] transition duration-200 hover:border-white/20 hover:text-[color:var(--text-primary)]">
@@ -521,12 +560,20 @@ function AutomationSettingsSection({
   )
 }
 
-function AiPlanningSettingsSection() {
-  const planningItems = [
-    'Today Schedule uses source-backed tasks, calendar blocks, and guarded AI planning.',
-    'Look Ahead summarizes upcoming days and filters awkward or irrelevant notes.',
-    'AI-enhanced cards add concise next moves without replacing source facts.',
-    'AI questions can update the editable context document.',
+function AiPlanningSettingsSection({ telemetry }) {
+  const display = telemetry?.display ?? {}
+  const fields = [
+    ['Status', display.status ?? 'Unavailable'],
+    ['AI cache age', display.aiCacheAge ?? 'No cached AI result'],
+    ['Last run', display.lastRun ?? 'Never'],
+    ['Time between last runs', display.timeBetweenLastRuns ?? 'Not tracked yet'],
+    ['Times run today', display.timesRunToday ?? '0'],
+    ['AI model', display.planningModel ?? display.aiModel ?? 'Unknown'],
+    ['Planning reasoning', display.planningReasoning ?? 'Unknown'],
+    ['AI insights generated', display.aiInsightsGenerated ?? 'Not tracked yet'],
+    ['AI cards generated', display.aiCardsGenerated ?? 'Not tracked yet'],
+    ['AI questions asked', display.aiQuestionsAsked ?? 'Not tracked yet'],
+    ['Times asked Northline today', display.timesAskedNorthlineToday ?? '0'],
   ]
 
   return (
@@ -540,13 +587,18 @@ function AiPlanningSettingsSection() {
         </p>
       </div>
 
-      <div className="mt-4 grid gap-2 text-sm text-[color:var(--text-soft)]">
-        {planningItems.map((item) => (
+      <div className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
+        {fields.map(([label, value]) => (
           <div
-            key={item}
-            className="rounded-2xl border border-white/10 bg-white/6 px-3 py-2 leading-6 text-[color:var(--text-muted)]"
+            key={label}
+            className="rounded-2xl border border-white/10 bg-white/6 px-3 py-2"
           >
-            {item}
+            <span className="block text-xs uppercase tracking-[0.16em] text-[color:var(--text-soft)]">
+              {label}
+            </span>
+            <span className="mt-1 block text-sm font-medium text-[color:var(--text-primary)]">
+              {formatMetricValue(value)}
+            </span>
           </div>
         ))}
       </div>
@@ -986,6 +1038,7 @@ function BackgroundSettingsSection({
 
 export default function DataSourcesPanel({
   aiContextMemory,
+  aiPlanningTelemetry,
   background,
   backgroundPreferences,
   backendStatus,
@@ -1105,7 +1158,7 @@ export default function DataSourcesPanel({
             </SettingsGroup>
 
             <SettingsGroup title="AI Planning">
-              <AiPlanningSettingsSection />
+              <AiPlanningSettingsSection telemetry={aiPlanningTelemetry} />
             </SettingsGroup>
 
             <SettingsGroup title="AI Context & Memory">
@@ -1119,6 +1172,7 @@ export default function DataSourcesPanel({
             </SettingsGroup>
 
             <DeveloperDiagnosticsSection
+              aiPlanningTelemetry={aiPlanningTelemetry}
               devShowAiRefreshHealth={devShowAiRefreshHealth}
               onConnectWhoop={onConnectWhoop}
               onDevShowAiRefreshHealthChange={onDevShowAiRefreshHealthChange}

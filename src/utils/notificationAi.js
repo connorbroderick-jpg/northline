@@ -400,6 +400,57 @@ function getDaysUntilDate(value, now = new Date()) {
   return Math.ceil((startOfTarget - startOfToday) / 86400000)
 }
 
+function parseMonthDayDateFromText(value = '', now = new Date()) {
+  const match = String(value ?? '').match(/\b(?:due\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b/i)
+
+  if (!match) {
+    return null
+  }
+
+  const monthIndex = {
+    jan: 0,
+    feb: 1,
+    mar: 2,
+    apr: 3,
+    may: 4,
+    jun: 5,
+    jul: 6,
+    aug: 7,
+    sep: 8,
+    sept: 8,
+    oct: 9,
+    nov: 10,
+    dec: 11,
+  }[match[1].slice(0, 4).toLowerCase()] ?? {
+    jan: 0,
+    feb: 1,
+    mar: 2,
+    apr: 3,
+    may: 4,
+    jun: 5,
+    jul: 6,
+    aug: 7,
+    sep: 8,
+    oct: 9,
+    nov: 10,
+    dec: 11,
+  }[match[1].slice(0, 3).toLowerCase()]
+  const day = Number(match[2])
+
+  if (!Number.isFinite(monthIndex) || !Number.isFinite(day)) {
+    return null
+  }
+
+  let year = now.getFullYear()
+  let date = new Date(year, monthIndex, day)
+  if (date.getTime() < new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - 86400000) {
+    year += 1
+    date = new Date(year, monthIndex, day)
+  }
+
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
 function isCompletedCard(card) {
   return /\b(completed|complete|done|submitted|graded|cancelled|canceled|archived)\b/i.test(getCardSearchText(card))
 }
@@ -528,6 +579,266 @@ function summarizeCard(card, section = getCardSection(card)) {
       ? card.actions.map((action) => compactPlanningText(action?.label || action?.title || action, 80)).filter(Boolean).slice(0, 4)
       : [],
   }
+}
+
+function normalizeNextBestSourceType(value) {
+  const type = String(value ?? '').toLowerCase()
+
+  if (type.includes('assignment') || type.includes('exam')) return 'assignment'
+  if (type.includes('admin') || type.includes('application')) return 'admin'
+  if (type.includes('project')) return 'project'
+  if (type.includes('todoist') || type.includes('task')) return 'todoist'
+  if (type.includes('topic') || type.includes('review')) return 'topic'
+  if (type.includes('event')) return 'event'
+
+  return 'todoist'
+}
+
+function getSuggestedBlockMinutesForWork({ estimateMinutes = null, sourceType = '', todoistDurationLabel = '', daysUntilDue = null } = {}) {
+  const durationLabel = String(todoistDurationLabel ?? '').toLowerCase()
+
+  if (sourceType === 'todoist') {
+    if (durationLabel.includes('very quick')) return 15
+    if (durationLabel.includes('quick')) return 30
+    if (durationLabel.includes('moderate')) return 45
+    if (durationLabel.includes('long')) return 90
+  }
+
+  if (Number(estimateMinutes) >= 240) {
+    return Number.isFinite(Number(daysUntilDue)) && Number(daysUntilDue) <= 10 ? 90 : 60
+  }
+
+  if (Number(estimateMinutes) >= 120) {
+    return 60
+  }
+
+  if (Number(estimateMinutes) > 0) {
+    return Math.max(20, Math.min(60, Math.round(Number(estimateMinutes))))
+  }
+
+  return sourceType === 'project' ? 60 : 30
+}
+
+function getNextBestUrgencyTier({ daysUntilDue = null, isOverdue = false, sourceType = '', priorityLabel = '' } = {}) {
+  if (isOverdue || (daysUntilDue !== null && daysUntilDue < 0)) return 'overdue'
+  if (daysUntilDue === 0) return 'due_today'
+  if (daysUntilDue !== null && daysUntilDue <= 3) return 'due_soon'
+  if (daysUntilDue !== null && daysUntilDue <= 10) return 'get_ahead'
+  if (/\burgent|high\b/i.test(priorityLabel)) return 'due_soon'
+  if (sourceType === 'project' || sourceType === 'topic') return 'maintenance'
+  return 'optional'
+}
+
+function getNextBestWorkRank(item = {}) {
+  const tierRank = {
+    overdue: 0,
+    due_today: 1,
+    due_soon: 2,
+    get_ahead: 3,
+    maintenance: 4,
+    optional: 5,
+  }[item.urgencyTier] ?? 9
+  const estimateBoost = Number(item.estimateMinutes) >= 240 && item.daysUntilDue !== null && item.daysUntilDue <= 10 ? -0.5 : 0
+  const dueRank = item.daysUntilDue === null ? 99 : item.daysUntilDue
+
+  return tierRank * 100 + dueRank + estimateBoost
+}
+
+function createNextBestWorkItemFromRankedItem(item = {}) {
+  const title = compactPlanningText(item.title, 100)
+  const sourceType = normalizeNextBestSourceType(item.sourceType)
+  const daysUntilDue = Number.isFinite(Number(item.daysUntilDue))
+    ? Number(item.daysUntilDue)
+    : Number.isFinite(Number(item.overdueDays))
+      ? -Number(item.overdueDays)
+      : null
+  const estimateMinutes = Number.isFinite(Number(item.estimateMinutes ?? item.estimatedMinutes))
+    ? Math.round(Number(item.estimateMinutes ?? item.estimatedMinutes))
+    : parseWorkEstimateMinutes(`${item.estimate ?? ''} ${item.estimatedTime ?? ''} ${item.reason ?? ''}`)
+  const priorityLabel = compactPlanningText(item.userFacingPriority || item.priorityLabel || item.priority, 50) || null
+  const urgencyTier = getNextBestUrgencyTier({
+    daysUntilDue,
+    isOverdue: Number(item.overdueDays) > 0,
+    sourceType,
+    priorityLabel,
+  })
+  const suggestedBlockMinutes = getSuggestedBlockMinutesForWork({
+    estimateMinutes,
+    sourceType,
+    todoistDurationLabel: item.todoistDurationLabel,
+    daysUntilDue,
+  })
+
+  if (!title || sourceType === 'event') {
+    return null
+  }
+
+  return {
+    id: String(item.id ?? title),
+    title,
+    sourceType,
+    status: compactPlanningText(item.status, 60) || null,
+    priorityLabel,
+    dueAt: item.dueAt ?? item.dueDate ?? null,
+    daysUntilDue,
+    estimateMinutes,
+    suggestedBlockMinutes,
+    urgencyTier,
+    reason: compactPlanningText(
+      item.reason ||
+        (estimateMinutes >= 240 && daysUntilDue !== null && daysUntilDue <= 10
+          ? `Large ${sourceType} due soon; start before the deadline day.`
+          : `${title} is active planning work.`),
+      180,
+    ),
+  }
+}
+
+function createNextBestWorkItemFromLookAheadDayItem(item = {}, day = {}, sourceType = 'assignment') {
+  const title = compactPlanningText(item.title ?? item.name ?? item.taskTitle, 100)
+  const normalizedSourceType = normalizeNextBestSourceType(sourceType)
+  const dueAt = item.dueAt ?? item.dueDate ?? item.deadline ?? day.date ?? null
+  const daysUntilDue = Number.isFinite(Number(item.daysUntilDue))
+    ? Number(item.daysUntilDue)
+    : getDaysUntilDate(dueAt)
+  const estimateMinutes =
+    Number.isFinite(Number(item.estimateMinutes ?? item.estimatedMinutes))
+      ? Math.round(Number(item.estimateMinutes ?? item.estimatedMinutes))
+      : parseWorkEstimateMinutes(`${item.estimatedTime ?? ''} ${item.estimatedTimeCommitment ?? ''} ${item.timeLeft ?? ''} ${item.summary ?? ''} ${item.timing ?? ''}`)
+  const priorityLabel = compactPlanningText(item.userFacingPriority || item.priorityLabel || item.priority, 50) || null
+  const urgencyTier = getNextBestUrgencyTier({
+    daysUntilDue,
+    isOverdue: daysUntilDue !== null && daysUntilDue < 0,
+    sourceType: normalizedSourceType,
+    priorityLabel,
+  })
+  const suggestedBlockMinutes = getSuggestedBlockMinutesForWork({
+    estimateMinutes,
+    sourceType: normalizedSourceType,
+    todoistDurationLabel: item.todoistDurationLabel,
+    daysUntilDue,
+  })
+
+  if (!title || !['assignment', 'admin', 'project', 'todoist', 'topic'].includes(normalizedSourceType)) {
+    return null
+  }
+
+  return {
+    id: String(item.id ?? item.sourceItemId ?? `${normalizedSourceType}:${title}:${dueAt ?? ''}`),
+    title,
+    sourceType: normalizedSourceType,
+    status: compactPlanningText(item.status, 60) || null,
+    priorityLabel,
+    dueAt,
+    daysUntilDue,
+    estimateMinutes,
+    suggestedBlockMinutes,
+    urgencyTier,
+    reason: compactPlanningText(
+      estimateMinutes >= 240 && daysUntilDue !== null && daysUntilDue <= 10
+        ? `Large ${normalizedSourceType} due ${day.label || day.date}; should be worked before the deadline day.`
+        : `${title} appears in Look Ahead and is active planning work.`,
+      180,
+    ),
+  }
+}
+
+function createNextBestWorkItemFromCard(card = {}, now = new Date()) {
+  const searchText = getCardSearchText(card)
+  const rawType = getCardType(card)
+  const type = normalizeNextBestSourceType(
+    /\bassignment\b/i.test(`${rawType} ${searchText}`)
+      ? 'assignment'
+      : rawType,
+  )
+  const title = compactPlanningText(card.title, 100)
+  const dueAt =
+    card.dueDate ??
+    card.sourcePayload?.practicalDueDate ??
+    card.sourcePayload?.lookAheadDayBucket ??
+    card.sourcePayload?.dueDate ??
+    card.sourcePayload?.deadline ??
+    parseMonthDayDateFromText(`${card.summary ?? ''} ${card.detail ?? ''} ${card.sourcePayload?.summary ?? ''}`, now) ??
+    null
+  const daysUntilDue = getDaysUntilDate(dueAt, now)
+  const estimateMinutes =
+    parseWorkEstimateMinutes(`${card.estimatedTime ?? ''} ${card.summary ?? ''} ${card.detail ?? ''} ${card.sourcePayload?.rawEstimateValue ?? ''}`) ??
+    parseDurationMinutesFromLabel(`${card.estimatedTime ?? ''} ${card.summary ?? ''} ${card.detail ?? ''}`)
+  const priorityLabel = compactPlanningText(
+    card.sourcePayload?.userFacingPriority ||
+      card.sourcePayload?.priorityLabel ||
+      card.priority,
+    50,
+  ) || null
+  const urgencyTier = getNextBestUrgencyTier({
+    daysUntilDue,
+    isOverdue: /\boverdue\b/i.test(getCardSearchText(card)),
+    sourceType: type,
+    priorityLabel,
+  })
+  const suggestedBlockMinutes = getSuggestedBlockMinutesForWork({
+    estimateMinutes,
+    sourceType: type,
+    todoistDurationLabel: card.sourcePayload?.todoistDurationLabel,
+    daysUntilDue,
+  })
+
+  if (!title || isCompletedCard(card) || !['assignment', 'admin', 'project', 'todoist', 'topic'].includes(type)) {
+    return null
+  }
+
+  return {
+    id: String(card.id ?? title),
+    title,
+    sourceType: type,
+    status: compactPlanningText(card.sourcePayload?.status || card.decisionLabel, 60) || null,
+    priorityLabel,
+    dueAt,
+    daysUntilDue,
+    estimateMinutes,
+    suggestedBlockMinutes,
+    urgencyTier,
+    reason: compactPlanningText(
+      estimateMinutes >= 240 && daysUntilDue !== null && daysUntilDue <= 10
+        ? `Large ${type} due ${daysUntilDue === 0 ? 'today' : `in ${daysUntilDue} days`}; should be worked before the deadline day.`
+        : card.inclusionReason || card.summary || `${title} is active source-backed work.`,
+      180,
+    ),
+  }
+}
+
+function buildNextBestWorkQueue(cards = [], now = new Date()) {
+  const safeCards = Array.isArray(cards) ? cards : []
+  const scheduleContext = getScheduleContextFromCards(safeCards)
+  const rankedItems = Array.isArray(scheduleContext.today?.rankedSchedulingItems)
+    ? scheduleContext.today.rankedSchedulingItems
+    : []
+  const lookAheadItems = (Array.isArray(scheduleContext.lookahead?.days) ? scheduleContext.lookahead.days : [])
+    .flatMap((day) => [
+      ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue.map((item) => createNextBestWorkItemFromLookAheadDayItem(item, day, 'assignment')) : []),
+      ...(Array.isArray(day.assignments) ? day.assignments.map((item) => createNextBestWorkItemFromLookAheadDayItem(item, day, 'assignment')) : []),
+      ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines.map((item) => createNextBestWorkItemFromLookAheadDayItem(item, day, 'admin')) : []),
+      ...(Array.isArray(day.projectDeadlines) ? day.projectDeadlines.map((item) => createNextBestWorkItemFromLookAheadDayItem(item, day, 'project')) : []),
+      ...(Array.isArray(day.todoistTasks) ? day.todoistTasks.map((item) => createNextBestWorkItemFromLookAheadDayItem(item, day, 'todoist')) : []),
+    ])
+  const queue = [
+    ...rankedItems.map(createNextBestWorkItemFromRankedItem),
+    ...lookAheadItems,
+    ...safeCards.map((card) => createNextBestWorkItemFromCard(card, now)),
+  ].filter(Boolean)
+  const seen = new Set()
+
+  return queue
+    .filter((item) => {
+      const key = `${normalizePlanTitleKey(item.title)}|${item.dueAt ?? ''}|${item.sourceType}`
+      if (!normalizePlanTitleKey(item.title) || seen.has(key)) {
+        return false
+      }
+      seen.add(key)
+      return true
+    })
+    .sort((left, right) => getNextBestWorkRank(left) - getNextBestWorkRank(right))
+    .slice(0, 30)
 }
 
 function isAiGeneratedOrEnrichedCard(card) {
@@ -1030,13 +1341,14 @@ export function buildAIInsightInput({
   const usedCardIds = new Set([...activeCards, ...needsReviewCards].map((card) => card.id))
   const lookAhead = getLookAheadSummary(safeCards)
   const todaySchedule = getTodayScheduleSummary(safeCards)
+  const nextBestWorkQueue = buildNextBestWorkQueue(safeCards, now)
   const mandatoryInsightTargets = [
     todaySchedule
       ? {
           id: todaySchedule.id,
           title: todaySchedule.title,
           type: 'today_schedule',
-          requirement: 'Include aiDailySchedulePlan with a brief and one chronological list. Preserve every factual calendar event unchanged, place 30-minute meals in meal windows, and schedule from rankedSchedulingItems by urgency tier and estimate before optional work.',
+          requirement: 'Include aiDailySchedulePlan with a brief and one chronological list. Preserve every factual calendar event unchanged, place 30-minute meals in meal windows, and use nextBestWorkQueue/rankedSchedulingItems before long optional recovery. If future active work fits, schedule a meaningful get-ahead block before wind-down.',
         }
       : null,
     lookAhead
@@ -1044,7 +1356,7 @@ export function buildAIInsightInput({
           id: lookAhead.id,
           title: lookAhead.title,
           type: 'lookahead_schedule',
-          requirement: 'Focus on future days/events/deadlines/Brown events/workload. Do not repeat Today Schedule or add a Today row.',
+          requirement: 'Focus on future days/events/deadlines/Brown events/workload. Identify open/light days as chances to get ahead on nextBestWorkQueue items. Deadline days should be final review/submission, not first major work. Do not repeat Today Schedule or add a Today row.',
         }
       : null,
   ].filter(Boolean)
@@ -1137,6 +1449,7 @@ export function buildAIInsightInput({
       'Use localDate/localTime/timezone for all user-facing today, tomorrow, due, schedule, and look-ahead labels. UTC timestamps are transport metadata and are not the user local day.',
     localTimePeriod: getLocalTimeLabel(now, APP_LOCAL_TIMEZONE),
     todaySchedule,
+    nextBestWorkQueue,
     currentAiTargets,
     focusBlocks,
     activeCards,
@@ -1491,6 +1804,17 @@ function parseDurationMinutesFromLabel(value) {
   const minutes = match ? Number(match[1]) : null
 
   return Number.isFinite(minutes) ? Math.round(minutes) : null
+}
+
+function parseWorkEstimateMinutes(value) {
+  const text = String(value ?? '').toLowerCase()
+  const hours = [...text.matchAll(/\b(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)\b/g)]
+    .reduce((total, match) => total + Number(match[1]) * 60, 0)
+  const minutes = [...text.matchAll(/\b(\d+)\s*(?:m|min|mins|minute|minutes)\b/g)]
+    .reduce((total, match) => total + Number(match[1]), 0)
+  const total = hours + minutes
+
+  return Number.isFinite(total) && total > 0 ? Math.round(total) : null
 }
 
 function splitTimeRangeLabel(value) {
@@ -2292,6 +2616,122 @@ function getUsableBlocksForDailyPlan(card = {}) {
     .filter((block) => block.id && block.startMinutes !== null && block.endMinutes !== null && block.durationMinutes)
 }
 
+function getDailyPlanSleepEndMinutes(card = {}) {
+  const today = getScheduleContextForCard(card)?.today ?? {}
+  const labels = [
+    today.sleepTimeLocal,
+    today.sleepCutoffLocal,
+    today.preferredSleepTimeLocal,
+    today.preferredSleepTime,
+  ]
+    .map((label) => compactText(label, 24))
+    .filter(Boolean)
+
+  for (const label of labels) {
+    const hasMeridiem = Boolean(getMeridiem(label))
+    const parsed = parseClockLabelToMinutes(label, hasMeridiem ? '' : 'pm')
+    if (parsed !== null && parsed > 12 * 60) {
+      return parsed
+    }
+  }
+
+  return 22 * 60 + 30
+}
+
+function mergeDailyPlanGaps(gaps = []) {
+  const sortedGaps = (Array.isArray(gaps) ? gaps : [])
+    .filter((gap) =>
+      Number.isFinite(Number(gap?.startMinutes)) &&
+        Number.isFinite(Number(gap?.endMinutes)) &&
+        Number(gap.endMinutes) - Number(gap.startMinutes) >= 20,
+    )
+    .map((gap) => ({
+      ...gap,
+      startMinutes: Number(gap.startMinutes),
+      endMinutes: Number(gap.endMinutes),
+    }))
+    .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+  const merged = []
+
+  for (const gap of sortedGaps) {
+    const previous = merged[merged.length - 1]
+    if (previous && gap.startMinutes <= previous.endMinutes) {
+      previous.endMinutes = Math.max(previous.endMinutes, gap.endMinutes)
+      previous.end = formatMinutesAsClockLabel(previous.endMinutes)
+      previous.durationMinutes = previous.endMinutes - previous.startMinutes
+      continue
+    }
+
+    merged.push({
+      ...gap,
+      start: gap.start || formatMinutesAsClockLabel(gap.startMinutes),
+      end: gap.end || formatMinutesAsClockLabel(gap.endMinutes),
+      durationMinutes: gap.endMinutes - gap.startMinutes,
+    })
+  }
+
+  return merged
+}
+
+function getPlanningWindowRowGapsForDailyPlan(items = [], card = {}) {
+  const sortedItems = (Array.isArray(items) ? items : [])
+    .filter((item) =>
+      Number.isFinite(Number(item?.startMinutes)) &&
+        Number.isFinite(Number(item?.endMinutes)) &&
+        Number(item.endMinutes) > Number(item.startMinutes),
+    )
+    .map((item) => ({
+      ...item,
+      startMinutes: Number(item.startMinutes),
+      endMinutes: Number(item.endMinutes),
+    }))
+    .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+
+  if (!sortedItems.length) {
+    return []
+  }
+
+  const sleepEndMinutes = getDailyPlanSleepEndMinutes(card)
+  const gaps = []
+  let cursor = sortedItems[0].endMinutes
+
+  for (const item of sortedItems.slice(1)) {
+    if (item.startMinutes - cursor >= 20 && cursor < sleepEndMinutes) {
+      gaps.push({
+        id: `planning-window-${cursor}-${Math.min(item.startMinutes, sleepEndMinutes)}`,
+        startMinutes: cursor,
+        endMinutes: Math.min(item.startMinutes, sleepEndMinutes),
+        block: {
+          id: 'planning-window',
+          startMinutes: sortedItems[0].startMinutes,
+          endMinutes: sleepEndMinutes,
+          durationMinutes: sleepEndMinutes - sortedItems[0].startMinutes,
+        },
+      })
+    }
+
+    if (item.endMinutes > cursor) {
+      cursor = item.endMinutes
+    }
+  }
+
+  if (sleepEndMinutes - cursor >= 20) {
+    gaps.push({
+      id: `planning-window-${cursor}-${sleepEndMinutes}`,
+      startMinutes: cursor,
+      endMinutes: sleepEndMinutes,
+      block: {
+        id: 'planning-window',
+        startMinutes: sortedItems[0].startMinutes,
+        endMinutes: sleepEndMinutes,
+        durationMinutes: sleepEndMinutes - sortedItems[0].startMinutes,
+      },
+    })
+  }
+
+  return gaps
+}
+
 function getBlockCoverage(block = {}, items = []) {
   const overlappingItems = items.filter((item) =>
     item.kind !== 'meal' &&
@@ -2743,6 +3183,48 @@ function getUnplannedPriorityWorkItems(targetCards = [], items = []) {
     })
 }
 
+function getUnplannedOpportunityWorkItems(targetCards = [], items = []) {
+  const plannedText = items.map((item) => normalizePlanTitleKey(item.title)).join(' ')
+  const getScheduleRank = (queueItem) => {
+    if (
+      queueItem.sourceType === 'assignment' &&
+      Number(queueItem.estimateMinutes) >= 240 &&
+      queueItem.daysUntilDue !== null &&
+      queueItem.daysUntilDue >= 1 &&
+      queueItem.daysUntilDue <= 10
+    ) {
+      return -100
+    }
+
+    if (queueItem.sourceType === 'todoist' && Number(queueItem.suggestedBlockMinutes) > 60) {
+      return 50
+    }
+
+    return getNextBestWorkRank(queueItem)
+  }
+
+  return buildNextBestWorkQueue(targetCards)
+    .filter((queueItem) => !['optional'].includes(queueItem.urgencyTier))
+    .filter((queueItem) => {
+      const key = normalizePlanTitleKey(queueItem.title)
+      return key && !plannedText.includes(key)
+    })
+    .sort((left, right) => getScheduleRank(left) - getScheduleRank(right))
+    .map((queueItem) => ({
+      title: queueItem.estimateMinutes >= 240 && queueItem.urgencyTier === 'get_ahead'
+        ? `${queueItem.title} — get-ahead block`
+        : queueItem.title,
+      kind: queueItem.sourceType === 'todoist' ? 'task' : queueItem.sourceType,
+      sourceType: queueItem.sourceType,
+      estimateMinutes: queueItem.estimateMinutes,
+      sourceCardIds: [queueItem.id].filter(Boolean),
+      durationMinutes: queueItem.suggestedBlockMinutes,
+      urgencyTier: queueItem.urgencyTier,
+      reason: queueItem.reason,
+      queueItem,
+    }))
+}
+
 function getUsableBlockGapsForDailyPlan(items = [], card = {}) {
   const blocks = getUsableBlocksForDailyPlan(card)
   const gaps = []
@@ -2780,7 +3262,10 @@ function getUsableBlockGapsForDailyPlan(items = [], card = {}) {
     }
   }
 
-  return gaps.sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+  return mergeDailyPlanGaps([
+    ...gaps,
+    ...getPlanningWindowRowGapsForDailyPlan(items, card),
+  ])
 }
 
 function addPlanItem(items, { startMinutes, endMinutes, title, kind = 'task', reason = '', sourceCardIds = [] }) {
@@ -3047,6 +3532,282 @@ function ensurePriorityWorkItemsPlanned(items = [], card = {}, targetCards = [])
       ...nextItems.slice(0, largeOptionalIndex),
       ...replacementItems,
       ...nextItems.slice(largeOptionalIndex + 1),
+    ]
+  }
+
+  return nextItems
+}
+
+function getOpportunityDurationForSegment(workItem = {}, segmentDuration = 0) {
+  const estimate = Number(workItem.estimateMinutes) || 0
+  const preferred = Number(workItem.durationMinutes) || 60
+  const minimum = estimate >= 240 ? 60 : Math.min(30, preferred)
+  const target = estimate >= 240 ? Math.max(90, preferred) : preferred
+
+  if (segmentDuration < minimum) {
+    return 0
+  }
+
+  return Math.max(minimum, Math.min(segmentDuration, Math.min(120, target)))
+}
+
+function isReclaimableShortOpportunityRow(item = {}, workItem = {}, hardDueItems = []) {
+  const duration = dailyPlanItemDurationMinutes(item)
+  const title = String(item?.title ?? '')
+
+  return duration !== null &&
+    duration >= 20 &&
+    duration <= 45 &&
+    !item.locked &&
+    !['calendar_event', 'meal'].includes(item.kind) &&
+    !planTitleMatchesRankedItem(title, workItem.title) &&
+    !/\blaundry\b/i.test(title) &&
+    !isHardDueWorkTitle(title, hardDueItems)
+}
+
+function findReclaimableShortOpportunityRun(items = [], workItem = {}, hardDueItems = []) {
+  const sortedItems = [...items]
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => isReclaimableShortOpportunityRow(item, workItem, hardDueItems))
+    .sort((left, right) => left.item.startMinutes - right.item.startMinutes || left.item.endMinutes - right.item.endMinutes)
+  let run = []
+
+  for (const entry of sortedItems) {
+    const previous = run[run.length - 1]
+    const contiguousEnough = !previous || entry.item.startMinutes - previous.item.endMinutes <= 20
+
+    if (!contiguousEnough) {
+      run = []
+    }
+
+    run.push(entry)
+
+    const startMinutes = run[0].item.startMinutes
+    const endMinutes = run[run.length - 1].item.endMinutes
+    if (endMinutes - startMinutes >= 60) {
+      return {
+        entries: run,
+        startMinutes,
+        endMinutes,
+      }
+    }
+  }
+
+  return null
+}
+
+function ensureOpportunityWorkQueuePlanned(items = [], card = {}, targetCards = [], diagnostic = createDailyPlanValidationDiagnostic()) {
+  let nextItems = [...items]
+  const hasRestContext = (Array.isArray(targetCards) ? targetCards : []).some((targetCard) =>
+    /\b(low recovery|poor sleep|rest day|recovery only|fatigue|sick|injury)\b/i.test(getCardSearchText(targetCard)),
+  )
+
+  if (hasRestContext) {
+    return nextItems
+  }
+
+  for (const workItem of getUnplannedOpportunityWorkItems(targetCards, nextItems).slice(0, 8)) {
+    const gaps = getUsableBlockGapsForDailyPlan(nextItems, card)
+      .filter((gap) => gap.endMinutes - gap.startMinutes >= 30)
+      .sort((left, right) => (right.endMinutes - right.startMinutes) - (left.endMinutes - left.startMinutes))
+    const fittingGap = gaps.find((gap) =>
+      getOpportunityDurationForSegment(workItem, gap.endMinutes - gap.startMinutes) >= 30,
+    )
+
+    if (fittingGap) {
+      const duration = getOpportunityDurationForSegment(workItem, fittingGap.endMinutes - fittingGap.startMinutes)
+
+      nextItems = addPlanItem(nextItems, {
+        startMinutes: fittingGap.startMinutes,
+        endMinutes: fittingGap.startMinutes + duration,
+        title: workItem.title,
+        kind: workItem.kind,
+        sourceCardIds: workItem.sourceCardIds,
+        reason: `Used open time for next-best work before optional recovery. ${workItem.reason}`,
+      })
+      diagnostic.scheduleValidationRepairs.push({
+        reason: 'Filled open time with next-best source-backed work before recovery.',
+        before: `${formatMinutesAsClockLabel(fittingGap.startMinutes)}-${formatMinutesAsClockLabel(fittingGap.endMinutes)} open gap`,
+        after: `${formatMinutesAsClockLabel(fittingGap.startMinutes)}-${formatMinutesAsClockLabel(fittingGap.startMinutes + duration)} ${workItem.title}`,
+      })
+      continue
+    }
+
+    const recoveryIndex = nextItems.findIndex((item) =>
+      isReclaimableRecoveryBlock(item) &&
+        (dailyPlanItemDurationMinutes(item) ?? 0) >= Math.max(75, Math.min(90, Number(workItem.durationMinutes) || 90)),
+    )
+
+    if (recoveryIndex === -1) {
+      const hardDueItems = getHardDueTodayWorkItemsForDailyPlan(card, targetCards)
+      const shortRun = workItem.sourceType === 'assignment' &&
+        Number(workItem.estimateMinutes) >= 240 &&
+        workItem.queueItem?.daysUntilDue !== null &&
+        Number(workItem.queueItem?.daysUntilDue) >= 1 &&
+        Number(workItem.queueItem?.daysUntilDue) <= 10
+        ? findReclaimableShortOpportunityRun(nextItems, workItem, hardDueItems)
+        : null
+
+      if (shortRun) {
+        const segmentDuration = shortRun.endMinutes - shortRun.startMinutes
+        const workDuration = getOpportunityDurationForSegment(workItem, segmentDuration)
+
+        if (workDuration >= 60) {
+          const reclaimedIndices = new Set(shortRun.entries.map((entry) => entry.index))
+          const workEnd = shortRun.startMinutes + workDuration
+          const replacementItems = [{
+            start: formatMinutesAsClockLabel(shortRun.startMinutes),
+            end: formatMinutesAsClockLabel(workEnd),
+            title: workItem.title,
+            kind: workItem.kind,
+            sourceCardIds: workItem.sourceCardIds,
+            sourceEventId: '',
+            locked: false,
+            aiSuggested: true,
+            reason: `Large due-soon assignment took priority over clustered short filler rows. ${workItem.reason}`,
+            startMinutes: shortRun.startMinutes,
+            endMinutes: workEnd,
+          }]
+
+          if (shortRun.endMinutes - workEnd >= 20) {
+            replacementItems.push({
+              start: formatMinutesAsClockLabel(workEnd),
+              end: formatMinutesAsClockLabel(shortRun.endMinutes),
+              title: 'Light admin catch-up',
+              kind: 'task',
+              sourceCardIds: [],
+              sourceEventId: '',
+              locked: false,
+              aiSuggested: true,
+              reason: 'Remaining time after the large due-soon assignment block.',
+              startMinutes: workEnd,
+              endMinutes: shortRun.endMinutes,
+            })
+          }
+
+          diagnostic.scheduleValidationRepairs.push({
+            reason: 'Large due-soon assignment reclaimed clustered short rows for a meaningful get-ahead block.',
+            before: shortRun.entries.map(({ item }) => `${item.start}-${item.end} ${item.title}`).join(' / '),
+            after: replacementItems.map((item) => `${item.start}-${item.end} ${item.title}`).join(' / '),
+          })
+          nextItems = [
+            ...nextItems.filter((_, index) => !reclaimedIndices.has(index)),
+            ...replacementItems,
+          ]
+          continue
+        }
+      }
+
+      const lowerWorkIndex = nextItems.findIndex((item) =>
+        workItem.sourceType === 'assignment' &&
+          Number(workItem.estimateMinutes) >= 240 &&
+          workItem.queueItem?.daysUntilDue !== null &&
+          Number(workItem.queueItem?.daysUntilDue) >= 1 &&
+          Number(workItem.queueItem?.daysUntilDue) <= 10 &&
+          !item.locked &&
+          dailyPlanItemDurationMinutes(item) >= 60 &&
+          !planTitleMatchesRankedItem(item.title, workItem.title) &&
+          /\b(todoist|second brain|setup|open|recovery|optional|buffer|free)\b/i.test(`${item.kind} ${item.title}`),
+      )
+
+      if (lowerWorkIndex === -1) {
+        continue
+      }
+
+      const lowerItem = nextItems[lowerWorkIndex]
+      const lowerDuration = dailyPlanItemDurationMinutes(lowerItem) ?? 0
+      const workDuration = getOpportunityDurationForSegment(workItem, lowerDuration)
+
+      if (workDuration < 60) {
+        continue
+      }
+
+      const workEnd = lowerItem.startMinutes + workDuration
+      const replacementItems = [
+        {
+          ...lowerItem,
+          title: workItem.title,
+          kind: workItem.kind,
+          sourceCardIds: workItem.sourceCardIds,
+          end: formatMinutesAsClockLabel(workEnd),
+          endMinutes: workEnd,
+          aiSuggested: true,
+          locked: false,
+          reason: `Large due-soon assignment took priority over lower-ranked backlog. ${workItem.reason}`,
+        },
+      ]
+
+      if (lowerItem.endMinutes - workEnd >= 20) {
+        replacementItems.push({
+          ...lowerItem,
+          start: formatMinutesAsClockLabel(workEnd),
+          startMinutes: workEnd,
+          title: lowerItem.title,
+          reason: 'Remaining lower-ranked backlog time after large due-soon assignment.',
+        })
+      }
+
+      diagnostic.scheduleValidationRepairs.push({
+        reason: 'Large due-soon assignment reclaimed lower-ranked backlog time.',
+        before: `${lowerItem.start}-${lowerItem.end} ${lowerItem.title}`,
+        after: replacementItems.map((item) => `${item.start}-${item.end} ${item.title}`).join(' / '),
+      })
+      nextItems = [
+        ...nextItems.slice(0, lowerWorkIndex),
+        ...replacementItems,
+        ...nextItems.slice(lowerWorkIndex + 1),
+      ]
+      continue
+    }
+
+    const recoveryItem = nextItems[recoveryIndex]
+    const recoveryDuration = dailyPlanItemDurationMinutes(recoveryItem) ?? 0
+    const workDuration = getOpportunityDurationForSegment(workItem, Math.max(0, recoveryDuration - 30))
+
+    if (workDuration < 30) {
+      continue
+    }
+
+    const workEnd = recoveryItem.startMinutes + workDuration
+    const replacementItems = [
+      {
+        ...recoveryItem,
+        title: workItem.title,
+        kind: workItem.kind,
+        sourceCardIds: workItem.sourceCardIds,
+        start: recoveryItem.start,
+        end: formatMinutesAsClockLabel(workEnd),
+        startMinutes: recoveryItem.startMinutes,
+        endMinutes: workEnd,
+        aiSuggested: true,
+        locked: false,
+        reason: `Reclaimed long recovery for next-best work. ${workItem.reason}`,
+      },
+    ]
+
+    if (recoveryItem.endMinutes - workEnd >= 20) {
+      replacementItems.push({
+        ...recoveryItem,
+        start: formatMinutesAsClockLabel(workEnd),
+        end: recoveryItem.end,
+        startMinutes: workEnd,
+        endMinutes: recoveryItem.endMinutes,
+        title: getIntentionalOpenTimeLabel(workEnd, recoveryItem.endMinutes),
+        kind: 'optional',
+        sourceCardIds: [],
+        reason: 'Remaining open time after next-best work.',
+      })
+    }
+
+    diagnostic.scheduleValidationRepairs.push({
+      reason: 'Long recovery was reclaimed for next-best source-backed work.',
+      before: `${recoveryItem.start}-${recoveryItem.end} ${recoveryItem.title}`,
+      after: replacementItems.map((item) => `${item.start}-${item.end} ${item.title}`).join(' / '),
+    })
+    nextItems = [
+      ...nextItems.slice(0, recoveryIndex),
+      ...replacementItems,
+      ...nextItems.slice(recoveryIndex + 1),
     ]
   }
 
@@ -4055,6 +4816,7 @@ function validateAndFinalizeDailyPlan({ rawPlan, insight, card, targetSet, sched
   items = ensureMajorUsableBlockCoverage(items, planningCard, diagnostic, planningTargetCards)
   items = splitLargeVagueDailyPlanBlocks(items, planningCard, diagnostic)
   items = ensurePriorityWorkItemsPlanned(items, planningCard, planningTargetCards)
+  items = ensureOpportunityWorkQueuePlanned(items, planningCard, planningTargetCards, diagnostic)
   items = enforceDueTodayDailyPlanConstraints(items, planningCard, planningTargetCards, diagnostic)
   items = repairApplicationAndMixedDailyPlanRows(items, planningTargetCards, diagnostic)
   items = repairUnsupportedEventMentions(items, planningCard, planningTargetCards, diagnostic)
@@ -5139,6 +5901,7 @@ function normalizeLookAheadDayPlans({
   nativeSlot,
   nativeText,
   targetSet,
+  targetCards = [],
   genericLabelsRemoved,
   qualityDiagnostic,
 }) {
@@ -5179,13 +5942,22 @@ function normalizeLookAheadDayPlans({
 
       const day = contextDaysByDate.get(date) ?? {}
       let finalLabel = label
+      const opportunityLabel = getLookAheadOpportunityLabel(day, targetCards)
       const eventOnlyDay = getLookAheadDayEventTitles(day).length && !getLookAheadDayDeadlineTitles(day).length
       const repeatedOpenBoilerplate = isOpenLookAheadDay(day) &&
         /^open day; keep it flexible unless source priorities change\.?$/i.test(label)
       const repeatedEventBoilerplate = eventOnlyDay &&
         /^fixed calendar items shape the day; avoid adding heavy work\.?$/i.test(label)
 
-      if (isOpenLookAheadDay(day)) {
+      if (opportunityLabel && (isWeakLookAheadOpportunityLabel(label) || /\bfinal review\/submission\b/i.test(opportunityLabel))) {
+        finalLabel = opportunityLabel
+        pushQualityEntry(qualityDiagnostic?.lookAheadRowsRepaired, {
+          day: date,
+          original: label,
+          repaired: finalLabel,
+          reason: 'Replaced weak Look Ahead label with next-best-work opportunity planning.',
+        })
+      } else if (isOpenLookAheadDay(day)) {
         if (repeatedOpenBoilerplate) {
           finalLabel = getOpenLookAheadLabel({ ...day, openIndex: openDayIndex }, openDayIndex)
           pushQualityEntry(qualityDiagnostic?.lookAheadRowsRepaired, {
@@ -5329,6 +6101,7 @@ function normalizeAIEnhancements({
     nativeSlot: safeSlot,
     nativeText: safeNativeText,
     targetSet,
+    targetCards,
     genericLabelsRemoved,
     qualityDiagnostic,
   })
@@ -5711,9 +6484,11 @@ function getLookAheadDayEventTitles(day = {}) {
 
 function getLookAheadDayDeadlineTitles(day = {}) {
   return [
+    ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue : []),
     ...(Array.isArray(day.assignments) ? day.assignments : []),
     ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines : []),
     ...(Array.isArray(day.applicationFollowUps) ? day.applicationFollowUps : []),
+    ...(Array.isArray(day.projectDeadlines) ? day.projectDeadlines : []),
     ...(Array.isArray(day.majorProjectDeadlines) ? day.majorProjectDeadlines : []),
     ...(Array.isArray(day.todoistTasks) ? day.todoistTasks : []),
   ]
@@ -5721,7 +6496,72 @@ function getLookAheadDayDeadlineTitles(day = {}) {
     .filter(Boolean)
 }
 
-function buildDeterministicLookAheadLabel(day = {}) {
+function getDayOffsetFromToday(date) {
+  return getDaysUntilDate(date, new Date())
+}
+
+function getPrimaryLookAheadOpportunityItem(targetCards = []) {
+  return buildNextBestWorkQueue(targetCards)
+    .find((item) =>
+      ['assignment', 'project', 'admin'].includes(item.sourceType) &&
+        Number(item.estimateMinutes) >= 120 &&
+        item.daysUntilDue !== null &&
+        item.daysUntilDue >= 1 &&
+        item.daysUntilDue <= 10,
+    ) ?? null
+}
+
+function getLookAheadOpportunityLabel(day = {}, targetCards = []) {
+  const item = getPrimaryLookAheadOpportunityItem(targetCards)
+
+  if (!item) {
+    return ''
+  }
+
+  const dayOffset = getDayOffsetFromToday(day.date)
+  const deadlineTitles = getLookAheadDayDeadlineTitles(day)
+  const itemIsDueThisDay = deadlineTitles.some((title) => planTitleMatchesRankedItem(title, item.title))
+
+  if (itemIsDueThisDay) {
+    return `${item.title} deadline; treat this as final review/submission, not the first major work block.`
+  }
+
+  const eventCount = getLookAheadDayEventTitles(day).length
+  const hasDeadlines = deadlineTitles.length > 0
+  const isOpenOrLightPrepDay =
+    dayOffset !== null &&
+    item.daysUntilDue !== null &&
+    dayOffset > 0 &&
+    dayOffset < item.daysUntilDue &&
+    eventCount === 0 &&
+    !hasDeadlines
+
+  if (!isOpenOrLightPrepDay) {
+    return ''
+  }
+
+  const blockLabel = Number(item.estimateMinutes) >= 240 ? '2-3 hour' : '60-90 minute'
+  const dueDate = item.dueAt ? new Date(item.dueAt) : null
+  const dueLabel = dueDate && !Number.isNaN(dueDate.getTime())
+    ? new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(dueDate)
+    : 'upcoming'
+
+  return `Open day. Best use: protect a ${blockLabel} ${item.title} block before the ${dueLabel} deadline.`
+}
+
+function isWeakLookAheadOpportunityLabel(label = '') {
+  return /^no major scheduled items\.?$/i.test(String(label).trim()) ||
+    /^open day;?\s*(keep it flexible|no major scheduled items|use as a backup)?/i.test(String(label).trim()) ||
+    /\b(event-heavy day|avoid adding major work|avoid multi-hour blocks|keep tasks short|keep added work light)\b/i.test(String(label).trim())
+}
+
+function buildDeterministicLookAheadLabel(day = {}, targetCards = []) {
+  const opportunityLabel = getLookAheadOpportunityLabel(day, targetCards)
+
+  if (opportunityLabel) {
+    return opportunityLabel
+  }
+
   const eventTitles = getLookAheadDayEventTitles(day)
   const deadlineTitles = getLookAheadDayDeadlineTitles(day)
   const text = `${eventTitles.join(' ')} ${deadlineTitles.join(' ')}`.toLowerCase()
@@ -5773,7 +6613,7 @@ function getEventOnlyLookAheadLabel(day = {}, eventIndex = 0) {
   return compactAiSentence(variants[((dayIndex % variants.length) + variants.length) % variants.length], 95)
 }
 
-function getDeterministicLookAheadPlans(card = {}, targetSet = new Set()) {
+function getDeterministicLookAheadPlans(card = {}, targetSet = new Set(), targetCards = []) {
   const todayDate = getLookAheadTodayDateForCard(card)
   const validDates = new Set(getLookAheadDatesForCard(card).filter((date) => date !== todayDate))
   let openDayIndex = 0
@@ -5793,11 +6633,123 @@ function getDeterministicLookAheadPlans(card = {}, targetSet = new Set()) {
 
       return {
         date: String(day.date),
-        label: buildDeterministicLookAheadLabel({ ...day, openIndex, eventIndex }),
+        label: buildDeterministicLookAheadLabel({ ...day, openIndex, eventIndex }, targetCards),
         sourceCardIds: normalizeSourceCardIds([card.id], targetSet),
       }
     })
     .filter((plan) => !getLookAheadRowInvalidReason(plan.label, plan.date, todayDate))
+}
+
+function getFinalDailyPlanItemsForOpportunityDiagnostic(cardInsights = [], todayScheduleTargetIds = new Set()) {
+  const insight = (Array.isArray(cardInsights) ? cardInsights : []).find((entry) =>
+    todayScheduleTargetIds.has(String(entry?.targetCardId ?? entry?.cardId ?? '')),
+  )
+
+  return Array.isArray(insight?.aiEnhancements?.aiDailySchedulePlan?.items)
+    ? insight.aiEnhancements.aiDailySchedulePlan.items
+    : []
+}
+
+function buildOpportunityPlanningDiagnostic({
+  targetCards = [],
+  cardInsights = [],
+  todayScheduleTargetIds = new Set(),
+  now = new Date(),
+} = {}) {
+  const localDate = getLocalDateKey(now, APP_LOCAL_TIMEZONE)
+  const nextBestWorkQueue = buildNextBestWorkQueue(targetCards, now)
+  const scheduleCard = (Array.isArray(targetCards) ? targetCards : []).find((card) => isTodayScheduleCardForAi(card))
+  const scheduleContext = getScheduleContextForCard(scheduleCard)
+  const finalItems = getFinalDailyPlanItemsForOpportunityDiagnostic(cardInsights, todayScheduleTargetIds)
+  const sourceOpenBlocks = Array.isArray(scheduleContext.today?.openBlocks) ? scheduleContext.today.openBlocks : []
+  const plannedOpportunityBlocks = finalItems
+    .filter((item) =>
+      nextBestWorkQueue.some((queueItem) => planTitleMatchesRankedItem(item?.title, queueItem.title)),
+    )
+    .map((item) => ({
+      id: `rendered-opportunity-${item.start}-${item.end}-${item.title}`,
+      start: item.start,
+      end: item.end,
+      durationMinutes: (() => {
+        const itemStart = parseClockLabelToMinutes(item.start, getMeridiem(item.start) || getMeridiem(item.end))
+        const itemEnd = parseClockLabelToMinutes(item.end, getMeridiem(item.end))
+        return itemStart !== null && itemEnd !== null ? itemEnd - itemStart : 0
+      })(),
+    }))
+  const openBlocks = [...sourceOpenBlocks, ...plannedOpportunityBlocks]
+  const openBlocksConsidered = openBlocks.map((block) => {
+    const range = splitTimeRangeLabel(block.localRange || [block.startLocal, block.endLocal].filter(Boolean).join('-'))
+    const start = compactText(block.startLocal || block.start || range?.startLabel, 24)
+    const end = compactText(block.endLocal || block.end || range?.endLabel, 24)
+    const endMeridiem = getMeridiem(end)
+    const startMinutes = parseClockLabelToMinutes(start, getMeridiem(start) || endMeridiem)
+    const endMinutes = parseClockLabelToMinutes(end, endMeridiem)
+    const rowsInBlock = finalItems.filter((item) => {
+      const itemStart = parseClockLabelToMinutes(item.start, getMeridiem(item.start) || getMeridiem(item.end))
+      const itemEnd = parseClockLabelToMinutes(item.end, getMeridiem(item.end))
+      return startMinutes !== null && endMinutes !== null && itemStart !== null && itemEnd !== null &&
+        itemStart < endMinutes && startMinutes < itemEnd
+    })
+    const selected = nextBestWorkQueue.find((queueItem) =>
+      rowsInBlock.some((row) => planTitleMatchesRankedItem(row.title, queueItem.title)),
+    ) ?? null
+    const recoveryRow = rowsInBlock.find((row) => isOpenOrRecoveryTitle(row.title))
+    const decision = selected
+      ? 'scheduled_work'
+      : recoveryRow && /\bwind down\b/i.test(recoveryRow.title)
+        ? 'wind_down'
+        : recoveryRow
+          ? 'recovery'
+          : 'left_open'
+
+    return {
+      start,
+      end,
+      durationMinutes: Number(block.durationMinutes) || (startMinutes !== null && endMinutes !== null ? endMinutes - startMinutes : 0),
+      selectedItemId: selected?.id ?? null,
+      selectedTitle: selected?.title ?? null,
+      decision,
+      reason: selected
+        ? `Scheduled next-best work: ${selected.reason}`
+        : recoveryRow
+          ? `Left as ${recoveryRow.title} after considering next-best work.`
+          : 'No rendered row overlapped this open block.',
+    }
+  })
+  const lookAheadCard = (Array.isArray(targetCards) ? targetCards : []).find((card) => getCardType(card) === 'lookahead_schedule')
+  const lookAheadDays = getLookAheadContextDaysForCard(lookAheadCard)
+  const lookAheadOpportunityDays = lookAheadDays
+    .map((day) => {
+      const recommendedUse = getLookAheadOpportunityLabel(day, targetCards)
+      const relatedItems = nextBestWorkQueue.filter((item) => recommendedUse && recommendedUse.includes(item.title))
+
+      return recommendedUse
+        ? {
+            date: String(day.date ?? ''),
+            label: compactText(day.label || day.date, 60),
+            recommendedUse,
+            relatedItemIds: relatedItems.map((item) => item.id),
+          }
+        : null
+    })
+    .filter(Boolean)
+
+  return {
+    localDate,
+    nextBestWorkQueue: nextBestWorkQueue.map((item) => ({
+      id: item.id,
+      title: item.title,
+      sourceType: item.sourceType,
+      urgencyTier: item.urgencyTier,
+      dueAt: item.dueAt,
+      daysUntilDue: item.daysUntilDue,
+      estimateMinutes: item.estimateMinutes,
+      suggestedBlockMinutes: item.suggestedBlockMinutes,
+      reason: item.reason,
+    })),
+    openBlocksConsidered,
+    lookAheadOpportunityDays,
+  }
 }
 
 function ensureDeterministicLookAheadInsights({
@@ -5805,6 +6757,7 @@ function ensureDeterministicLookAheadInsights({
   lookAheadTargetIds = new Set(),
   targetCardMap = new Map(),
   targetSet = new Set(),
+  targetCards = [],
   qualityDiagnostic = null,
 } = {}) {
   if (!lookAheadTargetIds.size) {
@@ -5825,7 +6778,7 @@ function ensureDeterministicLookAheadInsights({
     }
 
     const card = targetCardMap.get(targetCardId)
-    const plans = getDeterministicLookAheadPlans(card, targetSet)
+    const plans = getDeterministicLookAheadPlans(card, targetSet, targetCards.length ? targetCards : [...targetCardMap.values()])
 
     if (!card || !plans.length) {
       pushQualityEntry(qualityDiagnostic?.lookAheadRowsRejected, {
@@ -6442,6 +7395,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     lookAheadTargetIds: lookAheadTargetIdSetForSelection,
     targetCardMap,
     targetSet,
+    targetCards,
     qualityDiagnostic: outputQualityDiagnostic,
   })
   cardInsights = alignCardInsightsWithTodaySchedule(
@@ -6517,6 +7471,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     lookAheadTargetIds,
     targetCardMap,
     targetSet,
+    targetCards,
     qualityDiagnostic: outputQualityDiagnostic,
   })
   cardInsights = alignCardInsightsWithTodaySchedule(
@@ -6535,6 +7490,11 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
   const lookAheadCoverage = getLookAheadCoverage({
     lookAheadTargetIds,
     cardInsights,
+  })
+  const opportunityPlanningDiagnostic = buildOpportunityPlanningDiagnostic({
+    targetCards,
+    cardInsights,
+    todayScheduleTargetIds,
   })
   const todayScheduleRequired = todayScheduleTargetIds.size > 0
   const todayScheduleHasUsableBlocks = [...todayScheduleTargetIds].some((id) =>
@@ -6615,6 +7575,7 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     todayScheduleCoverage,
     lookAheadRequired,
     lookAheadCoverage,
+    opportunityPlanningDiagnostic,
     invalidOutputsDropped: invalidOutputs.length,
     invalidOutputReasons: invalidOutputs.slice(0, 10),
     rawCounts: {
@@ -6706,9 +7667,77 @@ function normalizeAttachedInsightForRender(insight = {}, card = {}, targetSet = 
   }
 }
 
+function normalizeExistingAiEnhancementsForRender(card = {}, targetSet = new Set(), targetCards = [], userMemoryContext = '') {
+  const aiEnhancements = card.aiEnhancements && typeof card.aiEnhancements === 'object'
+    ? { ...card.aiEnhancements }
+    : null
+
+  if (!aiEnhancements) {
+    return card
+  }
+
+  let nextEnhancements = aiEnhancements
+
+  if (isTodayScheduleCardForAi(card) && Array.isArray(aiEnhancements.aiDailySchedulePlan?.items)) {
+    const dailyPlanResult = validateAndFinalizeDailyPlan({
+      rawPlan: aiEnhancements.aiDailySchedulePlan,
+      insight: {
+        ...(card.aiInsight ?? {}),
+        aiDailySchedulePlan: aiEnhancements.aiDailySchedulePlan,
+      },
+      card,
+      targetSet,
+      scheduleBlockPlans: Array.isArray(aiEnhancements.scheduleBlockPlans) ? aiEnhancements.scheduleBlockPlans : [],
+      targetCards,
+      userMemoryContext,
+    })
+
+    nextEnhancements = {
+      ...nextEnhancements,
+      aiDailySchedulePlan: dailyPlanResult.plan ?? null,
+    }
+
+    if (!dailyPlanResult.plan) {
+      delete nextEnhancements.aiDailySchedulePlan
+      delete nextEnhancements.scheduleBlockPlans
+    }
+  }
+
+  if (getCardType(card) === 'lookahead_schedule' && Array.isArray(aiEnhancements.lookAheadDayPlans)) {
+    nextEnhancements = {
+      ...nextEnhancements,
+      lookAheadDayPlans: normalizeLookAheadDayPlans(
+        aiEnhancements.lookAheadDayPlans,
+        card,
+        targetSet,
+        null,
+        targetCards,
+      ),
+    }
+  }
+
+  return {
+    ...card,
+    aiEnhancements: nextEnhancements,
+    aiInsight: card.aiInsight
+      ? {
+          ...card.aiInsight,
+          aiEnhancements: nextEnhancements,
+        }
+      : card.aiInsight,
+  }
+}
+
 export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
   if (!Array.isArray(cards) || !Array.isArray(cardInsights) || !cardInsights.length) {
-    return Array.isArray(cards) ? cards : []
+    if (!Array.isArray(cards)) {
+      return []
+    }
+
+    const targetSet = new Set(cards.map((card) => String(card.id ?? '')).filter(Boolean))
+    return cards.map((card) =>
+      normalizeExistingAiEnhancementsForRender(card, targetSet, cards, aiState.userMemoryContext || ''),
+    )
   }
 
   const targetSet = new Set(cards.map((card) => String(card.id ?? '')).filter(Boolean))
@@ -6743,10 +7772,10 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
     const insight = insightsByCardId.get(String(card.id ?? ''))
 
     if (!insight) {
-      return card
+      return normalizeExistingAiEnhancementsForRender(card, targetSet, cards, aiState.userMemoryContext || '')
     }
 
-    return {
+    return normalizeExistingAiEnhancementsForRender({
       ...card,
       aiEnhancements: insight.aiEnhancements || { headerMarker: true, fallbackSuggestion: insight.suggestedMove || insight.insight || '' },
       aiSuggestedMove: insight.suggestedMove || '',
@@ -6761,7 +7790,7 @@ export function attachAIInsightsToCards(cards, cardInsights, aiState = {}) {
         generatedAt: aiState.generatedAt ?? null,
         cacheHit: Boolean(aiState.cacheHit),
       },
-    }
+    }, targetSet, cards, aiState.userMemoryContext || '')
   })
 
   if (!schedulePlans.length || hasDailySchedulePlan) {

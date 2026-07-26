@@ -1,4 +1,5 @@
 import { gatherBriefingSourceSnapshots } from './dailyBriefing.js'
+import { getOpenAiRouteConfig } from './openAiRouteConfig.js'
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000
 const WEEK_LOOKAHEAD_DAYS = 7
@@ -2012,13 +2013,11 @@ async function requestOpenAiWeekForecast(context, options) {
 }
 
 async function generateLiveWeekForecast(context) {
-  const fallbackModel = getEnvString('OPENAI_BRIEFING_MODEL', DEFAULT_OPENAI_WEEK_FORECAST_MODEL)
-  const fallbackReasoningLevel = getEnvString(
-    'OPENAI_REASONING_LEVEL',
-    DEFAULT_OPENAI_WEEK_FORECAST_REASONING_LEVEL,
-  )
-  const model = getEnvString('OPENAI_WEEK_FORECAST_MODEL', fallbackModel)
-  const reasoningLevel = getEnvString('OPENAI_WEEK_FORECAST_REASONING_LEVEL', fallbackReasoningLevel)
+  const routeConfig = getOpenAiRouteConfig('planning', {
+    defaultModel: DEFAULT_OPENAI_WEEK_FORECAST_MODEL,
+  })
+  const model = routeConfig.model
+  const reasoningLevel = routeConfig.reasoningLevel || DEFAULT_OPENAI_WEEK_FORECAST_REASONING_LEVEL
 
   try {
     return await requestOpenAiWeekForecast(context, {

@@ -1,3 +1,5 @@
+import { getOpenAiRouteConfig } from './openAiRouteConfig.js'
+
 const DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_MODEL = 'gpt-5-mini'
 const DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_REASONING_LEVEL = 'low'
 const NOTIFICATION_INSIGHTS_PROMPT_VERSION = 'notification-insights-v4-daily-schedule-plan'
@@ -38,9 +40,31 @@ function truncateForError(value, maxLength = MAX_OPENAI_ERROR_MESSAGE_LENGTH) {
   return normalizedValue || 'Unknown OpenAI error'
 }
 
-function getEnvString(name, fallbackValue) {
-  const value = String(process.env[name] ?? '').trim()
-  return value || fallbackValue
+function notificationInputNeedsPlanningRoute(aiInsightInput = {}) {
+  const mandatoryInsightTargets = Array.isArray(aiInsightInput?.mandatoryInsightTargets)
+    ? aiInsightInput.mandatoryInsightTargets
+    : []
+  const mandatoryTargets = Array.isArray(aiInsightInput?.mandatoryTargets)
+    ? aiInsightInput.mandatoryTargets
+    : []
+  const targets = [...mandatoryInsightTargets, ...mandatoryTargets]
+  const targetText = [
+    aiInsightInput?.currentAiTargets?.todaySchedule?.cardId,
+    aiInsightInput?.currentAiTargets?.lookAhead?.cardId,
+    aiInsightInput?.todaySchedule?.cardId,
+    aiInsightInput?.todaySchedule?.id,
+    aiInsightInput?.lookAhead?.cardId,
+    aiInsightInput?.lookAhead?.id,
+    ...targets.flatMap((target) => {
+      if (typeof target === 'string') {
+        return [target]
+      }
+
+      return [target?.type, target?.title, target?.id]
+    }),
+  ].filter(Boolean).join(' ')
+
+  return /\b(today[_\s-]*schedule|daily[_\s-]*schedule|look[_\s-]*ahead|week[_\s-]*plan|planning)\b/i.test(targetText)
 }
 
 function readTextCandidate(value) {
@@ -899,13 +923,12 @@ export async function generateNotificationInsights({ body = {} } = {}) {
   const generatedAt = new Date().toISOString()
   const settings = body.settings && typeof body.settings === 'object' ? body.settings : {}
   const aiEnabled = settings.aiEnabled !== false && Boolean(process.env.OPENAI_API_KEY)
-  const model =
-    String(settings.model ?? '').trim() ||
-    getEnvString('OPENAI_NOTIFICATION_INSIGHTS_MODEL', getEnvString('OPENAI_BRIEFING_MODEL', DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_MODEL))
-  const reasoningLevel = getEnvString(
-    'OPENAI_NOTIFICATION_INSIGHTS_REASONING_LEVEL',
-    getEnvString('OPENAI_REASONING_LEVEL', DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_REASONING_LEVEL),
-  )
+  const route = notificationInputNeedsPlanningRoute(body.aiInsightInput ?? {}) ? 'planning' : 'cardInsight'
+  const routeConfig = getOpenAiRouteConfig(route, {
+    defaultModel: String(settings.model ?? '').trim() || DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_MODEL,
+  })
+  const model = routeConfig.model
+  const reasoningLevel = routeConfig.reasoningLevel || DEFAULT_OPENAI_NOTIFICATION_INSIGHTS_REASONING_LEVEL
 
   if (!aiEnabled) {
     return {
@@ -929,6 +952,10 @@ export async function generateNotificationInsights({ body = {} } = {}) {
           lowRandomnessSettingUsed: false,
         },
         responseParsing: createResponseDiagnostic(),
+        modelRouting: {
+          route,
+          ...routeConfig,
+        },
       },
       message: process.env.OPENAI_API_KEY
         ? 'Notification AI insights are disabled by settings.'
@@ -961,6 +988,10 @@ export async function generateNotificationInsights({ body = {} } = {}) {
         lowRandomnessSettingUsed: !/^gpt-5(?:-|$)/i.test(String(model ?? '')),
       },
       responseParsing: liveResult.responseDiagnostic,
+      modelRouting: {
+        route,
+        ...routeConfig,
+      },
     },
     message: 'Notification AI insights generated from compact deterministic context.',
   }

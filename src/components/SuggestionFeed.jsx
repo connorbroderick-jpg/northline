@@ -1724,6 +1724,196 @@ function repairDisplayScheduleCoherence(items = [], suggestion) {
     }))
 }
 
+function getDisplayWorkEstimateMinutes(value = '') {
+  const text = cleanDisplayText(value).toLowerCase()
+  const hourMatch = text.match(/\b(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)\b/)
+  if (hourMatch) {
+    return Math.round(Number(hourMatch[1]) * 60)
+  }
+
+  const minuteMatch = text.match(/\b(\d{1,3})\s*(?:m|min|mins|minute|minutes)\b/)
+  return minuteMatch ? Math.round(Number(minuteMatch[1])) : null
+}
+
+function getDisplayOpportunityAssignment(suggestions = []) {
+  return (Array.isArray(suggestions) ? suggestions : [])
+    .map((suggestion) => {
+      const text = [
+        suggestion?.title,
+        suggestion?.summary,
+        suggestion?.detail,
+        suggestion?.category,
+        suggestion?.cardType,
+        suggestion?.sourcePayload?.status,
+      ].filter(Boolean).join(' ')
+      const estimateMinutes = getDisplayWorkEstimateMinutes(text)
+
+      return {
+        title: cleanDisplayText(suggestion?.title),
+        text,
+        estimateMinutes,
+      }
+    })
+    .find((item) =>
+      item.title &&
+        item.estimateMinutes >= 240 &&
+        /\bassignment\b/i.test(item.text) &&
+        /\bdue\b/i.test(item.text) &&
+        !/\b(completed|complete|done|submitted|graded|cancelled|canceled|archived)\b/i.test(item.text),
+    ) ?? null
+}
+
+function isReclaimableDisplayOpportunityRow(item = {}) {
+  const duration = item.endMinutes - item.startMinutes
+  return duration >= 20 &&
+    duration <= 45 &&
+    !item.locked &&
+    !['calendar_event', 'meal'].includes(item.kind) &&
+    !/\blaundry\b/i.test(item.title)
+}
+
+function repairDisplayOpportunitySchedule(suggestion = {}, suggestions = []) {
+  if (!/today_schedule/i.test(`${suggestion.type ?? ''} ${suggestion.cardType ?? ''} ${suggestion.sourcePayload?.type ?? ''}`)) {
+    return suggestion
+  }
+
+  const enhancements = getAiEnhancements(suggestion)
+  const plan = enhancements.aiDailySchedulePlan
+  if (!plan || !Array.isArray(plan.items) || !plan.items.length) {
+    return suggestion
+  }
+
+  const opportunity = getDisplayOpportunityAssignment(suggestions)
+  if (!opportunity || plan.items.some((item) => normalizeScheduleItemKey(item?.title).includes(normalizeScheduleItemKey(opportunity.title)))) {
+    return suggestion
+  }
+
+  const rows = plan.items
+    .map((item, index) => {
+      const minutes = getDisplayScheduleMinutes(item)
+      return {
+        ...item,
+        index,
+        startMinutes: minutes.startMinutes,
+        endMinutes: minutes.endMinutes,
+        title: cleanDisplayText(item?.title),
+        kind: cleanDisplayText(item?.kind),
+        locked: Boolean(item?.locked),
+      }
+    })
+    .filter((item) => item.startMinutes !== null && item.endMinutes !== null && item.endMinutes > item.startMinutes)
+    .sort((left, right) => left.startMinutes - right.startMinutes || left.endMinutes - right.endMinutes)
+  const laundryRow = rows.find((item) => /\blaundry\b/i.test(item.title))
+  const earliestStart = laundryRow?.endMinutes ?? rows.find((item) => item.endMinutes > 18 * 60)?.endMinutes ?? 18 * 60
+  const reclaimRows = rows.filter((item) =>
+    item.startMinutes >= earliestStart &&
+      item.startMinutes < 21 * 60 &&
+      isReclaimableDisplayOpportunityRow(item),
+  )
+  const run = []
+
+  for (const row of reclaimRows) {
+    const previous = run[run.length - 1]
+    if (previous && row.startMinutes - previous.endMinutes > 20) {
+      break
+    }
+    run.push(row)
+    if (run[run.length - 1].endMinutes - run[0].startMinutes >= 60) {
+      break
+    }
+  }
+
+  if (!run.length || run[run.length - 1].endMinutes - run[0].startMinutes < 60) {
+    return suggestion
+  }
+
+  const runIndices = new Set(run.map((row) => row.index))
+  const startMinutes = run[0].startMinutes
+  const endMinutes = Math.min(run[run.length - 1].endMinutes, startMinutes + 90)
+  const repairedItems = [
+    ...plan.items.filter((_, index) => !runIndices.has(index)),
+    {
+      start: formatMinutesAsClockLabel(startMinutes),
+      end: formatMinutesAsClockLabel(endMinutes),
+      title: `${opportunity.title} - get-ahead block`,
+      kind: 'assignment',
+      locked: false,
+    },
+  ].sort((left, right) => {
+    const leftMinutes = getDisplayScheduleMinutes(left)
+    const rightMinutes = getDisplayScheduleMinutes(right)
+    return leftMinutes.startMinutes - rightMinutes.startMinutes || leftMinutes.endMinutes - rightMinutes.endMinutes
+  })
+  const nextEnhancements = {
+    ...enhancements,
+    aiDailySchedulePlan: {
+      ...plan,
+      brief: `${cleanDisplayText(plan.brief)} Use the first post-Laundry opening for ${opportunity.title} so the deadline day is not the first major work block.`,
+      items: repairedItems,
+    },
+  }
+
+  return {
+    ...suggestion,
+    aiEnhancements: nextEnhancements,
+    aiInsight: suggestion.aiInsight
+      ? {
+          ...suggestion.aiInsight,
+          aiEnhancements: nextEnhancements,
+        }
+      : suggestion.aiInsight,
+  }
+}
+
+function repairDisplayOpportunityLookAhead(suggestion = {}, suggestions = []) {
+  if (getExplicitCardKind(suggestion) !== 'lookahead_schedule') {
+    return suggestion
+  }
+
+  const opportunity = getDisplayOpportunityAssignment(suggestions)
+  if (!opportunity) {
+    return suggestion
+  }
+
+  const currentInsight = cleanDisplayText(
+    getAiEnhancementText(suggestion, 'fallbackSuggestion') ||
+      suggestion.aiInsight?.insight ||
+      suggestion.aiSuggestedMove,
+  )
+  if (/\bfinal review\/submission\b/i.test(currentInsight)) {
+    return suggestion
+  }
+
+  const dueMatch = opportunity.text.match(/\bdue\s+([A-Z][a-z]{2,8}\s+\d{1,2})\b/)
+  const dueLabel = dueMatch ? dueMatch[1] : 'the deadline day'
+  const opportunityNote = `${opportunity.title} due ${dueLabel} should be final review/submission, not the first major work block.`
+  const nextInsight = cleanDisplayText([currentInsight, opportunityNote].filter(Boolean).join(' '))
+  const enhancements = getAiEnhancements(suggestion)
+  const nextEnhancements = {
+    ...enhancements,
+    fallbackSuggestion: nextInsight,
+  }
+
+  return {
+    ...suggestion,
+    aiSuggestedMove: nextInsight,
+    aiEnhancements: nextEnhancements,
+    aiInsight: suggestion.aiInsight
+      ? {
+          ...suggestion.aiInsight,
+          insight: nextInsight,
+          aiEnhancements: nextEnhancements,
+        }
+      : suggestion.aiInsight,
+  }
+}
+
+function repairDisplayOpportunitySchedules(suggestions = []) {
+  return (Array.isArray(suggestions) ? suggestions : [])
+    .map((suggestion) => repairDisplayOpportunitySchedule(suggestion, suggestions))
+    .map((suggestion) => repairDisplayOpportunityLookAhead(suggestion, suggestions))
+}
+
 function getDisplayScheduleBackedBrief(brief = '', items = []) {
   const text = cleanDisplayText(brief)
   const rowText = items.map((item) => item.title).join(' ')
@@ -7763,7 +7953,8 @@ export default function SuggestionFeed({
     setLastRenderError((currentMessage) => currentMessage === message ? currentMessage : message)
   }
   const sourceInput = useMemo(() => {
-    const hasTodayScheduleDailyPlan = safeSuggestions.some((suggestion) => {
+    const opportunityRepairedSuggestions = repairDisplayOpportunitySchedules(safeSuggestions)
+    const hasTodayScheduleDailyPlan = opportunityRepairedSuggestions.some((suggestion) => {
       const enhancements = getAiEnhancements(suggestion)
 
       return /today_schedule/i.test(`${suggestion.type ?? ''} ${suggestion.cardType ?? ''} ${suggestion.sourcePayload?.type ?? ''}`) &&
@@ -7771,12 +7962,12 @@ export default function SuggestionFeed({
         enhancements.aiDailySchedulePlan.items.length > 0
     })
     const renderSuggestions = hasTodayScheduleDailyPlan
-      ? safeSuggestions.map((suggestion) =>
+      ? opportunityRepairedSuggestions.map((suggestion) =>
           shouldSuppressSmallTaskAiEnhancements(suggestion, true)
             ? stripAiEnhancementsForRender(suggestion)
             : suggestion,
         )
-      : safeSuggestions
+      : opportunityRepairedSuggestions
 
     return normalizeNotificationSuggestionsForRender(renderSuggestions)
   }, [safeSuggestions])

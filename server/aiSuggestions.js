@@ -1,6 +1,7 @@
+import { getOpenAiRouteConfig } from './openAiRouteConfig.js'
+
 const DEFAULT_PROMPT_TEXT = 'Ask Northline what to do next.'
 const DEFAULT_OPENAI_ASK_MODEL = 'gpt-5-mini'
-const DEFAULT_OPENAI_ASK_REASONING_LEVEL = 'low'
 const MAX_OPENAI_ERROR_MESSAGE_LENGTH = 220
 const MAX_VISIBLE_SUGGESTIONS = 10
 const MAX_EVENTS = 8
@@ -147,29 +148,10 @@ function truncateForError(value, maxLength = MAX_OPENAI_ERROR_MESSAGE_LENGTH) {
   return normalizedValue || 'Unknown OpenAI error'
 }
 
-function getEnvString(name, fallbackValue) {
-  const rawValue = process.env[name]
-
-  if (typeof rawValue !== 'string') {
-    return fallbackValue
-  }
-
-  const normalizedValue = rawValue.trim()
-
-  return normalizedValue || fallbackValue
-}
-
 function getAskSignalModelConfig() {
-  const fallbackModel = getEnvString('OPENAI_BRIEFING_MODEL', DEFAULT_OPENAI_ASK_MODEL)
-  const fallbackReasoningLevel = getEnvString(
-    'OPENAI_REASONING_LEVEL',
-    DEFAULT_OPENAI_ASK_REASONING_LEVEL,
-  )
-
-  return {
-    model: getEnvString('OPENAI_ASK_MODEL', fallbackModel),
-    reasoningLevel: getEnvString('OPENAI_ASK_REASONING_LEVEL', fallbackReasoningLevel),
-  }
+  return getOpenAiRouteConfig('ask', {
+    defaultModel: DEFAULT_OPENAI_ASK_MODEL,
+  })
 }
 
 function clampUrgency(value, fallbackValue = 3) {

@@ -9,6 +9,7 @@ import { getTodoistTasksSnapshot } from './todoistTasks.js'
 import { getWhoopSnapshot } from './whoop.js'
 import { getRuntimeDataPath } from './runtimePaths.js'
 import { buildScheduleEngine } from './scheduleEngine.js'
+import { getOpenAiRouteConfig } from './openAiRouteConfig.js'
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000
 const BRIEFING_MAX_OUTPUT_TOKENS = 2200
@@ -5958,11 +5959,6 @@ async function requestOpenAiBriefing(context, options) {
   return validateBriefingV2Output(normalizedOutput, 'live', new Date().toISOString(), options.plan)
 }
 
-function resolveBriefingModel(settings = {}) {
-  return normalizeOptionalText(settings.model, 80) ||
-    getEnvString('OPENAI_BRIEFING_MODEL', DEFAULT_OPENAI_BRIEFING_MODEL)
-}
-
 function resolveCacheMinutes(settings = {}) {
   const configured = settings.aiCacheMinutes
 
@@ -6149,11 +6145,11 @@ export async function generateDailyBriefing({ body = {} } = {}) {
   const syncedAt = new Date().toISOString()
   const dateKey = getLocalDateKey(now)
   const settings = compactContext.settings ?? {}
-  const model = resolveBriefingModel(settings)
-  const reasoningLevel = getEnvString(
-    'OPENAI_REASONING_LEVEL',
-    settings.reasoningLevel || DEFAULT_OPENAI_REASONING_LEVEL,
-  )
+  const routeConfig = getOpenAiRouteConfig('planning', {
+    defaultModel: normalizeOptionalText(settings.model, 80) || DEFAULT_OPENAI_BRIEFING_MODEL,
+  })
+  const model = routeConfig.model
+  const reasoningLevel = routeConfig.reasoningLevel || settings.reasoningLevel || DEFAULT_OPENAI_REASONING_LEVEL
   const cacheMinutes = resolveCacheMinutes(settings)
   const dailyGenerationLimit = resolveDailyGenerationLimit(settings)
   const historyEntries = await readBriefingHistory()

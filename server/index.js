@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import express from 'express'
 import { getEnvLoadStatus, loadLocalEnv } from './loadEnv.js'
+import { getOpenAiModelRoutingDiagnostic } from './openAiRouteConfig.js'
 import {
   getNorthlineUserDataDirectory,
   resolveRuntimeConfigPath,
@@ -256,6 +257,7 @@ function getIntegrationConfiguration() {
   return {
     openAi: {
       configured: hasEnvValue('OPENAI_API_KEY'),
+      modelRouting: getOpenAiModelRoutingDiagnostic(),
     },
     todoist: {
       configured: hasEnvValue('TODOIST_API_TOKEN'),
