@@ -1171,7 +1171,7 @@ function shouldSkipSmallTaskAiEnhancement(card = {}, hasTodaySchedulePlan = fals
   const isSmallTask = isTaskLikeCard &&
     (estimatedMinutes === null || estimatedMinutes <= 15)
   const hasUniqueValue = Number.isFinite(priority) && priority >= 4 ||
-    /\b(blocked|blocker|ambiguous|clarify|hard deadline|high priority|urgent)\b/i.test(searchText)
+    /\b(blocked|blocker|ambiguous|clarify|hard deadline|high priority|urgent|overdue)\b/i.test(searchText)
 
   return isSmallTask && !hasUniqueValue
 }
@@ -4190,6 +4190,117 @@ function isReclaimableRecoveryBlock(item = {}) {
     /\b(open|recovery|recover|wind down|optional|buffer|free|decompress)\b/i.test(item.title)
 }
 
+function isReclaimableLateNonUrgentBlock(item = {}, hardDueItems = []) {
+  const duration = dailyPlanItemDurationMinutes(item)
+
+  return duration !== null &&
+    duration >= 20 &&
+    !item.locked &&
+    !['calendar_event', 'meal'].includes(item.kind) &&
+    item.startMinutes >= 20 * 60 &&
+    !isHardDueWorkTitle(item.title, hardDueItems) &&
+    /\b(setup ai second brain|course placement|optional|workout|project|open|buffer|free|recovery|wind down|personal)\b/i.test(item.title)
+}
+
+function replaceLateBlockWithDueTonightWrap(items, index, workItem, diagnostic, reason) {
+  const item = items[index]
+  const duration = dailyPlanItemDurationMinutes(item)
+
+  if (duration === null || duration < 20) {
+    return items
+  }
+
+  const before = `${item.start}-${item.end} ${item.title}`
+  const title = duration >= 45
+    ? `${workItem.title} wrap / submission`
+    : `${workItem.title} final check`
+  const replacement = {
+    ...item,
+    title,
+    kind: workItem.kind || 'assignment',
+    sourceCardIds: workItem.sourceCardIds ?? [],
+    reason,
+    aiSuggested: true,
+    locked: false,
+  }
+
+  diagnostic.priorityViolationsDetected.push({
+    type: 'nonurgent_after_due_tonight',
+    details: `${item.title} appeared late while ${workItem.title} still needed due-tonight wrap.`,
+    repaired: true,
+  })
+  diagnostic.scheduleValidationRepairs.push({
+    reason,
+    before,
+    after: `${replacement.start}-${replacement.end} ${replacement.title}`,
+  })
+
+  return [
+    ...items.slice(0, index),
+    replacement,
+    ...items.slice(index + 1),
+  ]
+}
+
+function enforceDueTonightLongAssignmentPriority(items = [], hardDueItems = [], diagnostic = createDailyPlanValidationDiagnostic()) {
+  let nextItems = [...items]
+  const dueTonightLongItems = hardDueItems.filter((workItem) =>
+    Number(workItem.estimateMinutes) >= 240 ||
+      Number(workItem.durationMinutes) >= 120 ||
+      /\b\d+\s*hr\b/i.test(String(workItem.reason ?? '')),
+  )
+
+  for (const workItem of dueTonightLongItems) {
+    const targetTonightMinutes = Math.min(Number(workItem.estimateMinutes) || 240, 180)
+    let scheduledMinutes = getScheduledMinutesForWorkItem(workItem, nextItems)
+    const workoutIndex = nextItems.findIndex((item) =>
+      !item.locked &&
+        /\bworkout\b/i.test(item.title) &&
+        !isHardDueWorkTitle(item.title, dueTonightLongItems) &&
+        scheduledMinutes < 150,
+    )
+
+    if (workoutIndex !== -1) {
+      nextItems = replaceScheduleBlockWithDueWork(
+        nextItems,
+        workoutIndex,
+        workItem,
+        diagnostic,
+        `${workItem.title} is due tonight, so optional workout time was reclaimed for the assignment.`,
+      )
+      scheduledMinutes = getScheduledMinutesForWorkItem(workItem, nextItems)
+    }
+
+    let lateNonurgentIndex = nextItems.findIndex((item) => isReclaimableLateNonUrgentBlock(item, dueTonightLongItems))
+    while (lateNonurgentIndex !== -1 && getScheduledMinutesForWorkItem(workItem, nextItems) < targetTonightMinutes) {
+      nextItems = replaceLateBlockWithDueTonightWrap(
+        nextItems,
+        lateNonurgentIndex,
+        workItem,
+        diagnostic,
+        `${workItem.title} is due tonight, so late non-urgent work was converted to wrap/submission.`,
+      )
+      lateNonurgentIndex = nextItems.findIndex((item) => isReclaimableLateNonUrgentBlock(item, dueTonightLongItems))
+    }
+
+    const finalLateNonurgentIndex = nextItems.findIndex((item) =>
+      item.startMinutes >= 22 * 60 &&
+        isReclaimableLateNonUrgentBlock(item, dueTonightLongItems),
+    )
+    if (finalLateNonurgentIndex !== -1) {
+      nextItems = replaceLateBlockWithDueTonightWrap(
+        nextItems,
+        finalLateNonurgentIndex,
+        workItem,
+        diagnostic,
+        `${workItem.title} is due tonight, so the final late block was kept for wrap/submission.`,
+      )
+    }
+  }
+
+  return nextItems
+}
+
 function replaceScheduleBlockWithDueWork(items, index, workItem, diagnostic, reason) {
   const item = items[index]
   const duration = dailyPlanItemDurationMinutes(item)
@@ -4455,6 +4566,8 @@ function enforceDueTodayDailyPlanConstraints(items = [], card = {}, targetCards 
       )
     }
   }
+
+  nextItems = enforceDueTonightLongAssignmentPriority(nextItems, hardDueItems, diagnostic)
 
   return nextItems
 }
@@ -5868,7 +5981,7 @@ function getLookAheadRowInvalidReason(label, date, todayDate) {
     return 'truncated or malformed look-ahead text'
   }
 
-  if (/\b(today|tonight|this evening|use tonight)\b/i.test(text)) {
+  if (/\b(today|tonight|this evening|use tonight)\b/i.test(text) && offset !== 0) {
     return 'repeats Today Schedule or uses today language'
   }
 
@@ -5906,7 +6019,10 @@ function normalizeLookAheadDayPlans({
   qualityDiagnostic,
 }) {
   const todayDate = getLookAheadTodayDateForCard(card)
-  const validDateList = getLookAheadDatesForCard(card).filter((date) => date !== todayDate)
+  const validDateList = [...new Set([
+    todayDate,
+    ...getLookAheadDatesForCard(card),
+  ].filter(Boolean))]
   const validDates = new Set(validDateList)
   const contextDaysByDate = new Map(getLookAheadContextDaysForCard(card).map((day) => [String(day?.date ?? ''), day]))
   let openDayIndex = 0
@@ -6164,6 +6280,408 @@ function hasUsefulAIEnhancement(enhancements) {
       enhancements?.scheduleBlockPlans?.length ||
       enhancements?.lookAheadDayPlans?.length,
   )
+}
+
+const BLOCKED_CARD_INSIGHT_PHRASES = [
+  /write one concrete next step/i,
+  /choose one focused task/i,
+  /do the next step/i,
+  /make progress/i,
+  /work on this/i,
+]
+
+function getNormalizedDueAtForAiCard(card = {}, now = new Date()) {
+  const candidates = [
+    card.dueDate,
+    card.sourcePayload?.actualDueDateTimeLocal,
+    card.sourcePayload?.actualDueDateLocal,
+    card.sourcePayload?.practicalDueDate,
+    card.sourcePayload?.dueDate,
+    card.sourcePayload?.deadline,
+    card.sourcePayload?.rawDueDate,
+    parseMonthDayDateFromText(`${card.summary ?? ''} ${card.detail ?? ''} ${card.sourcePayload?.dueLabel ?? ''}`, now),
+  ].filter(Boolean)
+
+  for (const candidate of candidates) {
+    const date = candidate instanceof Date ? candidate : new Date(candidate)
+    if (!Number.isNaN(date.getTime())) {
+      return date.toISOString()
+    }
+  }
+
+  return null
+}
+
+function getDueDateLabelForAiCard(card = {}, now = new Date()) {
+  const explicit = compactText(card.sourcePayload?.dueLabel || card.sourcePayload?.practicalDueDateReason, 80)
+  if (explicit) {
+    return explicit
+  }
+
+  const dueAt = getNormalizedDueAtForAiCard(card, now)
+  const daysUntilDue = getDaysUntilDate(dueAt, now)
+
+  if (daysUntilDue === 0) {
+    return /\bmidnight|11:59|23:59/i.test(`${card.summary ?? ''} ${card.detail ?? ''} ${card.sourcePayload?.rawDueTime ?? ''}`)
+      ? 'Due at midnight tonight'
+      : 'Due today'
+  }
+
+  if (daysUntilDue === 1) {
+    return 'Due tomorrow'
+  }
+
+  if (daysUntilDue !== null && daysUntilDue < 0) {
+    return `${Math.abs(daysUntilDue)} day${Math.abs(daysUntilDue) === 1 ? '' : 's'} overdue`
+  }
+
+  return dueAt ? compactText(dueAt.slice(0, 10), 40) : ''
+}
+
+function isLowProgressAssignmentCard(card = {}) {
+  const text = getCardSearchText(card)
+  const progress = Number(card.sourcePayload?.progress ?? card.sourcePayload?.progressPercent)
+
+  return Boolean(
+    /\b(not started|0%|low progress|not begun)\b/i.test(text) ||
+      (Number.isFinite(progress) && progress <= 20),
+  )
+}
+
+function getEstimateMinutesForAiCard(card = {}) {
+  return parseWorkEstimateMinutes(
+    `${card.estimatedTime ?? ''} ${card.summary ?? ''} ${card.detail ?? ''} ${card.sourcePayload?.rawEstimateValue ?? ''}`,
+  ) ?? parseDurationMinutesFromLabel(`${card.estimatedTime ?? ''} ${card.summary ?? ''} ${card.detail ?? ''}`)
+}
+
+function isDueTonightLongAssignmentCard(card = {}, now = new Date()) {
+  return getCardType(card) === 'assignment' &&
+    getDaysUntilDate(getNormalizedDueAtForAiCard(card, now), now) === 0 &&
+    Number(getEstimateMinutesForAiCard(card) ?? 0) >= 240 &&
+    isLowProgressAssignmentCard(card)
+}
+
+function getFinalDailyPlanItemsFromCardInsights(cardInsights = [], targetCardMap = new Map()) {
+  const todayInsight = (Array.isArray(cardInsights) ? cardInsights : []).find((insight) =>
+    isTodayScheduleCardForAi(targetCardMap.get(String(insight?.targetCardId ?? insight?.cardId ?? ''))),
+  )
+
+  return Array.isArray(todayInsight?.aiEnhancements?.aiDailySchedulePlan?.items)
+    ? todayInsight.aiEnhancements.aiDailySchedulePlan.items
+    : []
+}
+
+function getScheduledRowsForTitle(title = '', planItems = []) {
+  return (Array.isArray(planItems) ? planItems : [])
+    .filter((item) => planTitleMatchesRankedItem(item?.title, title))
+    .sort((left, right) => Number(left.startMinutes ?? 0) - Number(right.startMinutes ?? 0))
+}
+
+function formatScheduleRangeForInsight(row = {}) {
+  return [row.start, row.end].filter(Boolean).join('-')
+}
+
+function buildDueTonightAssignmentInsight(card = {}, planItems = []) {
+  const rows = getScheduledRowsForTitle(card.title, planItems)
+  const totalScheduled = rows.reduce((total, row) => total + (dailyPlanItemDurationMinutes(row) ?? 0), 0)
+  const mainRow = rows.find((row) => (dailyPlanItemDurationMinutes(row) ?? 0) >= 45) ?? rows[0] ?? null
+  const wrapRow = rows.find((row) => /\b(wrap|submit|submission|final)\b/i.test(String(row.title ?? ''))) ?? rows.at(-1) ?? null
+  const estimateHours = Math.round((getEstimateMinutesForAiCard(card) ?? 360) / 60)
+
+  if (mainRow) {
+    const mainRange = formatScheduleRangeForInsight(mainRow)
+    const wrapRange = wrapRow && wrapRow !== mainRow ? formatScheduleRangeForInsight(wrapRow) : ''
+    const wrapSentence = wrapRange
+      ? `reserve ${wrapRange} for wrap/submission.`
+      : 'reserve the final 30 minutes for wrap/submission.'
+    const underScheduled = totalScheduled < Math.min(getEstimateMinutesForAiCard(card) ?? 360, 240)
+
+    return underScheduled
+      ? `Use tonight's scheduled ${mainRange} block for the highest-value deliverable and ${wrapSentence} Since this is a ${estimateHours}-hour item due tonight, cut scope before polishing.`
+      : `Use tonight's scheduled ${mainRange} block for the main work, then ${wrapSentence} Submit the core work tonight.`
+  }
+
+  return `This is under-scheduled for a ${estimateHours}-hour item due tonight. Aim for a minimum viable submission tonight, not a full polished pass.`
+}
+
+function getConcreteTodoistInsight(card = {}) {
+  const text = getCardSearchText(card)
+
+  if (/\b(bill|payment|pay|invoice|portal|geisinger|balance)\b/i.test(text)) {
+    return 'Pay or confirm the bill during the scheduled block. If you need account info, open the portal first and resolve the blocker in one sitting.'
+  }
+
+  if (/\b(email|message|reply|respond|thread|send)\b/i.test(text)) {
+    return 'Open the thread, send the shortest acceptable reply, then mark it done.'
+  }
+
+  if (/\b(form|admin|document|upload|record|submit|application)\b/i.test(text)) {
+    return 'Open the form, gather the missing document, and submit or identify the blocker.'
+  }
+
+  return 'Open the task source now, identify the blocker, and either complete it or write the one missing requirement.'
+}
+
+function isTodoistAiCard(card = {}) {
+  return getCardType(card) === 'todoist' ||
+    (getCardType(card) === 'task' && /\btodoist\b/i.test(String(card.source ?? card.category ?? card.sourceMetadata?.sourceType ?? '')))
+}
+
+function insightTextHasBlockedPhrase(value = '') {
+  return BLOCKED_CARD_INSIGHT_PHRASES.some((pattern) => pattern.test(String(value ?? '')))
+}
+
+function createCardInsightQualityEntry(card, originalInsight, finalInsight, issues = [], repaired = false) {
+  return {
+    cardId: String(card?.id ?? ''),
+    title: compactText(card?.title, 100),
+    sourceType: getCardType(card) || String(card?.source ?? '').toLowerCase() || 'unknown',
+    originalInsight: originalInsight || null,
+    finalInsight: finalInsight || null,
+    issues: [...new Set(issues)].slice(0, 8),
+    repaired: Boolean(repaired),
+  }
+}
+
+function ensureCardInsightEntry(nextInsights, targetCardId, baseInsight) {
+  const index = nextInsights.findIndex((insight) =>
+    String(insight?.targetCardId ?? insight?.cardId ?? '') === targetCardId,
+  )
+
+  if (index >= 0) {
+    nextInsights[index] = {
+      ...nextInsights[index],
+      ...baseInsight,
+      aiEnhancements: {
+        ...(nextInsights[index].aiEnhancements ?? {}),
+        ...(baseInsight.aiEnhancements ?? {}),
+      },
+    }
+  } else {
+    nextInsights.push(baseInsight)
+  }
+}
+
+function finalizeDeadlineAwareCardInsights({ cardInsights = [], targetCards = [], targetCardMap = new Map(), todayScheduleTargetIds = new Set(), outputQualityDiagnostic = null } = {}) {
+  const nextInsights = [...cardInsights]
+  const planItems = getFinalDailyPlanItemsFromCardInsights(nextInsights, targetCardMap)
+  const qualityCards = []
+  const crossIssues = []
+  const now = new Date()
+
+  for (const card of Array.isArray(targetCards) ? targetCards : []) {
+    const cardId = String(card?.id ?? '')
+    if (!cardId || todayScheduleTargetIds.has(cardId)) {
+      continue
+    }
+
+    const existingInsight = nextInsights.find((insight) =>
+      String(insight?.targetCardId ?? insight?.cardId ?? '') === cardId,
+    )
+    const originalText = compactAiSentence(
+      existingInsight?.aiEnhancements?.nativeNextAction ||
+        existingInsight?.aiEnhancements?.nativeTimingHint ||
+        existingInsight?.aiEnhancements?.fallbackSuggestion ||
+        existingInsight?.nativeText ||
+        existingInsight?.suggestedMove ||
+        existingInsight?.insight,
+      180,
+    )
+    const issues = []
+    let finalText = originalText
+    let repairReason = ''
+
+    if (isDueTonightLongAssignmentCard(card, now)) {
+      if (/\btomorrow morning\b/i.test(originalText)) {
+        issues.push('due-tonight assignment recommended tomorrow morning')
+      }
+      if (!finalText || /\btomorrow\b/i.test(finalText) || insightTextHasBlockedPhrase(finalText)) {
+        issues.push('deadline-aware assignment action missing')
+      }
+      finalText = buildDueTonightAssignmentInsight(card, planItems)
+      repairReason = 'Repaired assignment insight from normalized due date, estimate, progress, and Today Schedule rows.'
+    } else if (isTodoistAiCard(card)) {
+      const todoistDaysUntilDue = getDaysUntilDate(getNormalizedDueAtForAiCard(card, now), now)
+      const overdueUrgentShort =
+        /\boverdue|urgent|p1|priority\b/i.test(getCardSearchText(card)) ||
+        (todoistDaysUntilDue !== null && todoistDaysUntilDue <= 0)
+      if (insightTextHasBlockedPhrase(originalText) || (overdueUrgentShort && !originalText)) {
+        issues.push('placeholder or missing Todoist next action')
+        finalText = getConcreteTodoistInsight(card)
+        repairReason = 'Repaired Todoist insight with concrete task-type action.'
+      }
+    }
+
+    if (finalText && insightTextHasBlockedPhrase(finalText)) {
+      issues.push('blocked generic phrase remained')
+      finalText = isTodoistAiCard(card)
+        ? getConcreteTodoistInsight(card)
+        : finalText.replace(/write one concrete next step[^.]*\.?/ig, '').trim()
+      repairReason ||= 'Removed blocked placeholder phrase from card insight.'
+    }
+
+    if (!issues.length && originalText) {
+      qualityCards.push(createCardInsightQualityEntry(card, originalText, originalText, [], false))
+      continue
+    }
+
+    if (!issues.length || !finalText) {
+      continue
+    }
+
+    const nativeSlot = getCardType(card) === 'assignment' ? 'nativeNextAction' : 'nativeNextAction'
+    const repairedInsight = {
+      cardId,
+      targetCardId: cardId,
+      insight: finalText,
+      suggestedMove: '',
+      cleanupSuggestion: '',
+      priorityHint: 'high',
+      reason: repairReason,
+      confidence: 'medium',
+      nativeSlot,
+      nativeText: finalText,
+      aiEnhancements: {
+        headerMarker: true,
+        nativeNextAction: finalText,
+      },
+    }
+
+    ensureCardInsightEntry(nextInsights, cardId, repairedInsight)
+    pushQualityEntry(outputQualityDiagnostic?.genericLabelsDetected, {
+      text: originalText || card.title,
+      reason: repairReason,
+    })
+    qualityCards.push(createCardInsightQualityEntry(card, originalText, finalText, issues, true))
+
+    if (issues.some((issue) => /tomorrow/i.test(issue))) {
+      crossIssues.push({
+        type: 'schedule_card_conflict',
+        title: compactText(card.title, 100),
+        severity: 'error',
+        description: `${card.title} is due tonight, so card insight cannot recommend tomorrow morning.`,
+        repaired: true,
+      })
+    }
+
+    if (issues.some((issue) => /placeholder/i.test(issue))) {
+      crossIssues.push({
+        type: 'placeholder_insight',
+        title: compactText(card.title, 100),
+        severity: 'warning',
+        description: `${card.title} had a generic placeholder insight.`,
+        repaired: true,
+      })
+    }
+  }
+
+  return {
+    cardInsights: nextInsights,
+    cardInsightQualityDiagnostic: {
+      cards: qualityCards,
+    },
+    crossIssues,
+  }
+}
+
+function buildDueDateConsistencyDiagnostic({ targetCards = [], cardInsights = [], targetCardMap = new Map() } = {}) {
+  const planItems = getFinalDailyPlanItemsFromCardInsights(cardInsights, targetCardMap)
+  const lookAheadInsights = (Array.isArray(cardInsights) ? cardInsights : [])
+    .filter((insight) => getCardType(targetCardMap.get(String(insight?.targetCardId ?? insight?.cardId ?? ''))) === 'lookahead_schedule')
+  const lookAheadPlans = lookAheadInsights.flatMap((insight) =>
+    Array.isArray(insight?.aiEnhancements?.lookAheadDayPlans)
+      ? insight.aiEnhancements.lookAheadDayPlans
+      : [],
+  )
+  const now = new Date()
+  const items = (Array.isArray(targetCards) ? targetCards : [])
+    .filter((card) => ['assignment', 'project', 'admin', 'todoist'].includes(getCardType(card)) || isTodoistAiCard(card))
+    .map((card) => {
+      const normalizedDueAt = getNormalizedDueAtForAiCard(card, now)
+      const dueDateLabel = getDueDateLabelForAiCard(card, now)
+      const titleKey = normalizePlanTitleKey(card.title)
+      const appearances = []
+
+      if (planItems.some((item) => planTitleMatchesRankedItem(item?.title, card.title))) {
+        appearances.push({
+          cardId: String([...targetCardMap.entries()].find(([, candidate]) => isTodayScheduleCardForAi(candidate))?.[0] ?? ''),
+          cardType: 'today_schedule',
+          interpretedDueAt: normalizedDueAt,
+          interpretedDueLabel: dueDateLabel,
+        })
+      }
+
+      if ((Array.isArray(cardInsights) ? cardInsights : []).some((insight) => String(insight?.targetCardId ?? insight?.cardId ?? '') === String(card.id ?? ''))) {
+        appearances.push({
+          cardId: String(card.id ?? ''),
+          cardType: getCardType(card),
+          interpretedDueAt: normalizedDueAt,
+          interpretedDueLabel: dueDateLabel,
+        })
+      }
+
+      for (const plan of lookAheadPlans) {
+        if (titleKey && normalizePlanTitleKey(plan?.label).includes(titleKey)) {
+          appearances.push({
+            cardId: String(lookAheadInsights[0]?.targetCardId ?? lookAheadInsights[0]?.cardId ?? ''),
+            cardType: 'lookahead_schedule',
+            interpretedDueAt: plan.date ?? null,
+            interpretedDueLabel: String(plan.label ?? ''),
+          })
+        }
+      }
+
+      const dueToday = getDaysUntilDate(normalizedDueAt, now) === 0
+      const tomorrowAppearance = appearances.find((appearance) =>
+        appearance.cardType === 'lookahead_schedule' &&
+          getDaysUntilDate(appearance.interpretedDueAt, now) === 1 &&
+          /\bdue|deadline|tomorrow morning\b/i.test(String(appearance.interpretedDueLabel ?? '')),
+      )
+      const inconsistent = Boolean(dueToday && tomorrowAppearance)
+
+      return {
+        sourceItemId: String(card.sourcePayload?.sourceItemId ?? card.sourcePayload?.id ?? card.id ?? '') || null,
+        title: compactText(card.title, 100),
+        normalizedDueAt,
+        dueDateLabel,
+        appearances,
+        inconsistent,
+        issue: inconsistent
+          ? `${card.title} is normalized as due today but appears as a tomorrow deadline.`
+          : null,
+      }
+    })
+
+  return { items }
+}
+
+function buildCrossCardConsistencyDiagnostic({ dueDateConsistencyDiagnostic = {}, cardInsightQualityDiagnostic = {}, extraIssues = [] } = {}) {
+  const issues = [
+    ...(Array.isArray(extraIssues) ? extraIssues : []),
+    ...(Array.isArray(dueDateConsistencyDiagnostic.items) ? dueDateConsistencyDiagnostic.items : [])
+      .filter((item) => item.inconsistent)
+      .map((item) => ({
+        type: 'due_date_conflict',
+        title: item.title,
+        severity: 'error',
+        description: item.issue,
+        repaired: false,
+      })),
+    ...(Array.isArray(cardInsightQualityDiagnostic.cards) ? cardInsightQualityDiagnostic.cards : [])
+      .filter((card) => card.issues.some((issue) => /placeholder/i.test(issue)))
+      .map((card) => ({
+        type: 'placeholder_insight',
+        title: card.title,
+        severity: 'warning',
+        description: `${card.title} had placeholder insight text.`,
+        repaired: Boolean(card.repaired),
+      })),
+  ]
+
+  return {
+    checkedAt: new Date().toISOString(),
+    issues: issues.slice(0, 30),
+  }
 }
 
 function getInsightTargetId(insight = {}) {
@@ -6556,6 +7074,16 @@ function isWeakLookAheadOpportunityLabel(label = '') {
 }
 
 function buildDeterministicLookAheadLabel(day = {}, targetCards = []) {
+  const dayOffset = getDayOffsetFromToday(day.date)
+  const dueTonightAssignment = (Array.isArray(targetCards) ? targetCards : []).find((card) =>
+    isDueTonightLongAssignmentCard(card) &&
+      getLookAheadDayDeadlineTitles(day).some((title) => planTitleMatchesRankedItem(title, card.title)),
+  )
+
+  if (dayOffset === 0 && dueTonightAssignment?.title) {
+    return `Opportunity: Use the evening block for ${dueTonightAssignment.title} submission work; do not push it to tomorrow if it is due tonight.`
+  }
+
   const opportunityLabel = getLookAheadOpportunityLabel(day, targetCards)
 
   if (opportunityLabel) {
@@ -6615,11 +7143,30 @@ function getEventOnlyLookAheadLabel(day = {}, eventIndex = 0) {
 
 function getDeterministicLookAheadPlans(card = {}, targetSet = new Set(), targetCards = []) {
   const todayDate = getLookAheadTodayDateForCard(card)
-  const validDates = new Set(getLookAheadDatesForCard(card).filter((date) => date !== todayDate))
+  const validDates = new Set([
+    todayDate,
+    ...getLookAheadDatesForCard(card),
+  ].filter(Boolean))
+  const scheduleToday = card?.sourcePayload?.scheduleContext?.today ?? {}
+  const todayDay = todayDate
+    ? {
+        date: todayDate,
+        label: 'Today',
+        calendarEvents: scheduleToday.fixedEvents ?? [],
+        assignmentsDue: (scheduleToday.deadlines ?? []).filter((item) => item.type === 'assignment'),
+        adminDeadlines: (scheduleToday.deadlines ?? []).filter((item) => item.type === 'admin'),
+        projectDeadlines: [],
+        todoistTasks: scheduleToday.todoistDueToday ?? scheduleToday.todoistActionableToday ?? [],
+      }
+    : null
   let openDayIndex = 0
   let eventOnlyIndex = 0
 
-  return getLookAheadContextDaysForCard(card)
+  return [
+    todayDay,
+    ...getLookAheadContextDaysForCard(card),
+  ]
+    .filter(Boolean)
     .filter((day) => validDates.has(String(day?.date ?? '')))
     .slice(0, 8)
     .map((day) => {
@@ -6773,10 +7320,6 @@ function ensureDeterministicLookAheadInsights({
     const existingInsight = existingIndex >= 0 ? nextInsights[existingIndex] : null
     const existingPlans = existingInsight?.aiEnhancements?.lookAheadDayPlans
 
-    if (Array.isArray(existingPlans) && existingPlans.length) {
-      continue
-    }
-
     const card = targetCardMap.get(targetCardId)
     const plans = getDeterministicLookAheadPlans(card, targetSet, targetCards.length ? targetCards : [...targetCardMap.values()])
 
@@ -6788,7 +7331,12 @@ function ensureDeterministicLookAheadInsights({
       continue
     }
 
-    const nativeText = compactNativeLabel(plans[0]?.label, 120)
+    const existingDates = new Set((Array.isArray(existingPlans) ? existingPlans : []).map((plan) => String(plan?.date ?? '')).filter(Boolean))
+    const mergedPlans = [
+      ...(Array.isArray(existingPlans) ? existingPlans : []),
+      ...plans.filter((plan) => !existingDates.has(String(plan.date ?? ''))),
+    ].slice(0, 8)
+    const nativeText = compactNativeLabel(mergedPlans[0]?.label, 120)
     const repairedInsight = {
       cardId: targetCardId,
       targetCardId,
@@ -6803,7 +7351,7 @@ function ensureDeterministicLookAheadInsights({
       aiEnhancements: {
         ...(existingInsight?.aiEnhancements ?? {}),
         headerMarker: true,
-        lookAheadDayPlans: plans,
+        lookAheadDayPlans: mergedPlans,
       },
     }
 
@@ -7480,6 +8028,25 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     invalidOutputs,
     droppedEnhancements,
   )
+  const deadlineAwareInsightResult = finalizeDeadlineAwareCardInsights({
+    cardInsights,
+    targetCards,
+    targetCardMap,
+    todayScheduleTargetIds,
+    outputQualityDiagnostic,
+  })
+  cardInsights = deadlineAwareInsightResult.cardInsights
+  const dueDateConsistencyDiagnostic = buildDueDateConsistencyDiagnostic({
+    targetCards,
+    cardInsights,
+    targetCardMap,
+  })
+  const cardInsightQualityDiagnostic = deadlineAwareInsightResult.cardInsightQualityDiagnostic
+  const crossCardConsistencyDiagnostic = buildCrossCardConsistencyDiagnostic({
+    dueDateConsistencyDiagnostic,
+    cardInsightQualityDiagnostic,
+    extraIssues: deadlineAwareInsightResult.crossIssues,
+  })
   const insightTargetSet = new Set(cardInsights.map((insight) => insight.targetCardId))
   const todayScheduleCoverage = getTodayScheduleCoverage({
     todayScheduleTargetIds,
@@ -7576,6 +8143,9 @@ export function normalizeAIInsightOutput(rawOutput, { targetCardIds = [], target
     lookAheadRequired,
     lookAheadCoverage,
     opportunityPlanningDiagnostic,
+    dueDateConsistencyDiagnostic,
+    cardInsightQualityDiagnostic,
+    crossCardConsistencyDiagnostic,
     invalidOutputsDropped: invalidOutputs.length,
     invalidOutputReasons: invalidOutputs.slice(0, 10),
     rawCounts: {
@@ -7706,13 +8276,16 @@ function normalizeExistingAiEnhancementsForRender(card = {}, targetSet = new Set
   if (getCardType(card) === 'lookahead_schedule' && Array.isArray(aiEnhancements.lookAheadDayPlans)) {
     nextEnhancements = {
       ...nextEnhancements,
-      lookAheadDayPlans: normalizeLookAheadDayPlans(
-        aiEnhancements.lookAheadDayPlans,
+      lookAheadDayPlans: normalizeLookAheadDayPlans({
+        insight: { lookAheadDayPlans: aiEnhancements.lookAheadDayPlans },
         card,
+        nativeSlot: 'lookAheadDayPlan',
+        nativeText: '',
         targetSet,
-        null,
         targetCards,
-      ),
+        genericLabelsRemoved: [],
+        qualityDiagnostic: createOutputQualityDiagnostic(),
+      }),
     }
   }
 

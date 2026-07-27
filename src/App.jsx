@@ -30,8 +30,10 @@ import {
 import {
   createPromptSuggestion,
   cleanupPromptResponses,
+  appendAiRunTelemetryEvent,
   loadAutoDailyBriefingState,
   loadAiBriefing,
+  loadAiRunTelemetry,
   APP_LOCAL_TIMEZONE,
   getDateKey,
   loadAiUsageCounters,
@@ -46,6 +48,7 @@ import {
   loadSourceSnapshotCache,
   resetAiUsageCounters,
   saveAutoDailyBriefingState,
+  saveAiRunTelemetry,
   saveAiUsageCounters,
   saveAiBriefing,
   saveAiInsightCache,
@@ -1956,6 +1959,92 @@ function normalizeAiPlanningTrigger(trigger) {
   return 'unknown'
 }
 
+function normalizeAiTelemetryTrigger(trigger) {
+  if (
+    trigger === 'manual_ai_refresh' ||
+    trigger === 'manual' ||
+    trigger === AI_REFRESH_TRIGGER_SOURCES.manualAiButton
+  ) {
+    return 'manual_refresh'
+  }
+
+  if (
+    trigger === 'manual_source_refresh' ||
+    trigger === 'source_refresh' ||
+    trigger === AI_REFRESH_TRIGGER_SOURCES.manualSourceRefresh ||
+    trigger === AI_REFRESH_TRIGGER_SOURCES.firstDailyAllRefresh
+  ) {
+    return 'source_refresh'
+  }
+
+  if (trigger === 'ask_northline') {
+    return 'ask_northline'
+  }
+
+  if (trigger === 'startup') {
+    return 'startup'
+  }
+
+  if (
+    trigger === 'automatic' ||
+    trigger === 'automatic_source_refresh' ||
+    trigger === AI_REFRESH_TRIGGER_SOURCES.automaticSourceRefresh
+  ) {
+    return 'automatic_refresh'
+  }
+
+  return 'unknown'
+}
+
+function getAiTelemetryEventsToday(aiRunTelemetry = {}, todayKey = getDateKey(new Date())) {
+  return (Array.isArray(aiRunTelemetry.events) ? aiRunTelemetry.events : [])
+    .filter((event) => {
+      const completedAt = event?.completedAt
+      if (!completedAt) {
+        return false
+      }
+
+      const completedDate = new Date(completedAt)
+      return !Number.isNaN(completedDate.getTime()) && getDateKey(completedDate) === todayKey
+    })
+}
+
+function getAiTelemetryCounts(eventsToday = []) {
+  const completedEvents = eventsToday.filter((event) => event.status === 'success' || event.status === 'error')
+  const successfulEvents = completedEvents.filter((event) => event.status === 'success')
+  const failedEvents = completedEvents.filter((event) => event.status === 'error')
+  const countByRoute = (routes) => completedEvents.filter((event) => routes.includes(event.route)).length
+  const sumOutputCount = (field) =>
+    successfulEvents.reduce((total, event) => total + Math.max(0, Number(event.outputCounts?.[field]) || 0), 0)
+
+  return {
+    totalRunsToday: completedEvents.length,
+    planningRunsToday: countByRoute(['planning']),
+    cardInsightRunsToday: countByRoute(['cardInsight']),
+    askNorthlineRunsToday: countByRoute(['ask']),
+    questionMemoryRunsToday: countByRoute(['question', 'memory']),
+    successfulRunsToday: successfulEvents.length,
+    failedRunsToday: failedEvents.length,
+    insightsGeneratedToday: sumOutputCount('insightsGenerated'),
+    cardsGeneratedToday: sumOutputCount('cardsGenerated'),
+    questionsAskedToday: sumOutputCount('questionsGenerated'),
+  }
+}
+
+function buildAiTelemetryDiagnostic(aiRunTelemetry = {}, todayKey = getDateKey(new Date())) {
+  const eventsToday = getAiTelemetryEventsToday(aiRunTelemetry, todayKey)
+  const sortedEventsToday = [...eventsToday].sort((left, right) =>
+    getValidTimestampMs(right.completedAt) - getValidTimestampMs(left.completedAt),
+  )
+
+  return {
+    localDate: todayKey,
+    eventsToday: sortedEventsToday,
+    counts: getAiTelemetryCounts(eventsToday),
+    latestRun: sortedEventsToday[0] ?? null,
+  }
+}
+
 function getAiPlanningModel(aiUsageSettings = {}, backendStatus = {}) {
   const modelRouting = backendStatus.health?.integrations?.openAi?.modelRouting
   const modelCandidates = [
@@ -2041,37 +2130,34 @@ function getAiPlanningTelemetry({
   aiInsightCache = {},
   aiInsightRuntimeState = {},
   aiQuestionDiagnostic = {},
+  aiRunTelemetry = {},
   aiUsageSettings = {},
   attemptLog = [],
   backendStatus = {},
   now = new Date(),
   openAiConfigured = false,
   renderableAiOutput = {},
-  todayAiUsage = {},
   todayKey = getDateKey(now),
 } = {}) {
   const runAttempts = getAiPlanningRunAttempts(attemptLog)
+  const aiTelemetryDiagnostic = buildAiTelemetryDiagnostic(aiRunTelemetry, todayKey)
+  const telemetryCounts = aiTelemetryDiagnostic.counts
+  const completedTelemetryEvents = (Array.isArray(aiRunTelemetry.events) ? aiRunTelemetry.events : [])
+    .filter((event) => event.completedAt && (event.status === 'success' || event.status === 'error'))
+    .sort((left, right) => getValidTimestampMs(right.completedAt) - getValidTimestampMs(left.completedAt))
+  const latestTelemetryRun = completedTelemetryEvents[0] ?? null
+  const previousTelemetryRun = completedTelemetryEvents[1] ?? null
   const fallbackRunAt = getLatestIsoTimestamp(
     aiInsightCache.lastAiSuccessfulRefreshAt,
     aiInsightCache.lastAiValidOutputAt,
     aiInsightCache.generatedAt,
   )
-  const latestRunAt = runAttempts[0]?.completedAt ?? fallbackRunAt
-  const previousRunAt = runAttempts[1]?.completedAt ?? null
+  const latestRunAt = latestTelemetryRun?.completedAt ?? runAttempts[0]?.completedAt ?? fallbackRunAt
+  const previousRunAt = previousTelemetryRun?.completedAt ?? runAttempts[1]?.completedAt ?? null
   const cacheUpdatedAt = getLatestIsoTimestamp(
     aiInsightCache.lastAiSuccessfulRefreshAt,
     aiInsightCache.generatedAt,
   )
-  const runDates = new Set(
-    runAttempts
-      .map((attempt) => attempt.completedAt)
-      .filter((timestamp) => getDateKey(new Date(timestamp)) === todayKey),
-  )
-
-  if (!runDates.size && latestRunAt && getDateKey(new Date(latestRunAt)) === todayKey) {
-    runDates.add(latestRunAt)
-  }
-
   const status = getAiPlanningStatus({
     backendStatus,
     cache: aiInsightCache,
@@ -2088,7 +2174,7 @@ function getAiPlanningTelemetry({
   const planningReasoning = String(modelRouting?.planning?.reasoningLevel ?? '').trim() || 'Unknown'
   const latestAttempt = runAttempts[0] ?? null
   const latestTrigger = normalizeAiPlanningTrigger(
-    latestAttempt?.trigger || aiInsightRuntimeState.lastRefreshReason || aiInsightCache.refreshReason,
+    latestTelemetryRun?.trigger || latestAttempt?.trigger || aiInsightRuntimeState.lastRefreshReason || aiInsightCache.refreshReason,
   )
 
   return {
@@ -2097,17 +2183,21 @@ function getAiPlanningTelemetry({
     latestRunAt,
     previousRunAt,
     cacheUpdatedAt,
-    runsToday: runDates.size,
-    insightsGeneratedToday: latestRunAt && getDateKey(new Date(latestRunAt)) === todayKey ? insightsGenerated : 0,
-    cardsGeneratedToday: latestRunAt && getDateKey(new Date(latestRunAt)) === todayKey ? cardsGenerated : 0,
-    questionsAskedToday: questionsGenerated,
-    askNorthlineToday: Number(todayAiUsage.directQuestionsToday ?? 0),
+    runsToday: telemetryCounts.totalRunsToday,
+    planningRunsToday: telemetryCounts.planningRunsToday,
+    cardInsightRunsToday: telemetryCounts.cardInsightRunsToday,
+    askNorthlineRunsToday: telemetryCounts.askNorthlineRunsToday,
+    questionMemoryRunsToday: telemetryCounts.questionMemoryRunsToday,
+    insightsGeneratedToday: telemetryCounts.insightsGeneratedToday,
+    cardsGeneratedToday: telemetryCounts.cardsGeneratedToday,
+    questionsAskedToday: telemetryCounts.questionsAskedToday,
+    askNorthlineToday: telemetryCounts.askNorthlineRunsToday,
     display: {
       status: status.statusLabel,
       aiCacheAge: formatAiCacheAge(cacheUpdatedAt, now),
       lastRun: formatAiTelemetryTimestamp(latestRunAt, now),
       timeBetweenLastRuns: formatAiTimeBetweenRuns(latestRunAt, previousRunAt),
-      timesRunToday: String(runDates.size),
+      timesRunToday: String(telemetryCounts.totalRunsToday),
       aiModel: model || 'Unknown',
       planningModel: modelRouting?.planning?.model || model || 'Unknown',
       planningReasoning,
@@ -2115,24 +2205,29 @@ function getAiPlanningTelemetry({
       cardInsightReasoning: modelRouting?.cardInsight?.reasoningLevel || 'Unknown',
       askModel: modelRouting?.ask?.model || 'Unknown',
       askReasoning: modelRouting?.ask?.reasoningLevel || 'Unknown',
-      aiInsightsGenerated: latestRunAt ? `Latest run: ${insightsGenerated}` : 'Not tracked yet',
-      aiCardsGenerated: latestRunAt ? `Latest run: ${cardsGenerated}` : 'Not tracked yet',
-      aiQuestionsAsked: `Today: ${questionsGenerated}`,
-      timesAskedNorthlineToday: String(Number(todayAiUsage.directQuestionsToday ?? 0)),
+      aiInsightsGenerated: String(telemetryCounts.insightsGeneratedToday),
+      aiCardsGenerated: String(telemetryCounts.cardsGeneratedToday),
+      aiQuestionsAsked: String(telemetryCounts.questionsAskedToday),
+      timesAskedNorthlineToday: String(telemetryCounts.askNorthlineRunsToday),
     },
     latestRun: latestRunAt
       ? {
-          startedAt: latestAttempt?.startedAt ?? null,
+          id: latestTelemetryRun?.id ?? null,
+          route: latestTelemetryRun?.route ?? 'unknown',
+          startedAt: latestTelemetryRun?.startedAt ?? latestAttempt?.startedAt ?? null,
           completedAt: latestRunAt,
           trigger: latestTrigger,
-          model,
-          insightsGenerated,
-          cardsGenerated,
-          questionsGenerated,
-          error: latestAttempt?.failureReason || aiInsightRuntimeState.lastError || null,
+          model: latestTelemetryRun?.model ?? model,
+          reasoningLevel: latestTelemetryRun?.reasoningLevel ?? null,
+          status: latestTelemetryRun?.status ?? (latestAttempt?.failureReason ? 'error' : 'success'),
+          insightsGenerated: latestTelemetryRun?.outputCounts?.insightsGenerated ?? insightsGenerated,
+          cardsGenerated: latestTelemetryRun?.outputCounts?.cardsGenerated ?? cardsGenerated,
+          questionsGenerated: latestTelemetryRun?.outputCounts?.questionsGenerated ?? questionsGenerated,
+          error: latestTelemetryRun?.error ?? latestAttempt?.failureReason ?? aiInsightRuntimeState.lastError ?? null,
         }
       : null,
     modelRouting,
+    diagnostic: aiTelemetryDiagnostic,
   }
 }
 
@@ -5891,6 +5986,7 @@ function App() {
   const initialDateKey = getDateKey(new Date())
   const initialCardHistoryStore = loadCardHistory()
   const [aiUsageSettings] = useState(loadAiUsageSettings)
+  const [aiRunTelemetry, setAiRunTelemetry] = useState(loadAiRunTelemetry)
   const [aiInsightCache, setAiInsightCache] = useState(loadAiInsightCache)
   const [aiInsightRuntimeState, setAiInsightRuntimeState] = useState({
     status: aiInsightCache.status || 'idle',
@@ -6294,6 +6390,14 @@ function App() {
     [aiUsageState, todayKey],
   )
   const todayAiUsageRef = useRef(todayAiUsage)
+  const recordAiRunTelemetryEvent = useCallback((event) => {
+    setAiRunTelemetry((currentTelemetry) =>
+      appendAiRunTelemetryEvent(currentTelemetry, {
+        ...event,
+        id: event?.id || `ai-run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      }),
+    )
+  }, [])
   const todayFocusSessions = focusSessionsByDate[todayKey] ?? []
   const todayAddedMinutes = todayFocusSessions.reduce(
     (totalMinutes, session) => totalMinutes + session.minutes,
@@ -6911,6 +7015,7 @@ function App() {
           const openAiPlanningTelemetry = getAiPlanningTelemetry({
             aiInsightCache,
             aiInsightRuntimeState,
+            aiRunTelemetry,
             aiUsageSettings,
             attemptLog: aiRefreshAttemptLogRef.current,
             attemptLogVersion,
@@ -7075,6 +7180,7 @@ function App() {
       aiInsightRuntimeState,
       aiRefreshRulesDiagnosticVersion,
       aiUsageSettings,
+      aiRunTelemetry,
       backendStatus,
       now,
       brownDiningPreview.bestHallToday,
@@ -7504,6 +7610,10 @@ function App() {
   useEffect(() => {
     saveAiUsageCounters(aiUsageState)
   }, [aiUsageState])
+
+  useEffect(() => {
+    saveAiRunTelemetry(aiRunTelemetry)
+  }, [aiRunTelemetry])
 
   useEffect(() => {
     saveFocusSessionsByDate(focusSessionsByDate)
@@ -7997,6 +8107,7 @@ function App() {
         aiInsightCache,
         aiInsightRuntimeState,
         aiQuestionDiagnostic,
+        aiRunTelemetry,
         aiUsageSettings,
         attemptLog: aiRefreshAttemptLogRef.current,
         attemptLogVersion,
@@ -8013,6 +8124,7 @@ function App() {
       aiInsightCache,
       aiInsightRuntimeState,
       aiQuestionDiagnostic,
+      aiRunTelemetry,
       aiRefreshRulesDiagnosticVersion,
       aiUsageSettings,
       backendStatus,
@@ -9172,6 +9284,21 @@ function App() {
             : !normalizedOutput.isValid
               ? 'failed-product-validation'
               : null
+        recordAiRunTelemetryEvent({
+          route: response.diagnostic?.modelRouting?.route === 'cardInsight' ? 'cardInsight' : 'planning',
+          trigger: normalizeAiTelemetryTrigger(normalizedTriggerSource),
+          model: response.diagnostic?.modelRouting?.model || null,
+          reasoningLevel: response.diagnostic?.modelRouting?.reasoningLevel || null,
+          startedAt: endpointRequestedAt,
+          completedAt: modelCallFinishedAt,
+          status: outputStoredAsValid ? 'success' : 'error',
+          error: outputStoredAsValid ? null : validationFailureReason,
+          outputCounts: {
+            insightsGenerated: outputStoredAsValid ? normalizedOutput.cardInsights.length : 0,
+            cardsGenerated: outputStoredAsValid ? normalizedOutput.aiCards.length : 0,
+            questionsGenerated: 0,
+          },
+        })
         const lastValidationAttempt = {
           attempted: true,
           at: modelCallFinishedAt,
@@ -9459,6 +9586,23 @@ function App() {
             failedResponseParsing.schemaValidationFailureReason ||
             safeError
           : safeError || 'model_not_called'
+        if (modelCalledBeforeFailure) {
+          recordAiRunTelemetryEvent({
+            route: errorDiagnostic?.modelRouting?.route === 'cardInsight' ? 'cardInsight' : 'planning',
+            trigger: normalizeAiTelemetryTrigger(normalizedTriggerSource),
+            model: errorDiagnostic?.modelRouting?.model || null,
+            reasoningLevel: errorDiagnostic?.modelRouting?.reasoningLevel || null,
+            startedAt: refreshCheckAt,
+            completedAt: failedAt,
+            status: 'error',
+            error: contractFailureReason,
+            outputCounts: {
+              insightsGenerated: 0,
+              cardsGenerated: 0,
+              questionsGenerated: 0,
+            },
+          })
+        }
         updateAiOutputContractDiagnostic({
           timing: {
             endpointCompletedAt: failedAt,
@@ -9594,6 +9738,7 @@ function App() {
       currentAIInsightInputSummary,
       getAiRefreshGateSnapshot,
       mandatoryAiTargetIds,
+      recordAiRunTelemetryEvent,
       semanticHash,
       updateAiOutputContractDiagnostic,
       updateAiRefreshAttempt,
@@ -13137,6 +13282,8 @@ function App() {
     window.__NORTHLINE_AI_REFRESH_RULES_DIAGNOSTIC__ = aiRefreshRulesDiagnostic
     window.__NORTHLINE_AI_REFRESH_ATTEMPT_LOG__ = cloneDiagnosticValue(aiRefreshAttemptLogRef.current)
     window.__NORTHLINE_AI_PLANNING_TELEMETRY__ = aiPlanningTelemetry
+    window.__NORTHLINE_AI_TELEMETRY_DIAGNOSTIC__ =
+      aiPlanningTelemetry.diagnostic ?? buildAiTelemetryDiagnostic(aiRunTelemetry, todayKey)
     window.__NORTHLINE_AI_MODEL_ROUTING_DIAGNOSTIC__ =
       aiPlanningTelemetry.modelRouting ?? getAiModelRoutingDiagnostic(backendStatus) ?? null
     window.__NORTHLINE_AI_CARD_SELECTION_DIAGNOSTIC__ = aiCardSelectionDiagnostic
@@ -13154,6 +13301,12 @@ function App() {
     window.__NORTHLINE_LOOKAHEAD_TEXT_DIAGNOSTIC__ = lookAheadTextDiagnostic
     window.__NORTHLINE_GROUPED_CARD_DIAGNOSTIC__ = groupedCardDiagnostic
     window.__NORTHLINE_AI_OUTPUT_QUALITY_DIAGNOSTIC__ = aiOutputQualityDiagnostic
+    window.__NORTHLINE_DUE_DATE_CONSISTENCY_DIAGNOSTIC__ =
+      normalizedAiOutput.dueDateConsistencyDiagnostic ?? { items: [] }
+    window.__NORTHLINE_CARD_INSIGHT_QUALITY_DIAGNOSTIC__ =
+      normalizedAiOutput.cardInsightQualityDiagnostic ?? { cards: [] }
+    window.__NORTHLINE_CROSS_CARD_AI_CONSISTENCY_DIAGNOSTIC__ =
+      normalizedAiOutput.crossCardConsistencyDiagnostic ?? { checkedAt: new Date().toISOString(), issues: [] }
     window.__NORTHLINE_AI_CONTENT_QUALITY_DIAGNOSTIC__ = aiContentQualityDiagnostic
     window.__NORTHLINE_AI_REFRESH_CALLER_TRACE__ = aiRefreshCallerTrace
     window.__NORTHLINE_AI_CREATED_CARDS_DIAGNOSTIC__ = aiCreatedCardsDiagnostic
@@ -13185,6 +13338,22 @@ function App() {
     writeHiddenDiagnosticDom('data-ai-refresh-diagnostic', aiRefreshDiagnostic)
     writeHiddenDiagnosticDom('data-ai-refresh-rules-diagnostic', aiRefreshRulesDiagnostic)
     writeHiddenDiagnosticDom('data-ai-output-quality-diagnostic', aiOutputQualityDiagnostic)
+    writeHiddenDiagnosticDom(
+      'data-ai-telemetry-diagnostic',
+      aiPlanningTelemetry.diagnostic ?? buildAiTelemetryDiagnostic(aiRunTelemetry, todayKey),
+    )
+    writeHiddenDiagnosticDom(
+      'data-due-date-consistency-diagnostic',
+      normalizedAiOutput.dueDateConsistencyDiagnostic ?? { items: [] },
+    )
+    writeHiddenDiagnosticDom(
+      'data-card-insight-quality-diagnostic',
+      normalizedAiOutput.cardInsightQualityDiagnostic ?? { cards: [] },
+    )
+    writeHiddenDiagnosticDom(
+      'data-cross-card-ai-consistency-diagnostic',
+      normalizedAiOutput.crossCardConsistencyDiagnostic ?? { checkedAt: new Date().toISOString(), issues: [] },
+    )
     writeHiddenDiagnosticDom('data-ai-created-cards-diagnostic', aiCreatedCardsDiagnostic)
     writeHiddenDiagnosticDom('data-ai-semantic-hash-diagnostic', aiSemanticHashDiagnostic)
     writeHiddenDiagnosticDom('data-ai-insight-render-diagnostic', aiInsightRenderDiagnostic)
@@ -13231,6 +13400,7 @@ function App() {
     aiInputDiagnostic,
     aiQuestionDiagnostic,
     aiPlanningTelemetry,
+    aiRunTelemetry,
     aiInsightCache.output,
     aiInsightCache.inputSummary,
     aiInsightCache.generatedAt,
@@ -14026,6 +14196,7 @@ function App() {
           now: requestStartedAt,
         })
 
+        const askStartedAt = new Date().toISOString()
         const responseCard = await fetchAiSuggestion({
           currentDate: now.toISOString(),
           weatherSummary: `${weather.location}: ${weather.current?.condition ?? weather.condition}, ${weather.current?.temperature ?? weather.temperature} degrees`,
@@ -14046,6 +14217,7 @@ function App() {
           ...(manualReadiness ? { manualReadiness } : {}),
           ...(aiPreferenceSummary ? { aiPreferenceSummary } : {}),
         })
+        const askCompletedAt = new Date().toISOString()
 
         const normalizedCard = normalizeSuggestionCard({
           ...responseCard,
@@ -14053,6 +14225,24 @@ function App() {
           promptText: normalizedPrompt,
           isUserGenerated: true,
         })
+        if (normalizedCard.integrationMode === 'live') {
+          const askRouting = getAiModelRoutingDiagnostic(backendStatusRef.current)?.ask ?? {}
+          recordAiRunTelemetryEvent({
+            route: 'ask',
+            trigger: 'ask_northline',
+            model: askRouting.model || null,
+            reasoningLevel: askRouting.reasoningLevel || null,
+            startedAt: askStartedAt,
+            completedAt: askCompletedAt,
+            status: 'success',
+            error: null,
+            outputCounts: {
+              insightsGenerated: 1,
+              cardsGenerated: 1,
+              questionsGenerated: 0,
+            },
+          })
+        }
 
         setPromptSuggestions((currentSuggestions) =>
           upsertPromptResponse(currentSuggestions, normalizedCard),

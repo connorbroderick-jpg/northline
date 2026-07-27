@@ -2,6 +2,7 @@ import { normalizeBulletList, normalizeCardText } from './suggestionCard.js'
 
 const STORAGE_KEYS = {
   aiBriefing: 'signal-ai-briefing-v1',
+  aiRunTelemetry: 'northline-ai-run-telemetry-v1',
   aiUsageCounters: 'signal-ai-usage-counters-v1',
   aiUsageSettings: 'signal-ai-usage-settings-v1',
   autoDailyBriefing: 'northline-auto-daily-briefing-v1',
@@ -15,6 +16,80 @@ const STORAGE_KEYS = {
   sourceAutoRefresh: 'northline-source-auto-refresh-v1',
   sourceSnapshots: 'northline-source-snapshots-v1',
   weatherCache: 'signal-weather-cache-v1',
+}
+
+const AI_RUN_TELEMETRY_MAX_EVENTS = 120
+
+function createAiRunTelemetryEventId(now = new Date()) {
+  return `ai-run-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function normalizeAiRunRoute(value) {
+  const route = String(value ?? '').trim()
+  return ['planning', 'cardInsight', 'ask', 'question', 'memory', 'unknown'].includes(route)
+    ? route
+    : 'unknown'
+}
+
+function normalizeAiRunTrigger(value) {
+  const trigger = String(value ?? '').trim()
+  return ['manual_refresh', 'automatic_refresh', 'source_refresh', 'ask_northline', 'startup', 'unknown'].includes(trigger)
+    ? trigger
+    : 'unknown'
+}
+
+function normalizeAiRunStatus(value) {
+  const status = String(value ?? '').trim()
+  return ['started', 'success', 'error'].includes(status) ? status : 'started'
+}
+
+function normalizeAiRunTelemetryEvent(event, index = 0) {
+  const startedAt = typeof event?.startedAt === 'string' && event.startedAt
+    ? event.startedAt
+    : new Date().toISOString()
+  const completedAt = typeof event?.completedAt === 'string' && event.completedAt
+    ? event.completedAt
+    : null
+  const outputCounts = event?.outputCounts && typeof event.outputCounts === 'object'
+    ? {
+        ...(Number.isFinite(Number(event.outputCounts.insightsGenerated))
+          ? { insightsGenerated: Math.max(0, Math.round(Number(event.outputCounts.insightsGenerated))) }
+          : {}),
+        ...(Number.isFinite(Number(event.outputCounts.cardsGenerated))
+          ? { cardsGenerated: Math.max(0, Math.round(Number(event.outputCounts.cardsGenerated))) }
+          : {}),
+        ...(Number.isFinite(Number(event.outputCounts.questionsGenerated))
+          ? { questionsGenerated: Math.max(0, Math.round(Number(event.outputCounts.questionsGenerated))) }
+          : {}),
+      }
+    : undefined
+
+  return {
+    id: typeof event?.id === 'string' && event.id ? event.id : `${createAiRunTelemetryEventId(new Date(startedAt))}-${index}`,
+    route: normalizeAiRunRoute(event?.route),
+    trigger: normalizeAiRunTrigger(event?.trigger),
+    model: typeof event?.model === 'string' && event.model.trim() ? event.model.trim() : null,
+    reasoningLevel: typeof event?.reasoningLevel === 'string' && event.reasoningLevel.trim()
+      ? event.reasoningLevel.trim()
+      : null,
+    startedAt,
+    completedAt,
+    status: normalizeAiRunStatus(event?.status),
+    error: typeof event?.error === 'string' && event.error.trim() ? event.error.trim() : null,
+    ...(outputCounts && Object.keys(outputCounts).length ? { outputCounts } : {}),
+  }
+}
+
+function normalizeAiRunTelemetry(value) {
+  const events = Array.isArray(value?.events) ? value.events : Array.isArray(value) ? value : []
+
+  return {
+    events: events
+      .map(normalizeAiRunTelemetryEvent)
+      .filter((event) => event.startedAt)
+      .sort((left, right) => new Date(right.startedAt).getTime() - new Date(left.startedAt).getTime())
+      .slice(0, AI_RUN_TELEMETRY_MAX_EVENTS),
+  }
 }
 
 const REQUIRED_BRIEFING_CARD_ORDER = [
@@ -1459,6 +1534,27 @@ export function loadAiUsageSettings() {
   )
   saveJson(STORAGE_KEYS.aiUsageSettings, normalizedSettings)
   return normalizedSettings
+}
+
+export function loadAiRunTelemetry() {
+  const normalizedTelemetry = normalizeAiRunTelemetry(loadJson(STORAGE_KEYS.aiRunTelemetry, null))
+  saveJson(STORAGE_KEYS.aiRunTelemetry, normalizedTelemetry)
+  return normalizedTelemetry
+}
+
+export function saveAiRunTelemetry(telemetry) {
+  const normalizedTelemetry = normalizeAiRunTelemetry(telemetry)
+  saveJson(STORAGE_KEYS.aiRunTelemetry, normalizedTelemetry)
+  return normalizedTelemetry
+}
+
+export function appendAiRunTelemetryEvent(telemetry, event) {
+  return normalizeAiRunTelemetry({
+    events: [
+      normalizeAiRunTelemetryEvent(event),
+      ...(Array.isArray(telemetry?.events) ? telemetry.events : []),
+    ],
+  })
 }
 
 export function loadAiUsageCounters(dateKey) {

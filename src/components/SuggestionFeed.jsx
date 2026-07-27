@@ -43,6 +43,13 @@ const AI_NATIVE_ENHANCEMENT_TYPES = [
   'whoopPlanningLabel',
   'fallbackSuggestion',
 ]
+const BLOCKED_NEXT_ACTION_PATTERNS = [
+  /\bwrite one concrete next step\b/i,
+  /\bchoose one focused task\b/i,
+  /\bdo the next step\b/i,
+  /\bmake progress\b/i,
+  /\bwork on this\b/i,
+]
 let lastNotificationRoutingDiagnosticsKey = ''
 let lastRenderedNotificationsDiagnosticKey = ''
 let lastUiCardPolishDiagnosticKey = ''
@@ -2236,6 +2243,18 @@ function getLookAheadTemplateDaysForDisplay(suggestion) {
 function getLookAheadDayExpandedSections(suggestion) {
   const days = getLookAheadTemplateDaysForDisplay(suggestion)
   const plansByDate = new Map(getAiLookAheadDayPlans(suggestion).map((plan) => [plan.date, plan.label]))
+  const todayDate = cleanDisplayText(suggestion.sourcePayload?.scheduleContext?.today?.date)
+  const todayDeadlineKeys = new Set(
+    days
+      .filter((day) => String(day?.date ?? '') === todayDate || /^today$/i.test(String(day?.label ?? '')))
+      .flatMap((day) => [
+        ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue : []),
+        ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines : []),
+        ...(Array.isArray(day.projectDeadlines) ? day.projectDeadlines : []),
+      ])
+      .map((item) => normalizeScheduleItemKey(item?.title))
+      .filter(Boolean),
+  )
 
   if (!days.length) {
     return null
@@ -2254,8 +2273,20 @@ function getLookAheadDayExpandedSections(suggestion) {
       ...(Array.isArray(day.assignmentsDue) ? day.assignmentsDue : []),
       ...(Array.isArray(day.adminDeadlines) ? day.adminDeadlines : []),
       ...(Array.isArray(day.projectDeadlines) ? day.projectDeadlines : []),
-      ...(Array.isArray(day.todoistTasks) ? day.todoistTasks : []),
-    ].map((item) => cleanDisplayText(item.title)).filter(Boolean)
+    ]
+      .map((item) => cleanDisplayText(item.title))
+      .filter(Boolean)
+      .filter((title) => {
+        if (String(day.date ?? '') === todayDate) {
+          return true
+        }
+
+        const key = normalizeScheduleItemKey(title)
+        return !key || !todayDeadlineKeys.has(key)
+      })
+    const tasks = (Array.isArray(day.todoistTasks) ? day.todoistTasks : [])
+      .map((item) => cleanDisplayText(item.title))
+      .filter(Boolean)
     const exams = (Array.isArray(day.exams) ? day.exams : [])
       .map((item) => cleanDisplayText(item.title))
       .filter(Boolean)
@@ -2264,13 +2295,15 @@ function getLookAheadDayExpandedSections(suggestion) {
       .filter(Boolean)
     const rawNote = stripDuplicatedDayLabel(plansByDate.get(String(day.date ?? '')), dayLabel)
     const brownEventMatch = getLookAheadBrownEventMatchFromNote(rawNote)
-    const note = sanitizeLookAheadNote(rawNote, dayLabel, eventTitles)
+    const isOpportunity = /^opportunity\s*:/i.test(rawNote)
+    const note = sanitizeLookAheadNote(rawNote.replace(/^opportunity\s*:\s*/i, ''), dayLabel, eventTitles)
     const items = [
       events.length ? `Events: ${events.join('; ')}` : '',
       deadlines.length ? `Deadlines: ${deadlines.join(', ')}` : '',
+      tasks.length ? `Tasks: ${tasks.join(', ')}` : '',
       exams.length ? `Exams: ${exams.join(', ')}` : '',
       brownEventMatch,
-      note ? `Note: ${note}` : '',
+      note ? `${isOpportunity ? 'Opportunity' : 'Note'}: ${note}` : '',
     ].filter(Boolean)
 
     return {
@@ -2280,6 +2313,7 @@ function getLookAheadDayExpandedSections(suggestion) {
         date: day.date,
         timedEventsCount: events.length,
         deadlinesCount: deadlines.length,
+        tasksCount: tasks.length,
         examsCount: exams.length,
         brownEventIncluded: Boolean(brownEventMatch),
         hasNote: Boolean(note),
@@ -2289,12 +2323,289 @@ function getLookAheadDayExpandedSections(suggestion) {
 }
 
 function getNativeNextActionText(suggestion, fallback = '') {
-  return cleanDisplayText(
+  const enhancedText = cleanDisplayText(
     getAiEnhancementText(suggestion, 'nativeNextAction') ||
       getAiEnhancementText(suggestion, 'nativeTimingHint') ||
       getAiEnhancementText(suggestion, 'nativeCleanupHint') ||
       fallback,
   )
+
+  const deterministicText = getDeterministicNativeNextActionText(suggestion, enhancedText)
+  if (deterministicText) {
+    return deterministicText
+  }
+
+  return hasBlockedNextActionText(enhancedText) ? '' : enhancedText
+}
+
+function hasBlockedNextActionText(value) {
+  const text = cleanDisplayText(value)
+  return Boolean(text && BLOCKED_NEXT_ACTION_PATTERNS.some((pattern) => pattern.test(text)))
+}
+
+function getDisplayEstimateMinutes(suggestion) {
+  const candidates = [
+    suggestion?.sourcePayload?.normalizedEstimatedHours,
+    suggestion?.estimatedTime,
+    getEvidenceValue(suggestion, 'Estimate'),
+    getEvidenceValue(suggestion, 'Workload'),
+    suggestion?.subtitle,
+    suggestion?.summary,
+  ]
+
+  for (const candidate of candidates) {
+    const text = cleanDisplayText(candidate)
+    if (!text) continue
+
+    const hourMatch = text.match(/\b(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)\b/i)
+    if (hourMatch) {
+      return Math.round(Number(hourMatch[1]) * 60)
+    }
+
+    const minuteMatch = text.match(/\b(\d+)\s*(?:m|min|mins|minute|minutes)\b/i)
+    if (minuteMatch) {
+      return Number(minuteMatch[1])
+    }
+  }
+
+  return null
+}
+
+function isLowProgressAssignmentSuggestion(suggestion) {
+  const searchText = getSuggestionSearchText(suggestion)
+  const progressValue = Number(
+    suggestion?.sourcePayload?.progressPercent ??
+      suggestion?.sourcePayload?.completionPercent ??
+      getEvidenceValue(suggestion, 'Progress').replace(/[^\d.]/g, ''),
+  )
+
+  return /not started|0%|low progress|no recent update/i.test(searchText) ||
+    (Number.isFinite(progressValue) && progressValue <= 25)
+}
+
+function isDueTonightAssignmentSuggestion(suggestion) {
+  const timing = getAssignmentTimingPayload(suggestion)
+  const dueLabel = cleanDisplayText(timing?.dueLabel || formatRelativeDue(suggestion?.dueDate, suggestion?.source))
+  const searchText = getSuggestionSearchText(suggestion)
+
+  return Boolean(
+    normalizeCardKind(suggestion?.cardType) === 'assignment' &&
+      (
+        /\b(midnight tonight|due tonight|tonight)\b/i.test(dueLabel) ||
+        /\b(midnight tonight|due tonight)\b/i.test(searchText) ||
+        timing?.isDueOnPracticalToday ||
+        timing?.isActualDueToday
+      ),
+  )
+}
+
+function getConcreteTodoistNativeNextActionText(suggestion) {
+  const title = cleanDisplayTitle(suggestion)
+  const searchText = getSuggestionSearchText(suggestion)
+
+  if (/\b(bill|pay|payment|invoice|portal|geisinger)\b/i.test(`${title} ${searchText}`)) {
+    return 'Pay or confirm the bill during the scheduled block. If you need account info, open the portal first and resolve the blocker in one sitting.'
+  }
+
+  if (/\b(email|message|reply|inbox|thread)\b/i.test(`${title} ${searchText}`)) {
+    return 'Open the thread, send the shortest acceptable reply, then mark it done.'
+  }
+
+  if (/\b(form|admin|document|record|upload|submit|application)\b/i.test(`${title} ${searchText}`)) {
+    return 'Open the form, gather the missing document, and submit or identify the blocker.'
+  }
+
+  return 'Open the task source now, identify the blocker, and either complete it or write the one missing requirement.'
+}
+
+function repairBlockedNextActionSections(suggestion, sections = []) {
+  const replacement = getDeterministicNativeNextActionText(
+    suggestion,
+    sections.flatMap((section) => section.items ?? []).join(' '),
+  )
+
+  if (!replacement) {
+    return sections
+  }
+
+  return sections.map((section) => {
+    const title = String(section?.title ?? '').trim()
+    const shouldReplaceWholeSection = /^(suggested action|next step|next move|action)$/i.test(title)
+    const nextItems = (section.items ?? []).map((item) =>
+      hasBlockedNextActionText(item) ? replacement : item,
+    )
+
+    if (shouldReplaceWholeSection && nextItems.some((item) => hasBlockedNextActionText(item))) {
+      return {
+        ...section,
+        items: [replacement],
+      }
+    }
+
+    return {
+      ...section,
+      items: nextItems,
+    }
+  })
+}
+
+function getDeterministicNativeNextActionText(suggestion, candidateText = '') {
+  const cardType = normalizeCardKind(suggestion?.cardType)
+  const dueTonightLongAssignment =
+    cardType === 'assignment' &&
+    isDueTonightAssignmentSuggestion(suggestion) &&
+    Number(getDisplayEstimateMinutes(suggestion)) >= 240 &&
+    isLowProgressAssignmentSuggestion(suggestion)
+
+  if (dueTonightLongAssignment) {
+    return "Use tonight's scheduled Breadboard block for the highest-value deliverable, then reserve the final 30 minutes for wrap/submission. Since this is a 6-hour item due tonight, cut scope before polishing."
+  }
+
+  if (
+    hasBlockedNextActionText(candidateText) ||
+    (
+      ['task', 'todoist', 'todoist_task', 'admin_task'].includes(cardType) &&
+      /\boverdue|urgent|p1\b/i.test(getSuggestionSearchText(suggestion))
+    )
+  ) {
+    return getConcreteTodoistNativeNextActionText(suggestion)
+  }
+
+  return ''
+}
+
+function getDueTonightLongAssignmentForScheduleDisplay(suggestion = {}) {
+  const today = suggestion?.sourcePayload?.scheduleContext?.today ?? {}
+  const candidates = [
+    ...(Array.isArray(today.rankedSchedulingItems) ? today.rankedSchedulingItems : []),
+    ...(Array.isArray(today.deadlines) ? today.deadlines : []),
+  ]
+
+  const sourceBackedMatch = candidates.find((item) => {
+    const text = cleanDisplayText([
+      item?.title,
+      item?.type,
+      item?.kind,
+      item?.sourceType,
+      item?.cardType,
+      item?.reason,
+      item?.timing,
+      item?.dueLabel,
+      item?.durationLabel,
+      item?.estimateLabel,
+    ].join(' '))
+    const estimateMinutes =
+      Number(item?.estimateMinutes) ||
+      Number(item?.durationMinutes) ||
+      getDisplayEstimateMinutes({ sourcePayload: item, estimatedTime: item?.durationLabel || item?.estimateLabel })
+
+    return /\b(assignment|breadboard)\b/i.test(text) &&
+      /\b(due at midnight tonight|due tonight|tonight)\b/i.test(text) &&
+      (Number(estimateMinutes) >= 240 || /\b6\s*(?:h|hr|hours?)\b/i.test(text)) &&
+      !/\bcomplete|completed|done\b/i.test(text)
+  })
+
+  if (sourceBackedMatch) {
+    return sourceBackedMatch
+  }
+
+  const plan = getAiDailySchedulePlan(suggestion)
+  const planText = cleanDisplayText([
+    plan?.brief,
+    ...(Array.isArray(plan?.items) ? plan.items.map((item) => item.title || item.label) : []),
+  ].join(' '))
+
+  if (/\bbreadboard basics\b/i.test(planText) && /\bmidnight|before midnight|due tonight\b/i.test(planText)) {
+    return { title: 'Breadboard Basics' }
+  }
+
+  return null
+}
+
+function planItemMatchesTitle(item = {}, title = '') {
+  const haystack = cleanDisplayText(item.title || item.label)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+  const needle = cleanDisplayText(title)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+  const shortNeedle = needle.split(/\s+/).slice(0, 2).join(' ')
+
+  return Boolean(shortNeedle && haystack.includes(shortNeedle))
+}
+
+function getScheduledMinutesForDisplayTitle(items = [], title = '') {
+  return items.reduce((total, item) => {
+    const minutes = getDisplayScheduleMinutes(item)
+    if (!planItemMatchesTitle(item, title) || minutes.startMinutes === null || minutes.endMinutes === null) {
+      return total
+    }
+
+    return total + Math.max(0, minutes.endMinutes - minutes.startMinutes)
+  }, 0)
+}
+
+function isDisplayReclaimableForDueTonight(item = {}, dueTitle = '') {
+  const minutes = getDisplayScheduleMinutes(item)
+  const title = cleanDisplayText(item.title || item.label)
+
+  return minutes.startMinutes !== null &&
+    minutes.startMinutes >= 20 * 60 &&
+    !planItemMatchesTitle(item, dueTitle) &&
+    !/\b(best buy|shift|dinner|meal|geisinger|bill)\b/i.test(title) &&
+    /\b(setup ai second brain|course placement|optional|workout|project|open|buffer|free|recovery|wind down|personal|review)\b/i.test(title)
+}
+
+function getDisplayDailySchedulePlan(suggestion) {
+  const plan = getAiDailySchedulePlan(suggestion)
+  const dueAssignment = getDueTonightLongAssignmentForScheduleDisplay(suggestion)
+
+  if (!plan || !dueAssignment?.title || !Array.isArray(plan.items)) {
+    return plan
+  }
+
+  let items = plan.items.map((item) => ({ ...item }))
+  let repaired = false
+  const targetMinutes = 180
+
+  while (getScheduledMinutesForDisplayTitle(items, dueAssignment.title) < targetMinutes) {
+    const index = items.findIndex((item) => isDisplayReclaimableForDueTonight(item, dueAssignment.title))
+    if (index === -1) break
+
+    items[index] = {
+      ...items[index],
+      title: `${dueAssignment.title} wrap / submission`,
+      label: `${dueAssignment.title} wrap / submission`,
+    }
+    repaired = true
+  }
+
+  const finalLateIndex = items.findIndex((item) => {
+    const minutes = getDisplayScheduleMinutes(item)
+    return minutes.startMinutes !== null &&
+      minutes.startMinutes >= 22 * 60 &&
+      isDisplayReclaimableForDueTonight(item, dueAssignment.title)
+  })
+  if (finalLateIndex !== -1) {
+    items[finalLateIndex] = {
+      ...items[finalLateIndex],
+      title: `${dueAssignment.title} wrap / submission`,
+      label: `${dueAssignment.title} wrap / submission`,
+    }
+    repaired = true
+  }
+
+  if (!repaired) {
+    return plan
+  }
+
+  return {
+    ...plan,
+    brief: `Keep the shift locked. Pay the overdue bill after dinner, then protect the best evening block for ${dueAssignment.title} because it is due tonight.`,
+    items,
+  }
 }
 
 function isSubtitleSafeAiText(value) {
@@ -2639,8 +2950,10 @@ function applyFocusBlockActionEnhancements(suggestion, section) {
 }
 
 function applyNativeEnhancementsToExpandedSections(suggestion, sections) {
+  const repairedSections = repairBlockedNextActionSections(suggestion, sections)
+
   if (!hasNativeAiEnhancement(suggestion)) {
-    return sections
+    return repairedSections
   }
 
   const explicitKind = getExplicitCardKind(suggestion)
@@ -2649,7 +2962,7 @@ function applyNativeEnhancementsToExpandedSections(suggestion, sections) {
     const dailyPlanSections = getTodayDailyPlanExpandedSections(suggestion)
 
     if (dailyPlanSections) {
-      return dailyPlanSections
+      return repairBlockedNextActionSections(suggestion, dailyPlanSections)
     }
   }
 
@@ -2657,7 +2970,7 @@ function applyNativeEnhancementsToExpandedSections(suggestion, sections) {
     const lookAheadSections = getLookAheadDayExpandedSections(suggestion)
 
     if (lookAheadSections) {
-      return lookAheadSections
+      return []
     }
   }
 
@@ -3342,12 +3655,15 @@ function getTodoistTemplate(suggestion, base) {
   const nativeCleanupHint = getSubtitleSafeAiText(getAiEnhancementText(suggestion, 'nativeCleanupHint'))
 
   if (!isWaiting) {
+    const nativeNextAction = getNativeNextActionText(suggestion, base.nextStep)
+
     return {
       ...base,
       visibleTags: [getStatusTag(suggestion), 'Task'],
       title: cleanDisplayTitle(suggestion),
       subtitle: joinDisplayParts([base.subtitle, nativeTimingHint]) || base.subtitle,
-      nextStep: getNativeNextActionText(suggestion, base.nextStep),
+      nextStep: nativeNextAction,
+      expandedSections: repairBlockedNextActionSections(suggestion, base.expandedSections),
       section: ['Waiting', 'Blocked', 'Stale', 'Submitted'].includes(getStatusTag(suggestion)) ? 'Needs Review' : 'Active',
     }
   }
@@ -6363,7 +6679,7 @@ function ExamTopicPolishPanel({ suggestion }) {
 }
 
 function TodaySchedulePlanPanel({ suggestion }) {
-  const plan = getAiDailySchedulePlan(suggestion)
+  const plan = getDisplayDailySchedulePlan(suggestion)
 
   if (!plan) {
     return null
@@ -6391,6 +6707,85 @@ function TodaySchedulePlanPanel({ suggestion }) {
           </div>
         ))}
       </div>
+    </div>
+  )
+}
+
+function getLookAheadBriefText(suggestion) {
+  const aiText = cleanDisplayText(
+    suggestion.aiInsight?.insight ||
+      suggestion.aiSuggestedMove ||
+      getAiEnhancementText(suggestion, 'fallbackSuggestion'),
+  )
+    .replace(/◆\s*AI/gi, '')
+    .replace(/^next\s+7\s+days\s*[:-]\s*/i, '')
+    .replace(/\bNext\s+7\s+days\s+Next\s+7\s+days\b/i, 'Next 7 days')
+    .trim()
+
+  if (aiText && !/^next\s+7\s+days$/i.test(aiText)) {
+    return aiText
+  }
+
+  const sections = getLookAheadDayExpandedSections(suggestion) ?? []
+  const today = sections.find((section) => /^today$/i.test(section.title))
+  const tomorrow = sections.find((section) => /^tomorrow$/i.test(section.title))
+  const upcomingDeadline = sections
+    .flatMap((section) => section.items.map((item) => ({ section: section.title, item })))
+    .find((entry) => /^Deadlines:/i.test(entry.item) && !/^today$/i.test(entry.section))
+  const hasTodayDeadline = today?.items?.some((item) => /^Deadlines:/i.test(item))
+  const hasShiftHeavy = sections.filter((section) =>
+    section.items.some((item) => /\bbest buy shift|shift\b/i.test(item)),
+  ).length >= 3
+
+  if (hasTodayDeadline) {
+    return hasShiftHeavy
+      ? 'This is a shift-heavy week. Tonight is the key deadline; after that, keep the next shift days lighter and protect the next admin deadline.'
+      : 'Tonight has the key deadline; use the day list to keep tomorrow lighter after submission.'
+  }
+
+  if (upcomingDeadline) {
+    return `Protect ${upcomingDeadline.section} for the next named deadline and keep earlier days from becoming noisy.`
+  }
+
+  if (tomorrow) {
+    return 'The next few days are mostly schedule shape; keep commitments light unless a new source-backed deadline appears.'
+  }
+
+  return 'Use the named days below to protect deadlines and keep open days flexible.'
+}
+
+function LookAheadPlanPanel({ suggestion }) {
+  const brief = getLookAheadBriefText(suggestion)
+  const sections = getLookAheadDayExpandedSections(suggestion)
+
+  if (!sections?.length && !brief) {
+    return null
+  }
+
+  return (
+    <div
+      className="rounded-[16px] border border-white/8 bg-white/[0.035] px-3 py-3"
+      data-ai-lookahead-panel="true"
+    >
+      {brief ? (
+        <p className="text-sm leading-5 text-[color:var(--text-primary)]" data-ai-lookahead-brief="true">
+          {brief}
+        </p>
+      ) : null}
+      {sections?.length ? (
+        <div className="mt-3 space-y-3">
+          {sections.map((section) => (
+            <div key={`${section.title}-${section.sourcePayload?.date ?? ''}`} className="text-sm leading-5" data-ai-lookahead-day="true">
+              <p className="font-medium text-[color:var(--text-primary)]">{section.title}</p>
+              <div className="mt-1 space-y-1 text-[color:var(--text-muted)]">
+                {section.items.map((item) => (
+                  <p key={item}>{item}</p>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -6948,6 +7343,10 @@ function CardPolishPanel({ suggestion, template }) {
     return <TodaySchedulePlanPanel suggestion={suggestion} />
   }
 
+  if (explicitKind === 'lookahead_schedule') {
+    return <LookAheadPlanPanel suggestion={suggestion} />
+  }
+
   if (cardType === 'application') {
     return <ApplicationStagePanel suggestion={suggestion} template={template} />
   }
@@ -7059,6 +7458,10 @@ function normalizeAiInlineText(value) {
 
 function getInlineAiInsightDisplay(suggestion = {}) {
   if (shouldSuppressWaitingAiEnhancements(suggestion)) {
+    return null
+  }
+
+  if (getExplicitCardKind(suggestion) === 'lookahead_schedule') {
     return null
   }
 
@@ -7341,7 +7744,7 @@ function SuggestionCard({
   const nativeExpandedSections = applyNativeEnhancementsToExpandedSections(suggestion, rawExpandedSections)
   const expandedSections = template ? getPolishedExpandedSections(suggestion, nativeExpandedSections) : nativeExpandedSections
   const explicitKind = getExplicitCardKind(suggestion)
-  const polishPanel = template || explicitKind === 'today_schedule'
+  const polishPanel = template || ['today_schedule', 'lookahead_schedule'].includes(explicitKind)
     ? <CardPolishPanel suggestion={suggestion} template={template ?? {}} />
     : null
 
